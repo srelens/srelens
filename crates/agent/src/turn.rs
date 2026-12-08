@@ -278,7 +278,8 @@ pub struct TurnSpec<'a> {
     pub cursor_root: &'a std::path::Path,
     pub cursor_chats: &'a CursorChatsInUse,
     pub temp_dir: &'a std::path::Path,
-    /// Attached images already written to disk; only Codex can read them.
+    /// Attached images already written to disk; only Codex and Copilot are
+    /// handed them (`AgentKind::takes_images`).
     pub image_paths: &'a [String],
 }
 
@@ -364,12 +365,14 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
                 config_guard = Some(TempFile(cfg_path.clone()));
                 let effective_prompt = prompt_with_images(spec.prompt, spec.image_paths);
                 if spec.kind == AgentKind::Copilot {
-                    // The bare prompt: nothing in Copilot's box can read an image.
+                    // The bare prompt: an image goes as `--attachment`, and
+                    // nothing in Copilot's box could read a path in the text.
                     crate::adapter::copilot_command(
                         spec.binary,
                         spec.prompt,
                         &cfg_path.to_string_lossy(),
                         &cwd.to_string_lossy(),
+                        spec.image_paths,
                         spec.resume,
                     )
                 } else if shim {
@@ -877,9 +880,11 @@ mod tests {
     #[test]
     fn a_copilot_turn_runs_in_an_empty_private_dir_with_a_private_config_both_gone_with_the_turn() {
         let f = TurnFixture::new();
+        let images = ["/tmp/a.png".to_string()];
         let turn = prepare_turn(&TurnSpec {
             resume: Some("prev-1"),
             model: Some("m-1"),
+            image_paths: &images,
             ..f.spec(AgentKind::Copilot)
         })
         .unwrap();
@@ -891,6 +896,9 @@ mod tests {
         assert_eq!(std::fs::read_dir(&turn.cwd).unwrap().count(), 0);
         assert!(turn.cmd.args.iter().any(|a| a == "--resume=prev-1"), "{:?}", turn.cmd.args);
         assert_eq!(turn.cmd.args[1..3], ["--model", "m-1"]);
+        assert!(turn.cmd.args.windows(2).any(|w| w == ["--attachment", "/tmp/a.png"]), "{:?}", turn.cmd.args);
+        // The bare prompt: the image rides in `--attachment`, not as a path in the text.
+        assert!(!turn.cmd.stdin.as_deref().unwrap().contains("/tmp/a.png"));
         assert!(turn.cmd.stdin.as_deref().is_some_and(|p| p.ends_with("in which node is that pod running?")));
         let cwd = turn.cwd.clone();
         drop(turn);

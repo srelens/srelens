@@ -441,20 +441,21 @@ pub async fn chat_send(
     // guarded by a `TempFile` per image so every one is cleaned up on any
     // exit from this function. A decode or write failure is reported as an
     // `Error` event and that image is skipped rather than aborting the whole
-    // turn. Only CODEX can actually use an attached image — it takes image
-    // files natively via `-i`. Claude and Cursor CANNOT: both have their
+    // turn. Only CODEX and COPILOT can actually use an attached image — they
+    // take image files natively (`-i`, `--attachment`; see
+    // `AgentKind::takes_images`). Claude and Cursor CANNOT: both have their
     // file-read tool denied by the sandbox (Claude's `Read` is in
     // `DISALLOWED_TOOLS`, Cursor's by `cursor_cli_config_json`), so a path
     // folded into the prompt is unreadable dead text. A Claude/Cursor turn with
     // attachments emits one note and proceeds text-only instead.
     let mut image_guards: Vec<TempFile> = Vec::new();
     let mut image_paths: Vec<String> = Vec::new();
-    if !matches!(kind, AgentKind::Codex) {
+    if !kind.takes_images() {
         if !images.is_empty() {
             sink.emit(
                 &channel,
                 serde_json::to_value(AgentEvent::Error {
-                    message: "image attachments are only supported with the Codex agent".to_string(),
+                    message: "image attachments are only supported with the Codex and GitHub Copilot agents".to_string(),
                 })
                 .unwrap(),
             );
@@ -481,7 +482,7 @@ pub async fn chat_send(
             // clean that up. Pushing after `write` would only ever guard a fully
             // successful write, leaking a partial file on the error path below.
             image_guards.push(TempFile(image_path.clone()));
-            // Owner-only: the path is exposed in Codex's `-i` argv, so another
+            // Owner-only: the path is exposed in the agent's argv, so another
             // local account could otherwise read the attachment from the shared
             // temp dir.
             if let Err(e) = write_private_file(&image_path, &bytes) {

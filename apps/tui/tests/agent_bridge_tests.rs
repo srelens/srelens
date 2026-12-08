@@ -1058,6 +1058,30 @@ fn stale_ai_session_events_are_rejected_after_conversation_rotation() {
     assert_eq!(state.cli_resume_id.as_deref(), Some("sess-2"));
 }
 
+/// #1120: a Copilot conversation started over leaves no session behind in
+/// Copilot's own store; another agent's id is never looked up there.
+#[tokio::test]
+async fn starting_a_copilot_chat_over_removes_its_copilot_session() {
+    use srelens_agent::adapter::AgentKind;
+    let home = tempfile::tempdir().unwrap();
+    let session = "a4f16191-3faf-498d-88d0-f62020151070";
+    let dir = home.path().join("session-state").join(session);
+
+    for (agent, gone) in [(AgentKind::Codex, false), (AgentKind::Copilot, true)] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{}").unwrap();
+        let mut state = srectl::views::assistant_view::AssistantViewState::for_context("kind-dev");
+        state.chat_agent = Some(agent);
+        state.cli_resume_id = Some(session.to_string());
+
+        state.reset_agent_chat_in(Some(home.path().to_path_buf()));
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(!dir.exists(), gone, "{agent:?}");
+        assert!(state.cli_resume_id.is_none());
+    }
+}
+
 #[tokio::test]
 async fn clear_conversation_deletes_old_chat_directory() {
     let chat_root = srectl::agent::process_cursor_chats_root();

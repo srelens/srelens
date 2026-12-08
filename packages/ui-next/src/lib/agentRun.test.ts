@@ -347,7 +347,7 @@ describe("the run store", () => {
   describe("a non-terminal error event", () => {
     it("does not turn a successful answer into an error turn", async () => {
       sendChat.mockImplementationOnce(async (_s, _t, _p, onEvent) => {
-        onEvent({ type: "error", message: "image attachments are only supported with the Codex agent" });
+        onEvent({ type: "error", message: "image attachments are only supported with the Codex and GitHub Copilot agents" });
         onEvent({ type: "textDelta", text: "## Findings\n\nThe rollout is healthy." });
         return null;
       });

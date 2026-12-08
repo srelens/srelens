@@ -1037,7 +1037,7 @@ fn each_agent_row_steps_through_its_own_fields() {
     assert_eq!(tab_round(&mut state), [Agent, Model, ApiKey, Timeout]);
     focus_agent(&mut state, 4);
     assert_eq!(state.focused_agent(), AgentKind::Copilot);
-    assert_eq!(tab_round(&mut state), [Agent, Timeout]);
+    assert_eq!(tab_round(&mut state), [Agent, Model, Timeout]);
     state.select_prev_field();
     assert_eq!(state.selected_field, Timeout, "back from Agent wraps round");
 

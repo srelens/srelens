@@ -42,6 +42,13 @@ impl AgentKind {
             AgentKind::Srelens => "srelens",
         }
     }
+
+    /// Whether the CLI is handed attached images as files: Codex with `-i`,
+    /// Copilot with `--attachment`. Claude's and Cursor's boxes deny the file
+    /// read a path in the prompt would need.
+    pub fn takes_images(self) -> bool {
+        matches!(self, AgentKind::Codex | AgentKind::Copilot)
+    }
 }
 
 /// What the WebView shows in the agent picker: each kind, whether it's usable,
@@ -123,6 +130,11 @@ pub struct ModelChoice {
 /// Claude Code has no model-listing command, so the picker offers the aliases
 /// its `--model` flag accepts.
 pub const CLAUDE_MODEL_ALIASES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+
+/// Copilot has no model-listing command either, and its models depend on the
+/// account's plan, so the picker offers the one id its `--model` help names;
+/// any other id is typed.
+pub const COPILOT_MODEL_ALIASES: [&str; 1] = ["auto"];
 
 /// The argv (after the binary) that prints `kind`'s models, or `None` when
 /// the CLI has no such command (Claude Code, Copilot — its models are listed
@@ -595,12 +607,15 @@ pub fn cursor_command(
 /// and npm's `copilot.cmd` shim (`is_batch_shim`) never sees it. Copilot has
 /// no system-prompt flag, so `CURSOR_GUIDANCE` rides in front of the prompt,
 /// as for Cursor. `--output-format=json` stays first: `with_model` puts
-/// `--model <id>` right after it.
+/// `--model <id>` right after it. Each of `image_paths` (files srelens wrote
+/// itself) goes as `--attachment <path>`, which Copilot sends to the model as
+/// an image on a new and on a resumed turn (verified live).
 pub fn copilot_command(
     binary: &str,
     prompt: &str,
     mcp_config_path: &str,
     empty_cwd: &str,
+    image_paths: &[String],
     resume: Option<&str>,
 ) -> AgentCommand {
     let mut args: Vec<String> = [
@@ -622,6 +637,9 @@ pub fn copilot_command(
     ]
     .map(str::to_string)
     .into();
+    for path in image_paths {
+        args.extend(["--attachment".to_string(), path.clone()]);
+    }
     if let Some(id) = resume {
         args.push(format!("--resume={id}"));
     }
@@ -1394,7 +1412,7 @@ mod tests {
     }
 
     fn copilot_cmd() -> AgentCommand {
-        copilot_command("/usr/bin/copilot", "Why is web-0 failing?", "/tmp/mcp.json", "/tmp/empty", None)
+        copilot_command("/usr/bin/copilot", "Why is web-0 failing?", "/tmp/mcp.json", "/tmp/empty", &[], None)
     }
 
     #[test]
@@ -1434,7 +1452,7 @@ mod tests {
     /// install on Windows) never sees its newlines or `%VAR%`s.
     #[test]
     fn copilots_prompt_travels_on_stdin_behind_the_guidance() {
-        let cmd = copilot_command("c", "--allow-all %PATH%\nnow", "/mcp.json", "/e", None);
+        let cmd = copilot_command("c", "--allow-all %PATH%\nnow", "/mcp.json", "/e", &[], None);
         assert_eq!(cmd.stdin.as_deref(), Some(&*format!("{CURSOR_GUIDANCE}\n\n--allow-all %PATH%\nnow")));
         assert!(!cmd.args.iter().any(|a| a.contains("PATH%") || a == "--allow-all" || a == "-p"), "{:?}", cmd.args);
     }
@@ -1442,9 +1460,30 @@ mod tests {
     #[test]
     fn copilot_resumes_a_session_with_the_whole_box_still_in_front() {
         let fresh = copilot_cmd();
-        let resumed = copilot_command("/usr/bin/copilot", "Why is web-0 failing?", "/tmp/mcp.json", "/tmp/empty", Some("sess-1"));
+        let resumed = copilot_command("/usr/bin/copilot", "Why is web-0 failing?", "/tmp/mcp.json", "/tmp/empty", &[], Some("sess-1"));
         assert_eq!(resumed.args.last().map(String::as_str), Some("--resume=sess-1"));
         assert_eq!(resumed.args[..resumed.args.len() - 1], fresh.args[..]);
+    }
+
+    /// `--attachment` reaches the model as an image on a new and on a resumed
+    /// turn, with the prompt still on stdin (verified live, 1.0.122).
+    #[test]
+    fn copilot_attaches_each_image_ahead_of_the_session_it_resumes() {
+        let images = ["/tmp/a.png".to_string(), "/tmp/b.png".to_string()];
+        let cmd = copilot_command("/usr/bin/copilot", "Why is web-0 failing?", "/tmp/mcp.json", "/tmp/empty", &images, Some("sess-1"));
+        let n = cmd.args.len();
+        assert_eq!(cmd.args[n - 5..], ["--attachment", "/tmp/a.png", "--attachment", "/tmp/b.png", "--resume=sess-1"]);
+        assert_eq!(cmd.args[..n - 5], copilot_cmd().args[..]);
+    }
+
+    /// Codex takes image files with `-i` and Copilot with `--attachment`;
+    /// Claude's and Cursor's boxes deny the file read a path would need.
+    #[test]
+    fn only_codex_and_copilot_are_handed_attached_images() {
+        assert!(AgentKind::Codex.takes_images());
+        assert!(AgentKind::Copilot.takes_images());
+        assert!(!AgentKind::Claude.takes_images());
+        assert!(!AgentKind::Cursor.takes_images());
     }
 
     #[test]

@@ -188,6 +188,13 @@ fn read_session(dir: &Path, id: &str) -> Result<Session, String> {
     serde_json::from_str(&raw).map_err(|e| format!("corrupt session {}: {e}", path.display()))
 }
 
+/// The Copilot session a saved chat was held in, if Copilot was its agent:
+/// what `chat_history_delete` removes from Copilot's own store with the chat.
+fn copilot_session_of(dir: &Path, id: &str) -> Option<String> {
+    let session = read_session(dir, id).ok()?;
+    (session.agent_kind.as_deref() == Some("copilot")).then_some(session.cli_session_id)?
+}
+
 /// Whether a session with this id is saved — what keeps its Cursor chat
 /// across a restart (`assistant::sweep_cursor_state`).
 pub(crate) fn is_saved(dir: &Path, id: &str) -> bool {
@@ -285,20 +292,32 @@ pub fn chat_history_save(app: AppHandle, session: Session) -> Result<(), String>
     save_session(&resolve_sessions_dir(&app)?, &session)
 }
 
-/// Delete a chat session's file, its index entry, and its Cursor chat.
+/// Delete a chat session's file, its index entry, its Cursor chat, and the
+/// Copilot session it was held in (#1120).
 #[tauri::command]
 pub fn chat_history_delete(
     app: AppHandle,
     id: String,
     chats: tauri::State<'_, crate::assistant::ChatManager>,
 ) -> Result<(), String> {
+    let dir = resolve_sessions_dir(&app)?;
+    // Read before the file that names it goes.
+    let copilot_session = copilot_session_of(&dir, &id);
     delete_session(
-        &resolve_sessions_dir(&app)?,
+        &dir,
         &crate::assistant::cursor_state_dir(&app)?,
         &crate::llm_agent::native_state_dir(&app)?,
         &chats.cursor_chats,
         &id,
-    )
+    )?;
+    // The chat is gone either way: a session Copilot still holds open (a turn
+    // running in another window) is logged, not reported as a failed delete.
+    if let (Some(session), Some(home)) = (copilot_session, srelens_agent::copilot_home()) {
+        if let Err(e) = srelens_agent::remove_copilot_session(&home, &session) {
+            log::warn!("{e}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -487,6 +506,24 @@ mod tests {
 
         assert!(!cursor_chats.join("gone").exists(), "Cursor's store, tool results and all, goes with the chat (#952)");
         assert!(cursor_chats.join("stays").exists());
+    }
+
+    /// Only a Copilot chat names a Copilot session to remove with it: another
+    /// agent's id is not one, and Codex's is a UUID too.
+    #[test]
+    fn only_a_copilot_chat_names_a_copilot_session() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let mut copilot = sample_session("mine", 1);
+        copilot.agent_kind = Some("copilot".to_string());
+        copilot.cli_session_id = Some("a4f16191-3faf-498d-88d0-f62020151070".to_string());
+        save_session(&dir, &copilot).unwrap();
+        save_session(&dir, &sample_session("codex", 1)).unwrap();
+
+        assert_eq!(copilot_session_of(&dir, "mine").as_deref(), Some("a4f16191-3faf-498d-88d0-f62020151070"));
+        assert_eq!(copilot_session_of(&dir, "codex"), None);
+        assert_eq!(copilot_session_of(&dir, "never-saved"), None);
+        assert_eq!(copilot_session_of(&dir, ".."), None);
     }
 
     #[test]

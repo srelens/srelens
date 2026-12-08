@@ -81,6 +81,42 @@ pub fn remove_cursor_chats(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Where the Copilot CLI keeps its state: `COPILOT_HOME`, else `.copilot` in
+/// the user's home directory.
+pub fn copilot_home() -> Option<std::path::PathBuf> {
+    copilot_home_in(std::env::var_os("COPILOT_HOME"), std::env::home_dir())
+}
+
+fn copilot_home_in(
+    copilot_home: Option<std::ffi::OsString>,
+    user_home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    match copilot_home.filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => user_home.map(|home| home.join(".copilot")),
+    }
+}
+
+/// Remove one Copilot session's directory (`session-state/<id>` under
+/// `home`: its event log, tool results included, and its checkpoints), so it
+/// lasts as long as the srelens chat it belongs to. Tolerates `NotFound`.
+///
+/// `id` comes from a saved file, so it must be a plain hyphenated UUID, as
+/// every Copilot session id is: `..` would otherwise remove the user's whole
+/// Copilot home.
+///
+/// ponytail: Copilot's `session-store.db` (SQLite) keeps a row per turn with
+/// the user's message and the reply, and the CLI has no command that deletes
+/// a session. Those rows stay; removing them means editing Copilot's own
+/// database, to be done only if the CLI grows a delete command.
+pub fn remove_copilot_session(home: &std::path::Path, id: &str) -> Result<(), String> {
+    if id.len() != 36 || uuid::Uuid::try_parse(id).is_err() {
+        return Err(format!("invalid Copilot session id {id:?}"));
+    }
+    let dir = home.join("session-state").join(id);
+    remove_cursor_chats(&dir).map_err(|e| format!("could not delete {}: {e}", dir.display()))
+}
+
 #[cfg(test)]
 mod session_id_tests {
     use super::stream_session_id;
@@ -187,6 +223,45 @@ mod session_id_tests {
         assert!(cursor_chat_dir(root, "..").is_err());
         assert!(cursor_chat_dir(root, "foo/bar").is_err());
         assert!(cursor_chat_dir(root, "/absolute").is_err());
+    }
+
+    #[test]
+    fn copilot_home_is_copilot_home_when_set_else_dot_copilot_under_the_users_home() {
+        use super::copilot_home_in;
+        let home = Some(std::path::PathBuf::from("/home/u"));
+        assert_eq!(copilot_home_in(Some("/x/copilot".into()), home.clone()), Some("/x/copilot".into()));
+        assert_eq!(copilot_home_in(None, home.clone()), Some(std::path::Path::new("/home/u").join(".copilot")));
+        assert_eq!(copilot_home_in(Some("".into()), home), Some(std::path::Path::new("/home/u").join(".copilot")));
+        assert_eq!(copilot_home_in(None, None), None);
+    }
+
+    #[test]
+    fn removing_a_copilot_session_removes_its_directory_and_nothing_beside_it() {
+        use super::remove_copilot_session;
+        let home = std::env::temp_dir().join(format!("srelens-copilot-home-{}", uuid::Uuid::new_v4()));
+        let state = home.join("session-state");
+        let (mine, other) = ("a4f16191-3faf-498d-88d0-f62020151070", "8d9c6120-8070-4229-9146-7460f1faa612");
+        for id in [mine, other] {
+            std::fs::create_dir_all(state.join(id).join("checkpoints")).unwrap();
+            std::fs::write(state.join(id).join("events.jsonl"), "{}").unwrap();
+        }
+        std::fs::write(home.join("config.json"), "{}").unwrap();
+
+        assert_eq!(remove_copilot_session(&home, mine), Ok(()));
+        assert!(!state.join(mine).exists());
+        assert!(state.join(other).join("events.jsonl").exists());
+        assert!(home.join("config.json").exists());
+        // Gone already: deleting is idempotent.
+        assert_eq!(remove_copilot_session(&home, mine), Ok(()));
+
+        // The id comes from a saved file. Anything but a UUID is refused, so
+        // no id can name the store itself or a directory outside it.
+        for bad in ["", ".", "..", "../..", "a/b", "checkpoints", "{a4f16191-3faf-498d-88d0-f62020151070}", "a4f161913faf498d88d0f62020151070"] {
+            assert!(remove_copilot_session(&home, bad).is_err(), "{bad:?}");
+        }
+        assert!(state.join(other).join("events.jsonl").exists());
+        assert!(home.join("config.json").exists());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
