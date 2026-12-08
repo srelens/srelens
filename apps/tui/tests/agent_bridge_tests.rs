@@ -1082,6 +1082,31 @@ async fn starting_a_copilot_chat_over_removes_its_copilot_session() {
     }
 }
 
+/// #1120: srectl keeps no conversation past its own exit, so every Copilot
+/// session a turn of this process named goes from Copilot's store then. The
+/// turn itself records it: a quit can come before the Assistant has read the
+/// `ai_session` event, and a split's parked pane is not the open chat.
+#[tokio::test]
+async fn a_copilot_session_named_by_a_turn_is_removed_when_srectl_exits() {
+    let session = "5b1c7e0a-3c55-4a8e-9f0e-2d6a4c1b9e77";
+    let line = format!(r#"{{"type":"session.start","data":{{"sessionId":"{session}"}}}}"#);
+    let bin = tempfile::tempdir().unwrap();
+    let cli = fake_claude(bin.path(), &format!("@echo {line}\r\n"), &format!("echo '{line}'"));
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("session-state").join(session);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = unbounded_channel();
+    let root = tempfile::tempdir().unwrap();
+
+    run_cli_agent_turn(cli_turn(AgentKind::Copilot, cli, tx, root.path())).await;
+    // Nothing reads the turn's events: the screen never learns the id.
+    drop(rx);
+    assert!(dir.exists());
+
+    srectl::agent::cleanup_process_copilot_sessions(home.path());
+    assert!(!dir.exists());
+}
+
 #[tokio::test]
 async fn clear_conversation_deletes_old_chat_directory() {
     let chat_root = srectl::agent::process_cursor_chats_root();

@@ -4421,6 +4421,20 @@ async fn stopping_the_assistant_turns_ends_every_one_before_returning() {
     use std::sync::atomic::Ordering;
     let _settings = common::env::isolate_settings();
     let (mut app, _rx) = common::app().await;
+    // A split's other pane is parked outside the open chat and the background ones.
+    let (parked, parked_ended) = endless_turn();
+    let mut pane = srectl::mux::ClusterPaneState::extract_from_app(&mut app);
+    pane.assistant_state.task = Some(parked);
+    app.mux_state = Some(srectl::mux::MuxState {
+        focused_pane: 1,
+        split_ratio: 50,
+        is_dragging_divider: false,
+        pane_rects: Default::default(),
+        picker: None,
+        inactive_pane: Some(pane),
+        parked_metrics_tick_counter: 0,
+        parked_helm_tick_counter: 0,
+    });
     let (here, here_ended) = endless_turn();
     let (there, there_ended) = endless_turn();
     app.assistant_state.task = Some(here);
@@ -4429,45 +4443,11 @@ async fn stopping_the_assistant_turns_ends_every_one_before_returning() {
     background.task = Some(there);
     app.assistant_states
         .insert("other-cluster".to_string(), background);
-
     app.stop_assistant_turns().await;
 
     assert!(here_ended.load(Ordering::SeqCst), "the open context's turn");
     assert!(there_ended.load(Ordering::SeqCst), "a background turn");
-}
-
-/// #1120: srectl keeps no conversation past its own exit, so every Copilot
-/// session it is still holding, in the open context and in the background,
-/// goes from Copilot's store then; another agent's session id is left alone.
-#[tokio::test]
-async fn leaving_srectl_removes_the_copilot_sessions_it_was_holding() {
-    use srelens_agent::adapter::AgentKind;
-    let _settings = common::env::isolate_settings();
-    let (mut app, _rx) = common::app().await;
-    let home = tempfile::tempdir().unwrap();
-    let dir = |id: &str| home.path().join("session-state").join(id);
-    let (here, there, codex) = (
-        "a4f16191-3faf-498d-88d0-f62020151070",
-        "8d9c6120-8070-4229-9146-7460f1faa612",
-        "01a15e55-92e4-7cb3-81c4-9688adf89849",
-    );
-    for id in [here, there, codex] {
-        std::fs::create_dir_all(dir(id)).unwrap();
-    }
-    app.assistant_state.chat_agent = Some(AgentKind::Copilot);
-    app.assistant_state.cli_resume_id = Some(here.to_string());
-    for (ctx, agent, id) in [("b", AgentKind::Copilot, there), ("c", AgentKind::Codex, codex)] {
-        let mut background = srectl::views::assistant_view::AssistantViewState::for_context(ctx);
-        background.chat_agent = Some(agent);
-        background.cli_resume_id = Some(id.to_string());
-        app.assistant_states.insert(ctx.to_string(), background);
-    }
-
-    app.remove_copilot_sessions(home.path());
-
-    assert!(!dir(here).exists(), "the open context's session");
-    assert!(!dir(there).exists(), "a background context's session");
-    assert!(dir(codex).exists(), "a Codex thread id is not a Copilot session");
+    assert!(parked_ended.load(Ordering::SeqCst), "the parked pane's turn");
 }
 
 #[tokio::test]
