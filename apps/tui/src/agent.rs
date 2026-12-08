@@ -658,6 +658,7 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
         AgentKind::Codex => srelens_agent::codex::parse_line,
         // `prepare_turn` refused the native agent above.
         AgentKind::Cursor | AgentKind::Srelens => srelens_agent::cursor::parse_line,
+        AgentKind::Copilot => srelens_agent::copilot::parse_line,
     };
 
     let cmd = with_cursor_key(prepared.cmd.clone(), cursor_key.as_deref());

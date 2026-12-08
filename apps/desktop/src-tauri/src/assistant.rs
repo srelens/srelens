@@ -13,19 +13,21 @@ use srelens_streams::sink::EventSink;
 const CLAUDE_INSTALL: &str = "https://docs.anthropic.com/en/docs/claude-code/setup";
 const CODEX_INSTALL: &str = "https://developers.openai.com/codex/cli/";
 const CURSOR_INSTALL: &str = "https://docs.cursor.com/en/cli/overview";
+const COPILOT_INSTALL: &str = "https://docs.github.com/copilot/how-tos/copilot-cli";
 
 fn install_url(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => CLAUDE_INSTALL,
         AgentKind::Codex => CODEX_INSTALL,
         AgentKind::Cursor => CURSOR_INSTALL,
+        AgentKind::Copilot => COPILOT_INSTALL,
         // The native agent installs nothing — it needs an API key, not a CLI.
         AgentKind::Srelens => "",
     }
 }
 
-/// No agent is gated: Claude, Codex, and Cursor are each boxed to srelens's
-/// own MCP tools (see `srelens_agent::turn::prepare_turn`) and all three connect
+/// No agent is gated: Claude, Codex, Cursor and Copilot are each boxed to srelens's
+/// own MCP tools (see `srelens_agent::turn::prepare_turn`) and all four connect
 /// and are selectable. Kept as a function (rather than deleted) so a future
 /// agent that isn't ready can gate from here again.
 fn is_gated(_kind: AgentKind) -> bool {
@@ -48,7 +50,7 @@ fn detect(kind: AgentKind, resolve: impl Fn(&str) -> Option<String>) -> AgentInf
     }
 }
 
-/// Enumerate every agent with its availability, for the picker: the three CLIs
+/// Enumerate every agent with its availability, for the picker: the four CLIs
 /// (resolved on PATH) plus srelens's native agent (always listed, "available"
 /// once a key is configured for the default provider).
 #[tauri::command]
@@ -60,6 +62,7 @@ pub async fn agent_list(app: tauri::AppHandle) -> Result<Vec<AgentInfo>, String>
         detect(AgentKind::Claude, resolve),
         detect(AgentKind::Codex, resolve),
         detect(AgentKind::Cursor, resolve),
+        detect(AgentKind::Copilot, resolve),
     ])
 }
 
@@ -312,7 +315,7 @@ pub(crate) use srelens_agent::turn::CursorChatsInUse;
 pub(crate) use srelens_agent::{cursor_chat_dir, next_resume_id, remove_cursor_chats};
 
 /// Parse the frontend's serialized `AgentKind` tag — the exact camelCase
-/// string serde emits for the enum ("claude"/"codex"/"cursor") — back into
+/// string serde emits for the enum ("claude"/"codex"/"cursor"/"copilot") — back into
 /// the enum. Errors on anything else rather than silently defaulting: an
 /// unrecognized value is a frontend/backend skew bug, not something to paper
 /// over by falling back to some default agent.
@@ -321,6 +324,7 @@ fn parse_agent_kind(kind: &str) -> Result<AgentKind, String> {
         "claude" => Ok(AgentKind::Claude),
         "codex" => Ok(AgentKind::Codex),
         "cursor" => Ok(AgentKind::Cursor),
+        "copilot" => Ok(AgentKind::Copilot),
         "srelens" => Ok(AgentKind::Srelens),
         _ => Err("unknown agent".to_string()),
     }
@@ -519,6 +523,7 @@ pub async fn chat_send(
         AgentKind::Claude => srelens_agent::claude::parse_line,
         AgentKind::Codex => srelens_agent::codex::parse_line,
         AgentKind::Cursor => srelens_agent::cursor::parse_line,
+        AgentKind::Copilot => srelens_agent::copilot::parse_line,
         AgentKind::Srelens => unreachable!("native agent dispatched before the CLI path"),
     };
 
@@ -725,10 +730,19 @@ mod tests {
     }
 
     #[test]
+    fn copilot_is_listed_with_its_install_page_and_is_not_gated() {
+        let info = detect(AgentKind::Copilot, |bin| (bin == "copilot").then(|| "/usr/bin/copilot".into()));
+        assert!(info.available && !info.gated);
+        assert_eq!(info.label, "GitHub Copilot");
+        assert_eq!(info.install_url, "https://docs.github.com/copilot/how-tos/copilot-cli");
+    }
+
+    #[test]
     fn parse_agent_kind_maps_each_serialized_tag_to_its_enum_variant() {
         assert_eq!(parse_agent_kind("claude"), Ok(AgentKind::Claude));
         assert_eq!(parse_agent_kind("codex"), Ok(AgentKind::Codex));
         assert_eq!(parse_agent_kind("cursor"), Ok(AgentKind::Cursor));
+        assert_eq!(parse_agent_kind("copilot"), Ok(AgentKind::Copilot));
         assert_eq!(parse_agent_kind("srelens"), Ok(AgentKind::Srelens));
     }
 

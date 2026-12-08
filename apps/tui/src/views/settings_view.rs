@@ -435,11 +435,12 @@ impl SettingsViewState {
 }
 
 /// The Assistant's agents, in the order their rows are listed.
-const AGENTS: [AgentKind; 4] = [
+const AGENTS: [AgentKind; 5] = [
     AgentKind::Srelens,
     AgentKind::Claude,
     AgentKind::Codex,
     AgentKind::Cursor,
+    AgentKind::Copilot,
 ];
 
 /// An agent row's fields: the agent and its model, and for a local agent its
@@ -459,6 +460,9 @@ fn agent_fields(kind: AgentKind) -> &'static [SettingField] {
             SettingField::Model,
             SettingField::Timeout,
         ],
+        // No Model: Copilot has no command that lists its models, so a turn
+        // runs on the one Copilot itself is set to (`/model` in `copilot`).
+        AgentKind::Copilot => &[SettingField::Agent, SettingField::Timeout],
     }
 }
 
@@ -748,13 +752,20 @@ fn provider_field_lines(state: &SettingsViewState, provider: AiProvider) -> Vec<
 fn agent_field_lines(state: &SettingsViewState, kind: AgentKind) -> Vec<Line<'static>> {
     let focus = |field| state.selected_field == field;
     let dim = Style::default().fg(Theme::DIM);
-    let mut lines = vec![Line::from(vec![
-        Span::styled("   Model:   ", label_style(focus(SettingField::Model))),
-        Span::styled(
-            agent_model(state, kind),
-            value_style(focus(SettingField::Model)),
-        ),
-    ])];
+    let mut lines = vec![if kind == AgentKind::Copilot {
+        Line::from(vec![
+            Span::styled("   Model:   ", label_style(false)),
+            Span::styled("the one set in Copilot (/model in copilot)", dim),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("   Model:   ", label_style(focus(SettingField::Model))),
+            Span::styled(
+                agent_model(state, kind),
+                value_style(focus(SettingField::Model)),
+            ),
+        ])
+    }];
     if kind == AgentKind::Cursor {
         let unset = Span::styled("auto (uses logged-in cursor auth or CURSOR_API_KEY)", dim);
         lines.push(Line::from(vec![
@@ -1093,6 +1104,14 @@ fn render_model_picker(f: &mut Frame, area: Rect, picker: &ModelPicker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copilot has no command that lists its models (only `/model` in its own
+    /// session), so its row offers no picker that could only fail.
+    #[test]
+    fn copilot_is_an_agent_row_with_a_timeout_and_no_model_picker() {
+        assert!(AGENTS.contains(&AgentKind::Copilot));
+        assert_eq!(agent_fields(AgentKind::Copilot), [SettingField::Agent, SettingField::Timeout]);
+    }
 
     fn choice(id: &str, label: &str) -> ModelChoice {
         ModelChoice {

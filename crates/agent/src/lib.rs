@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 pub mod cursor;
 pub mod event;
 pub mod turn;
@@ -17,12 +18,17 @@ pub mod turn;
 /// line of a turn is enough to learn the id that `--resume` needs on the
 /// next turn. Codex names its thread once, as `thread_id` on the turn's
 /// `thread.started` line — the id `codex_command` resumes (#215). Never
+/// Copilot names its session as `data.sessionId` on the turn's first line
+/// (`session.start`, or `session.resume`) and again as a top-level `sessionId`
+/// on its last (`result`) (#1120). Never
 /// errors: a non-JSON or id-less line yields `None`, matching the parsers'
 /// tolerance above.
 pub fn stream_session_id(line: &str) -> Option<String> {
     let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
     let id = match v.get("type").and_then(|t| t.as_str()) {
         Some("thread.started") => v.get("thread_id"),
+        Some("session.start" | "session.resume") => v.get("data").and_then(|d| d.get("sessionId")),
+        Some("result") => v.get("session_id").or_else(|| v.get("sessionId")),
         _ => v.get("session_id"),
     };
     id.and_then(|s| s.as_str()).map(str::to_string)
@@ -107,6 +113,16 @@ mod session_id_tests {
             stream_session_id(line).as_deref(),
             Some("01a15e55-92e4-7cb3-81c4-9688adf89849")
         );
+    }
+
+    #[test]
+    fn copilot_names_its_session_when_it_starts_and_again_on_its_result_line() {
+        // Abridged from real `copilot --output-format=json` lines (1.0.122).
+        let start = r#"{"type":"session.start","data":{"sessionId":"a4f16191-3faf-498d-88d0-f62020151070","version":1,"producer":"copilot-agent"},"id":"d8","parentId":null}"#;
+        let result = r#"{"type":"result","timestamp":"2026-12-08T16:52:35.274Z","sessionId":"a4f16191-3faf-498d-88d0-f62020151070","exitCode":0,"usage":{"premiumRequests":0}}"#;
+        for line in [start, result] {
+            assert_eq!(stream_session_id(line).as_deref(), Some("a4f16191-3faf-498d-88d0-f62020151070"));
+        }
     }
 
     #[test]

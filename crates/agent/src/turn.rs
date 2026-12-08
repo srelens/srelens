@@ -332,7 +332,7 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
                 _cursor_turn: Some(turn),
             })
         }
-        AgentKind::Claude | AgentKind::Codex => {
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Copilot => {
             // A fresh, empty scratch directory for the agent's CWD — never the
             // srelens process's own working directory (the user's repo or home) —
             // so a tool that tried to enumerate its surroundings would find nothing.
@@ -343,7 +343,8 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
             let cwd = create_private_dir(spec.temp_dir, &format!("srelens-agent-cwd-{}", spec.session))?;
             let cwd_guard = TempDir(cwd.clone());
 
-            // Only Claude reads its MCP server config from a file (`--mcp-config`);
+            // Claude and Copilot read their MCP server config from a file
+            // (`--mcp-config`, `--additional-mcp-config @file`);
             // Codex gets the same server via `-c` TOML overrides plus its bearer
             // token in `env` (see `codex_command`), so no config file is written for
             // it at all. The guard is kept on the turn, so its `Drop` (removing the
@@ -356,13 +357,22 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
             // can't take a newline in argv and expand `%VAR%` in it: their
             // prompt goes on stdin instead (see `is_batch_shim`).
             let shim = crate::adapter::is_batch_shim(spec.binary);
-            let cmd = if spec.kind == AgentKind::Claude {
+            let cmd = if spec.kind != AgentKind::Codex {
                 let cfg = crate::adapter::McpConfig::http(spec.mcp_url, spec.token);
                 let cfg_path = spec.temp_dir.join(format!("srelens-mcp-{}.json", spec.session));
                 write_private_file(&cfg_path, &serde_json::to_vec(&cfg).unwrap()).map_err(|e| e.to_string())?;
                 config_guard = Some(TempFile(cfg_path.clone()));
                 let effective_prompt = prompt_with_images(spec.prompt, spec.image_paths);
-                if shim {
+                if spec.kind == AgentKind::Copilot {
+                    // The bare prompt: nothing in Copilot's box can read an image.
+                    crate::adapter::copilot_command(
+                        spec.binary,
+                        spec.prompt,
+                        &cfg_path.to_string_lossy(),
+                        &cwd.to_string_lossy(),
+                        spec.resume,
+                    )
+                } else if shim {
                     // The system prompt has newlines too, so it goes by file.
                     let sys_path = spec.temp_dir.join(format!("srelens-sysprompt-{}.txt", spec.session));
                     sysprompt_guard = Some(TempFile(sys_path.clone()));
@@ -865,6 +875,30 @@ mod tests {
     }
 
     #[test]
+    fn a_copilot_turn_runs_in_an_empty_private_dir_with_a_private_config_both_gone_with_the_turn() {
+        let f = TurnFixture::new();
+        let turn = prepare_turn(&TurnSpec {
+            resume: Some("prev-1"),
+            model: Some("m-1"),
+            ..f.spec(AgentKind::Copilot)
+        })
+        .unwrap();
+        let at = turn.cmd.args.iter().position(|a| a == "--additional-mcp-config").expect("its MCP config");
+        let config = std::path::PathBuf::from(turn.cmd.args[at + 1].strip_prefix('@').expect("an @file, not inline JSON"));
+        assert!(std::fs::read_to_string(&config).unwrap().contains("Bearer turn-token"));
+        assert!(!turn.cmd.args.iter().any(|a| a.contains("turn-token")), "the token never rides in argv");
+        assert!(turn.cmd.args.windows(2).any(|w| w[0] == "-C" && std::path::Path::new(&w[1]) == turn.cwd));
+        assert_eq!(std::fs::read_dir(&turn.cwd).unwrap().count(), 0);
+        assert!(turn.cmd.args.iter().any(|a| a == "--resume=prev-1"), "{:?}", turn.cmd.args);
+        assert_eq!(turn.cmd.args[1..3], ["--model", "m-1"]);
+        assert!(turn.cmd.stdin.as_deref().is_some_and(|p| p.ends_with("in which node is that pod running?")));
+        let cwd = turn.cwd.clone();
+        drop(turn);
+        assert!(!config.exists(), "the turn's bearer token must not outlive it");
+        assert!(!cwd.exists());
+    }
+
+    #[test]
     fn a_cursor_turn_is_prepare_cursor_turn() {
         let f = TurnFixture::new();
         let turn = prepare_turn(&TurnSpec { conversation: Some("conv-1"), ..f.spec(AgentKind::Cursor) }).unwrap();
@@ -886,7 +920,7 @@ mod tests {
         let f = TurnFixture::new();
         let temp = f.root.0.join("tmp");
         std::fs::create_dir(&temp).unwrap();
-        for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Cursor] {
+        for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Cursor, AgentKind::Copilot] {
             for session in ["", ".", "..", "a/b", "x/../../out"] {
                 let turn = prepare_turn(&TurnSpec { session, temp_dir: &temp, ..f.spec(kind) });
                 assert!(turn.is_err(), "{kind:?} with session {session:?}");

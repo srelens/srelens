@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Which agent backs a turn. The first three shell out to their vendor CLIs;
+/// Which agent backs a turn. The first four shell out to their vendor CLIs;
 /// `Srelens` is srelens's own in-process agent, which talks directly to a
 /// provider API with the user's key and needs no external binary at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -14,6 +14,7 @@ pub enum AgentKind {
     Claude,
     Codex,
     Cursor,
+    Copilot,
     #[default]
     Srelens,
 }
@@ -26,6 +27,7 @@ impl AgentKind {
             AgentKind::Claude => Some("claude"),
             AgentKind::Codex => Some("codex"),
             AgentKind::Cursor => Some("cursor-agent"),
+            AgentKind::Copilot => Some("copilot"),
             AgentKind::Srelens => None,
         }
     }
@@ -35,6 +37,7 @@ impl AgentKind {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
             AgentKind::Cursor => "Cursor",
+            AgentKind::Copilot => "GitHub Copilot",
             // Lowercase brand, deliberately.
             AgentKind::Srelens => "srelens",
         }
@@ -122,18 +125,19 @@ pub struct ModelChoice {
 pub const CLAUDE_MODEL_ALIASES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
 /// The argv (after the binary) that prints `kind`'s models, or `None` when
-/// the CLI has no such command (Claude Code, and the native agent, which has
-/// no CLI at all).
+/// the CLI has no such command (Claude Code, Copilot — its models are listed
+/// only by `/model` in an interactive session — and the native agent, which
+/// has no CLI at all).
 pub fn model_list_args(kind: AgentKind) -> Option<&'static [&'static str]> {
     match kind {
         AgentKind::Codex => Some(&["debug", "models"]),
         AgentKind::Cursor => Some(&["models"]),
-        AgentKind::Claude | AgentKind::Srelens => None,
+        AgentKind::Claude | AgentKind::Copilot | AgentKind::Srelens => None,
     }
 }
 
 impl AgentCommand {
-    /// Run on `model`: Codex takes `-m <id>`, Claude Code and Cursor
+    /// Run on `model`: Codex takes `-m <id>`, Claude Code, Cursor and Copilot
     /// `--model <id>`, put right after the first arg (`exec` / `-p`) so the
     /// rest of the argv, and the trailing prompt, stay as built. `None`, an
     /// id `valid_model_id` refuses, and the native agent (it has no CLI)
@@ -141,7 +145,7 @@ impl AgentCommand {
     pub fn with_model(mut self, kind: AgentKind, model: Option<&str>) -> Self {
         let flag = match kind {
             AgentKind::Codex => "-m",
-            AgentKind::Claude | AgentKind::Cursor => "--model",
+            AgentKind::Claude | AgentKind::Cursor | AgentKind::Copilot => "--model",
             AgentKind::Srelens => return self,
         };
         if let Some(id) = model.filter(|id| valid_model_id(id)) {
@@ -559,6 +563,72 @@ pub fn cursor_command(
         args,
         env: vec![(CURSOR_CONFIG_DIR_ENV.to_string(), config_dir.to_string())],
         stdin: None,
+    }
+}
+
+/// Build the GitHub Copilot CLI (`copilot`) argv. These exact flags were
+/// verified live against copilot 1.0.122 (#1120), with a capture server
+/// standing in for the model, to box it to srelens's MCP tools.
+///
+/// SECURITY-CRITICAL: `--available-tools=srelens` is the box, and it is an
+/// allowlist, not a deny-list: the model is offered the tools of the MCP
+/// server named `srelens` and nothing else. Without it a turn offered 28
+/// tools (PowerShell, file view/create/edit, web fetch, sub-agents, the GitHub
+/// MCP server, …); with it, srelens's alone, and a call to any other name
+/// comes back "Tool 'powershell' does not exist" even under
+/// `--allow-all-tools`. A server the user has in `~/.copilot/mcp-config.json`
+/// is still started but its tools are not offered, and one of theirs named
+/// `srelens` loses to `--additional-mcp-config`, which is read last.
+/// `--allow-tool=srelens` is what lets the calls run: a `-p`-style turn cannot
+/// ask, so Copilot would refuse every MCP call itself and srelens's own
+/// consent gate would never be asked. The rest shut out what is not a tool:
+/// the built-in GitHub MCP servers, the user's and the directory's custom
+/// instructions, the question form, the temp directory (where the config
+/// below lives), and the sync of the session's history to the user's GitHub
+/// account. `--resume` takes every flag a fresh turn does, so a follow-up is
+/// boxed the same. Do not change these flags without re-verifying live.
+///
+/// The MCP bearer token travels only in the file at `mcp_config_path` (an
+/// `McpConfig`, as Claude's), never in argv or env. The prompt goes on stdin,
+/// which Copilot reads when given no `-p`: there it cannot pass for a flag,
+/// and npm's `copilot.cmd` shim (`is_batch_shim`) never sees it. Copilot has
+/// no system-prompt flag, so `CURSOR_GUIDANCE` rides in front of the prompt,
+/// as for Cursor. `--output-format=json` stays first: `with_model` puts
+/// `--model <id>` right after it.
+pub fn copilot_command(
+    binary: &str,
+    prompt: &str,
+    mcp_config_path: &str,
+    empty_cwd: &str,
+    resume: Option<&str>,
+) -> AgentCommand {
+    let mut args: Vec<String> = [
+        "--output-format=json",
+        "--stream=on",
+        "--no-color",
+        "--no-auto-update",
+        "--available-tools=srelens",
+        "--allow-tool=srelens",
+        "--disable-builtin-mcps",
+        "--no-custom-instructions",
+        "--no-ask-user",
+        "--disallow-temp-dir",
+        "--sync-session=off",
+        "-C",
+        empty_cwd,
+        "--additional-mcp-config",
+        &format!("@{mcp_config_path}"),
+    ]
+    .map(str::to_string)
+    .into();
+    if let Some(id) = resume {
+        args.push(format!("--resume={id}"));
+    }
+    AgentCommand {
+        program: binary.to_string(),
+        args,
+        env: Vec::new(),
+        stdin: Some(format!("{CURSOR_GUIDANCE}\n\n{prompt}")),
     }
 }
 
@@ -1320,6 +1390,68 @@ mod tests {
         assert_eq!(model_list_args(AgentKind::Cursor), Some(&["models"][..]));
         assert_eq!(model_list_args(AgentKind::Claude), None);
         assert_eq!(model_list_args(AgentKind::Srelens), None);
+    }
+
+    fn copilot_cmd() -> AgentCommand {
+        copilot_command("/usr/bin/copilot", "Why is web-0 failing?", "/tmp/mcp.json", "/tmp/empty", None)
+    }
+
+    #[test]
+    fn copilot_is_the_copilot_binary_with_no_model_listing_command() {
+        assert_eq!(AgentKind::Copilot.binary(), Some("copilot"));
+        assert_eq!(AgentKind::Copilot.label(), "GitHub Copilot");
+        assert_eq!(model_list_args(AgentKind::Copilot), None);
+        assert_eq!(serde_json::to_string(&AgentKind::Copilot).unwrap(), r#""copilot""#);
+    }
+
+    /// The box, verified live against copilot 1.0.122 (#1120): the model is
+    /// offered srelens's MCP tools and nothing else.
+    #[test]
+    fn copilot_is_offered_only_the_srelens_mcp_tools() {
+        let cmd = copilot_cmd();
+        assert_eq!(cmd.program, "/usr/bin/copilot");
+        for flag in [
+            "--output-format=json",
+            "--available-tools=srelens",
+            "--allow-tool=srelens",
+            "--disable-builtin-mcps",
+            "--no-custom-instructions",
+            "--no-ask-user",
+            "--disallow-temp-dir",
+            "--sync-session=off",
+        ] {
+            assert!(cmd.args.iter().any(|a| a == flag), "missing {flag}: {:?}", cmd.args);
+        }
+        assert!(cmd.args.windows(2).any(|w| w == ["--additional-mcp-config", "@/tmp/mcp.json"]));
+        assert!(cmd.args.windows(2).any(|w| w == ["-C", "/tmp/empty"]));
+        // Nothing that approves a tool outside the box.
+        assert!(!cmd.args.iter().any(|a| a.starts_with("--allow-all") || a == "--yolo"), "{:?}", cmd.args);
+        assert!(cmd.env.is_empty(), "the bearer token rides in the config file only");
+    }
+
+    /// On stdin a prompt cannot pass for a flag, and a `.cmd` shim (npm's
+    /// install on Windows) never sees its newlines or `%VAR%`s.
+    #[test]
+    fn copilots_prompt_travels_on_stdin_behind_the_guidance() {
+        let cmd = copilot_command("c", "--allow-all %PATH%\nnow", "/mcp.json", "/e", None);
+        assert_eq!(cmd.stdin.as_deref(), Some(&*format!("{CURSOR_GUIDANCE}\n\n--allow-all %PATH%\nnow")));
+        assert!(!cmd.args.iter().any(|a| a.contains("PATH%") || a == "--allow-all" || a == "-p"), "{:?}", cmd.args);
+    }
+
+    #[test]
+    fn copilot_resumes_a_session_with_the_whole_box_still_in_front() {
+        let fresh = copilot_cmd();
+        let resumed = copilot_command("/usr/bin/copilot", "Why is web-0 failing?", "/tmp/mcp.json", "/tmp/empty", Some("sess-1"));
+        assert_eq!(resumed.args.last().map(String::as_str), Some("--resume=sess-1"));
+        assert_eq!(resumed.args[..resumed.args.len() - 1], fresh.args[..]);
+    }
+
+    #[test]
+    fn copilot_takes_its_model_after_its_first_arg() {
+        let plain = copilot_cmd();
+        let with = plain.clone().with_model(AgentKind::Copilot, Some("gpt-5.6-sol"));
+        assert_eq!(with.args[..3], ["--output-format=json", "--model", "gpt-5.6-sol"]);
+        assert_eq!([&with.args[..1], &with.args[3..]].concat(), plain.args);
     }
 
     #[test]
