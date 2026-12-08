@@ -123,37 +123,53 @@ pub fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::R
 #[derive(Default, Clone)]
 pub struct CursorChatsInUse(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>);
 
+const CHAT_BUSY: &str = "This conversation is answering in another window. Wait for it to finish, then ask again.";
+
 /// One holder's use of a Cursor chat, released when dropped.
 pub struct CursorChatClaim {
     in_use: CursorChatsInUse,
     chat: String,
+    shared: bool,
 }
 
 impl CursorChatsInUse {
     /// Claim `chat`, or `None` while something else holds it.
     pub fn claim(&self, chat: &str) -> Option<CursorChatClaim> {
-        let fresh = !self.0.lock().unwrap().contains_key(chat);
-        fresh.then(|| self.share(chat))
+        let mut held = self.0.lock().unwrap();
+        if held.contains_key(chat) {
+            return None;
+        }
+        // No sharers: the mark of a chat held for one holder alone.
+        held.insert(chat.to_string(), 0);
+        Some(CursorChatClaim { in_use: self.clone(), chat: chat.to_string(), shared: false })
     }
 
-    /// Hold `chat` alongside whoever else holds it: a Copilot turn, which
-    /// does not need the chat to itself but must keep `claim` out until the
-    /// last such turn ends (#1120).
-    pub fn share(&self, chat: &str) -> CursorChatClaim {
-        *self.0.lock().unwrap().entry(chat.to_string()).or_default() += 1;
-        CursorChatClaim { in_use: self.clone(), chat: chat.to_string() }
+    /// Hold `chat` alongside others that share it, or `None` while `claim`
+    /// holds it: a Copilot turn, which does not need the chat to itself but
+    /// must keep `claim` out until the last such turn ends (#1120).
+    pub fn share(&self, chat: &str) -> Option<CursorChatClaim> {
+        let mut held = self.0.lock().unwrap();
+        match held.get_mut(chat) {
+            Some(0) => return None,
+            Some(sharers) => *sharers += 1,
+            None => {
+                held.insert(chat.to_string(), 1);
+            }
+        }
+        Some(CursorChatClaim { in_use: self.clone(), chat: chat.to_string(), shared: true })
     }
 }
 
 impl Drop for CursorChatClaim {
     fn drop(&mut self) {
         let mut held = self.in_use.0.lock().unwrap();
-        if let Some(n) = held.get_mut(&self.chat) {
-            *n -= 1;
-            if *n == 0 {
-                held.remove(&self.chat);
+        if self.shared {
+            if let Some(n) = held.get_mut(&self.chat).filter(|n| **n > 1) {
+                *n -= 1;
+                return;
             }
         }
+        held.remove(&self.chat);
     }
 }
 
@@ -230,7 +246,7 @@ pub fn prepare_cursor_turn(
     // Held for the whole turn, before the workspace below is emptied.
     let claim = in_use
         .claim(chat)
-        .ok_or("This conversation is answering in another window. Wait for it to finish, then ask again.")?;
+        .ok_or(CHAT_BUSY)?;
     // Fixed names are safe here, unlike in the shared temp dir (see
     // `create_private_dir`): `root` is in the user's own cache dir, and
     // owner-only so no other account can read the chats kept under it.
@@ -352,6 +368,13 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
             })
         }
         AgentKind::Claude | AgentKind::Codex | AgentKind::Copilot => {
+            // A Copilot turn's hold on its conversation, taken before the
+            // turn writes anything: refused while a delete is removing its
+            // session, or a Cursor turn has the chat.
+            let chat_claim = match spec.conversation {
+                Some(chat) if spec.kind == AgentKind::Copilot => Some(spec.cursor_chats.share(chat).ok_or(CHAT_BUSY)?),
+                _ => None,
+            };
             // A fresh, empty scratch directory for the agent's CWD — never the
             // srelens process's own working directory (the user's repo or home) —
             // so a tool that tried to enumerate its surroundings would find nothing.
@@ -445,9 +468,7 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
                 _sysprompt_guard: sysprompt_guard,
                 _cwd_guard: Some(cwd_guard),
                 _cursor_turn: None,
-                _chat_claim: (spec.kind == AgentKind::Copilot)
-                    .then(|| Some(spec.cursor_chats.share(spec.conversation?)))
-                    .flatten(),
+                _chat_claim: chat_claim,
             })
         }
     }
@@ -916,6 +937,40 @@ mod tests {
         assert!(f.chats.claim("conv-1").is_none(), "the second turn is still running in it");
         drop(second);
         assert!(f.chats.claim("conv-1").is_some(), "released with the last turn");
+    }
+
+    #[test]
+    fn a_copilot_turn_does_not_start_in_a_conversation_held_for_itself_alone() {
+        let f = TurnFixture::new();
+        // A delete removing the session, or a Cursor turn in the same chat.
+        let held = f.chats.claim("conv-1");
+        let spec = TurnSpec { conversation: Some("conv-1"), ..f.spec(AgentKind::Copilot) };
+        let refused = prepare_turn(&spec).err().expect("refused while held");
+        assert!(refused.contains("another window"), "{refused}");
+        assert_eq!(std::fs::read_dir(&f.root.0).unwrap().count(), 0, "and leaves no file behind");
+        drop(held);
+        assert!(prepare_turn(&spec).is_ok());
+    }
+
+    #[test]
+    fn a_chat_claimed_from_many_threads_at_once_goes_to_one() {
+        for _ in 0..200 {
+            let chats = CursorChatsInUse::default();
+            let start = std::sync::Barrier::new(8);
+            let won = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            chats.claim("conv-1")
+                        })
+                    })
+                    .collect();
+                // Kept until every thread has tried, so none wins a released chat.
+                threads.into_iter().filter_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert_eq!(won.len(), 1);
+        }
     }
 
     #[test]
