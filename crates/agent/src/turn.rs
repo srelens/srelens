@@ -294,6 +294,9 @@ pub struct PreparedTurn {
     _sysprompt_guard: Option<TempFile>,
     _cwd_guard: Option<TempDir>,
     _cursor_turn: Option<CursorTurn>,
+    /// A Copilot turn's hold on its conversation, so a delete in another
+    /// window leaves the Copilot session it is running in (#1120).
+    _chat_claim: Option<CursorChatClaim>,
 }
 
 /// Lay out one agent-CLI turn and build its command. The native agent
@@ -331,6 +334,7 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
                 _sysprompt_guard: None,
                 _cwd_guard: None,
                 _cursor_turn: Some(turn),
+                _chat_claim: None,
             })
         }
         AgentKind::Claude | AgentKind::Codex | AgentKind::Copilot => {
@@ -427,6 +431,13 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
                 _sysprompt_guard: sysprompt_guard,
                 _cwd_guard: Some(cwd_guard),
                 _cursor_turn: None,
+                // ponytail: one holder per chat. A second Copilot turn in the
+                // same chat runs unheld, so a delete after the first ends and
+                // while the second runs still removes the session; count the
+                // holders if that ever matters.
+                _chat_claim: (spec.kind == AgentKind::Copilot)
+                    .then(|| spec.cursor_chats.claim(spec.conversation?))
+                    .flatten(),
             })
         }
     }
@@ -875,6 +886,26 @@ mod tests {
         let cwd = turn.cwd.clone();
         drop(turn);
         assert!(!cwd.exists());
+    }
+
+    /// A chat deleted in another window takes its Copilot session with it, so
+    /// a Copilot turn holds the chat as a Cursor turn does (#1120). A second
+    /// turn in the same chat still runs: only the delete waits.
+    #[test]
+    fn a_copilot_turn_holds_its_conversation_until_it_ends() {
+        let f = TurnFixture::new();
+        let turn = prepare_turn(&TurnSpec { conversation: Some("conv-1"), ..f.spec(AgentKind::Copilot) }).unwrap();
+        assert!(f.chats.claim("conv-1").is_none(), "held while the turn runs");
+        let second = prepare_turn(&TurnSpec {
+            conversation: Some("conv-1"),
+            session: "sess-2",
+            ..f.spec(AgentKind::Copilot)
+        });
+        assert!(second.is_ok(), "a second turn in the chat is not refused");
+        drop(second);
+        assert!(f.chats.claim("conv-1").is_none(), "still the first turn's");
+        drop(turn);
+        assert!(f.chats.claim("conv-1").is_some(), "released with the turn");
     }
 
     #[test]

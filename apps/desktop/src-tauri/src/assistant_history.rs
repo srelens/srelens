@@ -195,6 +195,22 @@ fn copilot_session_of(dir: &Path, id: &str) -> Option<String> {
     (session.agent_kind.as_deref() == Some("copilot")).then_some(session.cli_session_id)?
 }
 
+/// Remove `session` from Copilot's store under `home`, unless a turn is
+/// running in `chat` (another window's): that turn keeps its session, as it
+/// keeps its Cursor chat. If it saves the chat back, deleting that removes
+/// the session; if not, the session stays in Copilot's store. A failure is
+/// logged, not returned: the chat itself is already deleted.
+fn remove_idle_copilot_session(in_use: &crate::assistant::CursorChatsInUse, home: &Path, chat: &str, session: &str) {
+    // Held while removing, so no turn starts in a session half-deleted.
+    let Some(_claim) = in_use.claim(chat) else {
+        log::warn!("kept Copilot session {session} for the turn running in it");
+        return;
+    };
+    if let Err(e) = srelens_agent::remove_copilot_session(home, session) {
+        log::warn!("{e}");
+    }
+}
+
 /// Whether a session with this id is saved — what keeps its Cursor chat
 /// across a restart (`assistant::sweep_cursor_state`).
 pub(crate) fn is_saved(dir: &Path, id: &str) -> bool {
@@ -310,12 +326,8 @@ pub fn chat_history_delete(
         &chats.cursor_chats,
         &id,
     )?;
-    // The chat is gone either way: a session Copilot still holds open (a turn
-    // running in another window) is logged, not reported as a failed delete.
     if let (Some(session), Some(home)) = (copilot_session, srelens_agent::copilot_home()) {
-        if let Err(e) = srelens_agent::remove_copilot_session(&home, &session) {
-            log::warn!("{e}");
-        }
+        remove_idle_copilot_session(&chats.cursor_chats, &home, &id, &session);
     }
     Ok(())
 }
@@ -524,6 +536,26 @@ mod tests {
         assert_eq!(copilot_session_of(&dir, "codex"), None);
         assert_eq!(copilot_session_of(&dir, "never-saved"), None);
         assert_eq!(copilot_session_of(&dir, ".."), None);
+    }
+
+    /// A turn answering in the chat from another window still needs its
+    /// Copilot session: on Unix the directory would go from under it.
+    #[test]
+    fn a_copilot_session_is_removed_with_its_chat_unless_a_turn_is_running_in_it() {
+        let tmp = TempDir::new();
+        let session = "a4f16191-3faf-498d-88d0-f62020151070";
+        let dir = tmp.path().join("session-state").join(session);
+        fs::create_dir_all(&dir).unwrap();
+        let in_use = crate::assistant::CursorChatsInUse::default();
+
+        let turn = in_use.claim("chat").unwrap();
+        remove_idle_copilot_session(&in_use, tmp.path(), "chat", session);
+        assert!(dir.exists(), "the running turn keeps its session");
+
+        drop(turn);
+        remove_idle_copilot_session(&in_use, tmp.path(), "chat", session);
+        assert!(!dir.exists());
+        assert!(in_use.claim("chat").is_some(), "the delete's own claim is released");
     }
 
     #[test]
