@@ -792,6 +792,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // No agent may still be running in the chat root it removes.
     app.stop_assistant_turns().await;
     crate::agent::cleanup_process_cursor_chats();
+    if let Some(home) = srelens_agent::copilot_home() {
+        app.remove_copilot_sessions(&home);
+    }
 
     Ok(())
 }

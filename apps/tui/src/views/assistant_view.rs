@@ -844,13 +844,18 @@ impl AssistantViewState {
         self.reset_agent_chat_in(srelens_agent::copilot_home())
     }
 
+    /// The Copilot session this conversation is held in, if Copilot is its
+    /// agent: what goes from Copilot's own store with the conversation.
+    pub fn copilot_session(&self) -> Option<&str> {
+        (self.chat_agent == Some(srelens_agent::adapter::AgentKind::Copilot))
+            .then_some(self.cli_resume_id.as_deref())?
+    }
+
     /// [`Self::reset_agent_chat`], with Copilot's home given.
     pub fn reset_agent_chat_in(&mut self, copilot_home: Option<std::path::PathBuf>) -> String {
         let old_id = std::mem::replace(&mut self.conversation_id, uuid::Uuid::new_v4().to_string());
         // The session a Copilot conversation was held in, and where it is kept.
-        let copilot = (self.chat_agent == Some(srelens_agent::adapter::AgentKind::Copilot))
-            .then(|| copilot_home.zip(self.cli_resume_id.take()))
-            .flatten();
+        let copilot = copilot_home.zip(self.copilot_session().map(str::to_string));
         self.cli_resume_id = None;
         self.chat_agent = None;
         // A new Arc, not the old one emptied: a native turn that was aborted

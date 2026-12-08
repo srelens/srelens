@@ -9255,6 +9255,18 @@ impl App {
         }
     }
 
+    /// Remove from Copilot's store under `home` every session an Assistant
+    /// conversation is held in: srectl keeps no conversation past its exit,
+    /// so on exit none is left there either (#1120). Call it once the turns
+    /// have ended (`stop_assistant_turns`).
+    pub fn remove_copilot_sessions(&self, home: &std::path::Path) {
+        for ai in std::iter::once(&self.assistant_state).chain(self.assistant_states.values()) {
+            if let Some(session) = ai.copilot_session() {
+                let _ = srelens_agent::remove_copilot_session(home, session);
+            }
+        }
+    }
+
     pub fn cancel_assistant_turn(&mut self) {
         let ai = &mut self.assistant_state;
         if ai.is_busy {
