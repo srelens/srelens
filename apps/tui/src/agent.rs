@@ -841,7 +841,11 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
         send("ai_chunk", Ok(format!("\n[Error: {why}]")));
     }
 
-    let next = srelens_agent::next_resume_id(captured, resume, crashed);
+    // A resumed Copilot turn names its session only on its last line, so one
+    // ended here for its silence has named none. That is not its resume
+    // failing (which exits by itself): the conversation keeps its session.
+    let resume_failed = crashed && !(timed_out && kind == AgentKind::Copilot);
+    let next = srelens_agent::next_resume_id(captured, resume, resume_failed);
     send(
         "ai_session",
         Ok(format!("{conversation_id}|{}", next.unwrap_or_default())),

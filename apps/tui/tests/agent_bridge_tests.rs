@@ -1107,6 +1107,38 @@ async fn a_copilot_session_named_by_a_turn_is_removed_when_srectl_exits() {
     assert!(!dir.exists());
 }
 
+/// A resumed Copilot turn names its session only on its last line. One that
+/// srectl ends for being silent too long never gets there, and that is not
+/// the resume failing: the conversation keeps the session it resumed.
+#[tokio::test]
+async fn a_resumed_copilot_turn_that_times_out_keeps_its_session() {
+    let session = "0c9d2a41-7b1e-4f0a-9a57-51d3c8e6f2b4";
+    let line = r#"{"type":"session.resume","data":{"resumeTime":"2026-12-08T18:00:00Z"}}"#;
+    let bin = tempfile::tempdir().unwrap();
+    let cli = fake_claude(
+        bin.path(),
+        &format!("@echo {line}\r\n@ping -n 60 127.0.0.1 >nul\r\n"),
+        &format!("echo '{line}'; sleep 60"),
+    );
+    let (tx, mut rx) = unbounded_channel();
+    let root = tempfile::tempdir().unwrap();
+
+    run_cli_agent_turn(CliTurn {
+        resume: Some(session.to_string()),
+        timeout_seconds: 1,
+        ..cli_turn(AgentKind::Copilot, cli, tx, root.path())
+    })
+    .await;
+
+    let results = action_results(&mut rx);
+    let sessions: Vec<_> = results.iter().filter(|(title, _)| title == "ai_session:kind-dev").collect();
+    assert_eq!(
+        sessions.last().map(|(_, r)| r.clone()),
+        Some(Ok(format!("conv-1|{session}"))),
+        "{results:?}"
+    );
+}
+
 #[tokio::test]
 async fn clear_conversation_deletes_old_chat_directory() {
     let chat_root = srectl::agent::process_cursor_chats_root();
