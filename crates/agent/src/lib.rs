@@ -111,10 +111,10 @@ fn copilot_home_in(
 /// database, to be done only if the CLI grows a delete command.
 pub fn remove_copilot_session(home: &std::path::Path, id: &str) -> Result<(), String> {
     if id.len() != 36 || uuid::Uuid::try_parse(id).is_err() {
-        return Err(format!("invalid Copilot session id {id:?}"));
+        return Err("invalid Copilot session id".into());
     }
-    let dir = home.join("session-state").join(id);
-    remove_cursor_chats(&dir).map_err(|e| format!("could not delete {}: {e}", dir.display()))
+    // The id stays out of the error: callers log it.
+    remove_cursor_chats(&home.join("session-state").join(id)).map_err(|e| format!("could not delete a Copilot session: {e}"))
 }
 
 #[cfg(test)]
@@ -259,6 +259,8 @@ mod session_id_tests {
         for bad in ["", ".", "..", "../..", "a/b", "checkpoints", "{a4f16191-3faf-498d-88d0-f62020151070}", "a4f161913faf498d88d0f62020151070"] {
             assert!(remove_copilot_session(&home, bad).is_err(), "{bad:?}");
         }
+        // The error is logged, so it does not repeat the id it was given.
+        assert!(!remove_copilot_session(&home, "checkpoints").unwrap_err().contains("checkpoints"));
         assert!(state.join(other).join("events.jsonl").exists());
         assert!(home.join("config.json").exists());
         std::fs::remove_dir_all(&home).unwrap();

@@ -203,11 +203,11 @@ fn copilot_session_of(dir: &Path, id: &str) -> Option<String> {
 fn remove_idle_copilot_session(in_use: &crate::assistant::CursorChatsInUse, home: &Path, chat: &str, session: &str) {
     // Held while removing, so no turn starts in a session half-deleted.
     let Some(_claim) = in_use.claim(chat) else {
-        log::warn!("kept Copilot session {session} for the turn running in it");
+        log::warn!("kept the Copilot session of chat {chat} for the turn running in it");
         return;
     };
     if let Err(e) = srelens_agent::remove_copilot_session(home, session) {
-        log::warn!("{e}");
+        log::warn!("chat {chat}: {e}");
     }
 }
 
