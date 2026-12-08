@@ -121,7 +121,7 @@ pub fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::R
 /// turns as busy. Without this, the second turn would empty the first one's
 /// workspace and either turn's guard would remove the other's files.
 #[derive(Default, Clone)]
-pub struct CursorChatsInUse(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+pub struct CursorChatsInUse(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>);
 
 /// One holder's use of a Cursor chat, released when dropped.
 pub struct CursorChatClaim {
@@ -132,14 +132,28 @@ pub struct CursorChatClaim {
 impl CursorChatsInUse {
     /// Claim `chat`, or `None` while something else holds it.
     pub fn claim(&self, chat: &str) -> Option<CursorChatClaim> {
-        let fresh = self.0.lock().unwrap().insert(chat.to_string());
-        fresh.then(|| CursorChatClaim { in_use: self.clone(), chat: chat.to_string() })
+        let fresh = !self.0.lock().unwrap().contains_key(chat);
+        fresh.then(|| self.share(chat))
+    }
+
+    /// Hold `chat` alongside whoever else holds it: a Copilot turn, which
+    /// does not need the chat to itself but must keep `claim` out until the
+    /// last such turn ends (#1120).
+    pub fn share(&self, chat: &str) -> CursorChatClaim {
+        *self.0.lock().unwrap().entry(chat.to_string()).or_default() += 1;
+        CursorChatClaim { in_use: self.clone(), chat: chat.to_string() }
     }
 }
 
 impl Drop for CursorChatClaim {
     fn drop(&mut self) {
-        self.in_use.0.lock().unwrap().remove(&self.chat);
+        let mut held = self.in_use.0.lock().unwrap();
+        if let Some(n) = held.get_mut(&self.chat) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.chat);
+            }
+        }
     }
 }
 
@@ -431,12 +445,8 @@ pub fn prepare_turn(spec: &TurnSpec) -> Result<PreparedTurn, String> {
                 _sysprompt_guard: sysprompt_guard,
                 _cwd_guard: Some(cwd_guard),
                 _cursor_turn: None,
-                // ponytail: one holder per chat. A second Copilot turn in the
-                // same chat runs unheld, so a delete after the first ends and
-                // while the second runs still removes the session; count the
-                // holders if that ever matters.
                 _chat_claim: (spec.kind == AgentKind::Copilot)
-                    .then(|| spec.cursor_chats.claim(spec.conversation?))
+                    .then(|| Some(spec.cursor_chats.share(spec.conversation?)))
                     .flatten(),
             })
         }
@@ -902,10 +912,10 @@ mod tests {
             ..f.spec(AgentKind::Copilot)
         });
         assert!(second.is_ok(), "a second turn in the chat is not refused");
-        drop(second);
-        assert!(f.chats.claim("conv-1").is_none(), "still the first turn's");
         drop(turn);
-        assert!(f.chats.claim("conv-1").is_some(), "released with the turn");
+        assert!(f.chats.claim("conv-1").is_none(), "the second turn is still running in it");
+        drop(second);
+        assert!(f.chats.claim("conv-1").is_some(), "released with the last turn");
     }
 
     #[test]
