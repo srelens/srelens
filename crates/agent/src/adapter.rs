@@ -578,7 +578,8 @@ pub fn cursor_command(
 /// comes back "Tool 'powershell' does not exist" even under
 /// `--allow-all-tools`. A server the user has in `~/.copilot/mcp-config.json`
 /// is still started but its tools are not offered, and one of theirs named
-/// `srelens` loses to `--additional-mcp-config`, which is read last.
+/// `srelens` (what srelens's own "Copy client config" writes) loses to
+/// `--additional-mcp-config`, which is read last: only ours is connected.
 /// `--allow-tool=srelens` is what lets the calls run: a `-p`-style turn cannot
 /// ask, so Copilot would refuse every MCP call itself and srelens's own
 /// consent gate would never be asked. The rest shut out what is not a tool:

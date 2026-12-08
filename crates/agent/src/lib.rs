@@ -18,16 +18,17 @@ pub mod turn;
 /// line of a turn is enough to learn the id that `--resume` needs on the
 /// next turn. Codex names its thread once, as `thread_id` on the turn's
 /// `thread.started` line — the id `codex_command` resumes (#215). Never
-/// Copilot names its session as `data.sessionId` on the turn's first line
-/// (`session.start`, or `session.resume`) and again as a top-level `sessionId`
-/// on its last (`result`) (#1120). Never
+/// Copilot names its session as `data.sessionId` on a new session's first line
+/// (`session.start`) and as a top-level `sessionId` on every turn's last
+/// (`result`); a resumed turn's `session.resume` line carries no id, so that
+/// turn is named only when it ends (#1120, verified live). Never
 /// errors: a non-JSON or id-less line yields `None`, matching the parsers'
 /// tolerance above.
 pub fn stream_session_id(line: &str) -> Option<String> {
     let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
     let id = match v.get("type").and_then(|t| t.as_str()) {
         Some("thread.started") => v.get("thread_id"),
-        Some("session.start" | "session.resume") => v.get("data").and_then(|d| d.get("sessionId")),
+        Some("session.start") => v.get("data").and_then(|d| d.get("sessionId")),
         Some("result") => v.get("session_id").or_else(|| v.get("sessionId")),
         _ => v.get("session_id"),
     };
