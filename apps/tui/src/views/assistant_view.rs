@@ -838,10 +838,24 @@ impl AssistantViewState {
 
     /// Start the agent's side of the conversation over: a new conversation id,
     /// no resume id, no owning agent, a fresh history for srelens's own agent,
-    /// and the old Cursor chat directory removed. The transcript on screen
-    /// stays. Returns the old conversation id.
+    /// and the old Cursor chat directory and Copilot session removed. The
+    /// transcript on screen stays. Returns the old conversation id.
     pub fn reset_agent_chat(&mut self) -> String {
+        self.reset_agent_chat_in(srelens_agent::copilot_home())
+    }
+
+    /// The Copilot session this conversation is held in, if Copilot is its
+    /// agent: what goes from Copilot's own store with the conversation.
+    pub fn copilot_session(&self) -> Option<&str> {
+        (self.chat_agent == Some(srelens_agent::adapter::AgentKind::Copilot))
+            .then_some(self.cli_resume_id.as_deref())?
+    }
+
+    /// [`Self::reset_agent_chat`], with Copilot's home given.
+    pub fn reset_agent_chat_in(&mut self, copilot_home: Option<std::path::PathBuf>) -> String {
         let old_id = std::mem::replace(&mut self.conversation_id, uuid::Uuid::new_v4().to_string());
+        // The session a Copilot conversation was held in, and where it is kept.
+        let copilot = copilot_home.zip(self.copilot_session().map(str::to_string));
         self.cli_resume_id = None;
         self.chat_agent = None;
         // A new Arc, not the old one emptied: a native turn that was aborted
@@ -849,16 +863,23 @@ impl AssistantViewState {
         self.native_history = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let chat_root = crate::agent::process_cursor_chats_root();
         let old_id_clone = old_id.clone();
+        let remove = move || {
+            if let Ok(dir) = srelens_agent::cursor_chat_dir(&chat_root, &old_id_clone) {
+                let _ = srelens_agent::remove_cursor_chats(&dir);
+            }
+            if let Some((home, session)) = copilot {
+                let _ = srelens_agent::remove_copilot_session(&home, &session);
+            }
+        };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let lock_id = old_id.clone();
             handle.spawn(async move {
-                let lock = crate::agent::conversation_lock(&old_id_clone);
+                let lock = crate::agent::conversation_lock(&lock_id);
                 let _guard = lock.lock().await;
-                if let Ok(dir) = srelens_agent::cursor_chat_dir(&chat_root, &old_id_clone) {
-                    let _ = srelens_agent::remove_cursor_chats(&dir);
-                }
+                remove();
             });
-        } else if let Ok(dir) = srelens_agent::cursor_chat_dir(&chat_root, &old_id_clone) {
-            let _ = srelens_agent::remove_cursor_chats(&dir);
+        } else {
+            remove();
         }
         old_id
     }

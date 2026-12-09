@@ -85,6 +85,7 @@ pub fn agent_slug(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "claude",
         AgentKind::Codex => "codex",
         AgentKind::Cursor => "cursor",
+        AgentKind::Copilot => "copilot",
         AgentKind::Srelens => "srelens",
     }
 }
@@ -95,6 +96,7 @@ pub fn agent_install_url(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "https://docs.anthropic.com/en/docs/claude-code/setup",
         AgentKind::Codex => "https://developers.openai.com/codex/cli/",
         AgentKind::Cursor => "https://docs.cursor.com/en/cli/overview",
+        AgentKind::Copilot => "https://docs.github.com/copilot/how-tos/copilot-cli",
         AgentKind::Srelens => "",
     }
 }

@@ -17,7 +17,7 @@ export type AgentEvent =
 /** Agent kinds: the three vendor CLIs plus srelens's own native in-process
  * agent (`srelens`), which talks directly to a provider API with the user's
  * key and needs no installed binary. */
-export type AgentKind = "claude" | "codex" | "cursor" | "srelens";
+export type AgentKind = "claude" | "codex" | "cursor" | "copilot" | "srelens";
 
 export interface AgentInfo {
   kind: AgentKind;
@@ -27,7 +27,7 @@ export interface AgentInfo {
   version: string | null;
   installUrl: string;
   /** Installed but not yet selectable — currently always `false` for every
-   * kind (Claude, Codex, and Cursor are all boxed to srelens's MCP tools and
+   * kind (Claude, Codex, Cursor and Copilot are all boxed to srelens's MCP tools and
    * shipped); kept so a future agent whose sandbox story isn't solved yet has
    * a place to gate from without a UI/wire-format change. */
   gated: boolean;
@@ -92,7 +92,7 @@ export function startChat(): Promise<string> {
  * first streamed event can't race the listener (the logs pattern).
  *
  * `agentKind` selects which CLI + MCP wiring `chat_send` uses — "claude",
- * "codex", or "cursor", all accepted server-side. Defaults to `"claude"` so
+ * "codex", "cursor", or "copilot", all accepted server-side. Defaults to `"claude"` so
  * an existing caller that hasn't been updated to pass an
  * agent's kind (e.g. `SkillsPanel`'s one-shot generation turn) keeps its prior
  * behavior rather than failing to compile or silently misrouting.

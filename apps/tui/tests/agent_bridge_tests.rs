@@ -1058,6 +1058,87 @@ fn stale_ai_session_events_are_rejected_after_conversation_rotation() {
     assert_eq!(state.cli_resume_id.as_deref(), Some("sess-2"));
 }
 
+/// #1120: a Copilot conversation started over leaves no session behind in
+/// Copilot's own store; another agent's id is never looked up there.
+#[tokio::test]
+async fn starting_a_copilot_chat_over_removes_its_copilot_session() {
+    use srelens_agent::adapter::AgentKind;
+    let home = tempfile::tempdir().unwrap();
+    let session = "a4f16191-3faf-498d-88d0-f62020151070";
+    let dir = home.path().join("session-state").join(session);
+
+    for (agent, gone) in [(AgentKind::Codex, false), (AgentKind::Copilot, true)] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{}").unwrap();
+        let mut state = srectl::views::assistant_view::AssistantViewState::for_context("kind-dev");
+        state.chat_agent = Some(agent);
+        state.cli_resume_id = Some(session.to_string());
+
+        state.reset_agent_chat_in(Some(home.path().to_path_buf()));
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(!dir.exists(), gone, "{agent:?}");
+        assert!(state.cli_resume_id.is_none());
+    }
+}
+
+/// #1120: srectl keeps no conversation past its own exit, so every Copilot
+/// session a turn of this process named goes from Copilot's store then. The
+/// turn itself records it: a quit can come before the Assistant has read the
+/// `ai_session` event, and a split's parked pane is not the open chat.
+#[tokio::test]
+async fn a_copilot_session_named_by_a_turn_is_removed_when_srectl_exits() {
+    let session = "5b1c7e0a-3c55-4a8e-9f0e-2d6a4c1b9e77";
+    let line = format!(r#"{{"type":"session.start","data":{{"sessionId":"{session}"}}}}"#);
+    let bin = tempfile::tempdir().unwrap();
+    let cli = fake_claude(bin.path(), &format!("@echo {line}\r\n"), &format!("echo '{line}'"));
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("session-state").join(session);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = unbounded_channel();
+    let root = tempfile::tempdir().unwrap();
+
+    run_cli_agent_turn(cli_turn(AgentKind::Copilot, cli, tx, root.path())).await;
+    // Nothing reads the turn's events: the screen never learns the id.
+    drop(rx);
+    assert!(dir.exists());
+
+    srectl::agent::cleanup_process_copilot_sessions(home.path());
+    assert!(!dir.exists());
+}
+
+/// A resumed Copilot turn names its session only on its last line. One that
+/// srectl ends for being silent too long never gets there, and that is not
+/// the resume failing: the conversation keeps the session it resumed.
+#[tokio::test]
+async fn a_resumed_copilot_turn_that_times_out_keeps_its_session() {
+    let session = "0c9d2a41-7b1e-4f0a-9a57-51d3c8e6f2b4";
+    let line = r#"{"type":"session.resume","data":{"resumeTime":"2026-12-08T18:00:00Z"}}"#;
+    let bin = tempfile::tempdir().unwrap();
+    let cli = fake_claude(
+        bin.path(),
+        &format!("@echo {line}\r\n@ping -n 60 127.0.0.1 >nul\r\n"),
+        &format!("echo '{line}'; sleep 60"),
+    );
+    let (tx, mut rx) = unbounded_channel();
+    let root = tempfile::tempdir().unwrap();
+
+    run_cli_agent_turn(CliTurn {
+        resume: Some(session.to_string()),
+        timeout_seconds: 1,
+        ..cli_turn(AgentKind::Copilot, cli, tx, root.path())
+    })
+    .await;
+
+    let results = action_results(&mut rx);
+    let sessions: Vec<_> = results.iter().filter(|(title, _)| title == "ai_session:kind-dev").collect();
+    assert_eq!(
+        sessions.last().map(|(_, r)| r.clone()),
+        Some(Ok(format!("conv-1|{session}"))),
+        "{results:?}"
+    );
+}
+
 #[tokio::test]
 async fn clear_conversation_deletes_old_chat_directory() {
     let chat_root = srectl::agent::process_cursor_chats_root();

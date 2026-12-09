@@ -9235,13 +9235,15 @@ impl App {
         }
     }
 
-    /// Stop every Assistant turn, the open context's and the background
-    /// ones', and wait (a few seconds at most) until each has ended, its
+    /// Stop every Assistant turn, the open context's, the background ones'
+    /// and a split's parked pane's, and wait (a few seconds at most) until each has ended, its
     /// agent process with it: on exit srectl then removes the Cursor chat
     /// root, which a live agent may still be running in.
     pub async fn stop_assistant_turns(&mut self) {
+        let parked = self.mux_state.as_mut().and_then(|mux| mux.inactive_pane.as_mut());
         let turns: Vec<_> = std::iter::once(&mut self.assistant_state)
             .chain(self.assistant_states.values_mut())
+            .chain(parked.map(|pane| &mut pane.assistant_state))
             .filter_map(|ai| ai.task.take())
             .collect();
         for turn in &turns {
