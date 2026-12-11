@@ -48,7 +48,9 @@ impl ExecRunner {
     /// Checks if an error indicates that the shell binary is missing in the container.
     pub fn is_missing_shell_err(err: &str) -> bool {
         let lower = err.to_lowercase();
-        (lower.contains("stat ") || lower.contains("not found in $path") || lower.contains("no such file or directory"))
+        (lower.contains("stat ")
+            || lower.contains("not found in $path")
+            || lower.contains("no such file or directory"))
             && (lower.contains("exec:")
                 || lower.contains("exec failed")
                 || lower.contains("container process")
@@ -80,7 +82,9 @@ impl ExecRunner {
             .wait()
             .map_err(|e| format!("Command execution error: {}", e))?;
 
-        let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         let stderr_str = String::from_utf8_lossy(&stderr_bytes);
 
         if !status.success() {
@@ -145,7 +149,13 @@ impl ExecRunner {
         shell_cmd: Option<&str>,
     ) -> Result<(), String> {
         if let Some(explicit_shell) = shell_cmd {
-            let cmd = Self::build_pod_shell_command(context, namespace, pod_name, container, Some(explicit_shell));
+            let cmd = Self::build_pod_shell_command(
+                context,
+                namespace,
+                pod_name,
+                container,
+                Some(explicit_shell),
+            );
             return Self::run_interactive_command(cmd);
         }
 
@@ -192,13 +202,7 @@ impl ExecRunner {
         if !namespace.is_empty() {
             cmd.args(["-n", namespace]);
         }
-        cmd.args([
-            "debug",
-            "-i",
-            "-t",
-            pod_name,
-            "--image=busybox:latest",
-        ]);
+        cmd.args(["debug", "-i", "-t", pod_name, "--image=busybox:latest"]);
 
         if let Some(c) = target_container {
             cmd.args([&format!("--target={}", c)]);
@@ -241,9 +245,8 @@ impl ExecRunner {
 
     /// Builds the Command for an interactive SSH session to a node (or host address)
     pub fn build_node_ssh_command(destination: &str) -> Command {
-        let parts: Vec<String> = shlex::split(destination).unwrap_or_else(|| {
-            destination.split_whitespace().map(String::from).collect()
-        });
+        let parts: Vec<String> = shlex::split(destination)
+            .unwrap_or_else(|| destination.split_whitespace().map(String::from).collect());
         let mut cmd = Command::new("ssh");
         if parts.is_empty() {
             cmd.arg(destination);
@@ -293,57 +296,137 @@ mod tests {
     #[test]
     fn test_build_pod_shell_command_minimal() {
         let cmd = ExecRunner::build_pod_shell_command("", "", "my-pod", None, None);
-        let args: Vec<String> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
         // The desktop's shell (#1040): zsh or bash when the image has one,
         // not plain /bin/sh, which is dash on Debian images.
-        let mut expected: Vec<String> = ["exec", "-i", "-t", "my-pod", "--"].map(String::from).to_vec();
+        let mut expected: Vec<String> = ["exec", "-i", "-t", "my-pod", "--"]
+            .map(String::from)
+            .to_vec();
         expected.extend(srelens_kube::exec::shell_command(None));
         assert_eq!(args, expected);
     }
 
     #[test]
     fn test_build_pod_shell_command_full() {
-        let cmd = ExecRunner::build_pod_shell_command("my-ctx", "my-ns", "my-pod", Some("app"), Some("/bin/bash"));
-        let args: Vec<String> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
-        assert_eq!(args, vec!["--context", "my-ctx", "-n", "my-ns", "exec", "-i", "-t", "my-pod", "-c", "app", "--", "/bin/bash"]);
+        let cmd = ExecRunner::build_pod_shell_command(
+            "my-ctx",
+            "my-ns",
+            "my-pod",
+            Some("app"),
+            Some("/bin/bash"),
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--context",
+                "my-ctx",
+                "-n",
+                "my-ns",
+                "exec",
+                "-i",
+                "-t",
+                "my-pod",
+                "-c",
+                "app",
+                "--",
+                "/bin/bash"
+            ]
+        );
     }
 
     #[test]
     fn test_build_debug_shell_command_minimal() {
         let cmd = ExecRunner::build_debug_shell_command("", "", "my-pod", None);
-        let args: Vec<String> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
-        assert_eq!(args, vec!["debug", "-i", "-t", "my-pod", "--image=busybox:latest"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["debug", "-i", "-t", "my-pod", "--image=busybox:latest"]
+        );
     }
 
     #[test]
     fn test_build_debug_shell_command_full() {
-        let cmd = ExecRunner::build_debug_shell_command("my-ctx", "my-ns", "my-pod", Some("sidecar"));
-        let args: Vec<String> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
-        assert_eq!(args, vec!["--context", "my-ctx", "-n", "my-ns", "debug", "-i", "-t", "my-pod", "--image=busybox:latest", "--target=sidecar"]);
+        let cmd =
+            ExecRunner::build_debug_shell_command("my-ctx", "my-ns", "my-pod", Some("sidecar"));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--context",
+                "my-ctx",
+                "-n",
+                "my-ns",
+                "debug",
+                "-i",
+                "-t",
+                "my-pod",
+                "--image=busybox:latest",
+                "--target=sidecar"
+            ]
+        );
     }
 
     #[test]
     fn test_build_node_shell_command_minimal() {
         let cmd = ExecRunner::build_node_shell_command("", "node-1");
-        let args: Vec<String> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
-        assert_eq!(args, vec!["debug", "node/node-1", "-i", "-t", "--image=busybox"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["debug", "node/node-1", "-i", "-t", "--image=busybox"]
+        );
     }
 
     #[test]
     fn test_build_node_shell_command_full() {
         let cmd = ExecRunner::build_node_shell_command("prod-ctx", "node-gpu");
-        let args: Vec<String> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
-        assert_eq!(args, vec!["--context", "prod-ctx", "debug", "node/node-gpu", "-i", "-t", "--image=busybox"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--context",
+                "prod-ctx",
+                "debug",
+                "node/node-gpu",
+                "-i",
+                "-t",
+                "--image=busybox"
+            ]
+        );
     }
 
     #[test]
     fn test_build_node_ssh_command() {
         let cmd = ExecRunner::build_node_ssh_command("10.0.1.20");
-        let args: Vec<String> = cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
         assert_eq!(args, vec!["10.0.1.20"]);
 
         let cmd_flags = ExecRunner::build_node_ssh_command("-p 2222 ubuntu@worker-1");
-        let args_flags: Vec<String> = cmd_flags.get_args().map(|s| s.to_string_lossy().to_string()).collect();
+        let args_flags: Vec<String> = cmd_flags
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
         assert_eq!(args_flags, vec!["-p", "2222", "ubuntu@worker-1"]);
     }
 
@@ -351,7 +434,10 @@ mod tests {
     fn test_clean_exec_stderr_oci_runtime_failure() {
         let raw = "error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec \"1f767395a0e43807b5a76ad8c469b9eccf49c89a4b42b65ead0aef91135e97ce\": OCI runtime exec failed: exec failed: unable to start container process: exec: \"/bin/sh\": stat /bin/sh: no such file or directory";
         let cleaned = ExecRunner::clean_exec_stderr(raw);
-        assert_eq!(cleaned, "exec: \"/bin/sh\": stat /bin/sh: no such file or directory");
+        assert_eq!(
+            cleaned,
+            "exec: \"/bin/sh\": stat /bin/sh: no such file or directory"
+        );
     }
 
     #[test]
@@ -383,13 +469,23 @@ mod tests {
 
     #[test]
     fn test_is_missing_shell_err() {
-        assert!(ExecRunner::is_missing_shell_err("exec: \"/bin/sh\": stat /bin/sh: no such file or directory"));
-        assert!(ExecRunner::is_missing_shell_err("exec: \"sh\": executable file not found in $PATH"));
+        assert!(ExecRunner::is_missing_shell_err(
+            "exec: \"/bin/sh\": stat /bin/sh: no such file or directory"
+        ));
+        assert!(ExecRunner::is_missing_shell_err(
+            "exec: \"sh\": executable file not found in $PATH"
+        ));
         assert!(ExecRunner::is_missing_shell_err("OCI runtime exec failed: exec failed: unable to start container process: exec: \"bash\": stat /bin/bash: no such file or directory"));
 
-        assert!(!ExecRunner::is_missing_shell_err("pods \"my-pod\" not found"));
-        assert!(!ExecRunner::is_missing_shell_err("Error from server (Forbidden): cannot exec"));
-        assert!(!ExecRunner::is_missing_shell_err("Failed to spawn kubectl: No such file or directory"));
+        assert!(!ExecRunner::is_missing_shell_err(
+            "pods \"my-pod\" not found"
+        ));
+        assert!(!ExecRunner::is_missing_shell_err(
+            "Error from server (Forbidden): cannot exec"
+        ));
+        assert!(!ExecRunner::is_missing_shell_err(
+            "Failed to spawn kubectl: No such file or directory"
+        ));
         assert!(!ExecRunner::is_missing_shell_err(""));
     }
 

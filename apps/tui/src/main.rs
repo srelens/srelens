@@ -36,8 +36,12 @@ static KEYBOARD_ENHANCEMENT_SUPPORTED: std::sync::OnceLock<bool> = std::sync::On
 /// disambiguate flag: no release or repeat events, so every other binding
 /// sees the same presses as before. Terminals without it are left alone.
 fn push_key_enhancement(out: &mut impl std::io::Write) {
-    let supported = *KEYBOARD_ENHANCEMENT_SUPPORTED
-        .get_or_init(|| matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true)));
+    let supported = *KEYBOARD_ENHANCEMENT_SUPPORTED.get_or_init(|| {
+        matches!(
+            crossterm::terminal::supports_keyboard_enhancement(),
+            Ok(true)
+        )
+    });
     if supported
         && execute!(
             out,
@@ -91,11 +95,11 @@ mod event;
 mod mcp_server;
 mod model_list;
 mod mux;
+mod quick_rca;
 mod sink;
 mod theme;
 mod tui_config;
 mod ui;
-mod quick_rca;
 mod views;
 
 use srectl::self_update;
@@ -147,10 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("{}", srectl::rebrand::notice());
                     }
                     let why = srectl::rebrand::exec_next(&next);
-                    eprintln!(
-                        "srelens-tui: could not start {}: {why}",
-                        next.display()
-                    );
+                    eprintln!("srelens-tui: could not start {}: {why}", next.display());
                     std::process::exit(1);
                 }
                 Err(why) => eprintln!("srelens-tui: {why}"),
@@ -207,7 +208,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Found {} contexts across kubeconfigs:", contexts.len());
                 for ctx in contexts {
                     let mark = if ctx.is_current { "* " } else { "  " };
-                    println!("{}{} -> cluster: {}, server: {}", mark, ctx.display_name, ctx.cluster, ctx.server);
+                    println!(
+                        "{}{} -> cluster: {}, server: {}",
+                        mark, ctx.display_name, ctx.cluster, ctx.server
+                    );
                 }
                 return Ok(());
             }
@@ -219,13 +223,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("SRElens Toolbox Status:");
                 for tool in &state.tools {
                     let status = if tool.installed {
-                        format!("available ({})", tool.version.as_deref().unwrap_or("unknown version"))
+                        format!(
+                            "available ({})",
+                            tool.version.as_deref().unwrap_or("unknown version")
+                        )
                     } else if tool.required {
                         "missing (required)".to_string()
                     } else {
                         "not installed (optional)".to_string()
                     };
-                    let path_info = tool.path.as_deref().map(|p| format!(" [{}]", p)).unwrap_or_default();
+                    let path_info = tool
+                        .path
+                        .as_deref()
+                        .map(|p| format!(" [{}]", p))
+                        .unwrap_or_default();
                     println!("  {:<8} : {}{}", tool.name, status, path_info);
                 }
                 return Ok(());
@@ -248,7 +259,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     push_key_enhancement(&mut stdout);
     let mut cleanup_guard = TerminalCleanupGuard { defused: false };
     let backend = CrosstermBackend::new(stdout);
@@ -260,21 +276,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse target deep link if provided
     let parsed_target = cli.target.as_deref().and_then(|t| DeepLink::parse(t).ok());
 
-    let target_context = cli.context.or_else(|| {
-        match &parsed_target {
-            Some(DeepLink::Cluster { context }) => Some(context.clone()),
-            Some(DeepLink::Resource { context, .. }) if !context.is_empty() => Some(context.clone()),
-            Some(DeepLink::View { context, .. }) => context.clone(),
-            _ => None,
-        }
+    let target_context = cli.context.or_else(|| match &parsed_target {
+        Some(DeepLink::Cluster { context }) => Some(context.clone()),
+        Some(DeepLink::Resource { context, .. }) if !context.is_empty() => Some(context.clone()),
+        Some(DeepLink::View { context, .. }) => context.clone(),
+        _ => None,
     });
 
-    let target_namespace = cli.namespace.or_else(|| {
-        match &parsed_target {
-            Some(DeepLink::Resource { namespace, .. }) => namespace.clone(),
-            Some(DeepLink::View { namespace, .. }) => namespace.clone(),
-            _ => None,
-        }
+    let target_namespace = cli.namespace.or_else(|| match &parsed_target {
+        Some(DeepLink::Resource { namespace, .. }) => namespace.clone(),
+        Some(DeepLink::View { namespace, .. }) => namespace.clone(),
+        _ => None,
     });
 
     let initial_resource = match &parsed_target {
@@ -284,12 +296,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => None,
             })
         }
-        Some(DeepLink::View { target, .. }) => {
-            match target {
-                commands::CommandTarget::Resource(k) => Some(k.clone()),
-                _ => None,
-            }
-        }
+        Some(DeepLink::View { target, .. }) => match target {
+            commands::CommandTarget::Resource(k) => Some(k.clone()),
+            _ => None,
+        },
         _ => None,
     };
 
@@ -329,260 +339,355 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             while let Some(event) = current_event {
                 match event {
-                AppEvent::Key(key) => {
-                    app.handle_key_event(key).await;
-                }
-                AppEvent::Mouse(mouse) => {
-                    use crossterm::event::MouseEventKind;
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            // Scrolling moves content under a screen-anchored
-                            // drag selection; drop the stale highlight.
-                            app.screen_selection = None;
-                            match &mut app.active_view {
-                                app::ActiveView::Assistant => app.assistant_state.scroll_up(3),
-                                app::ActiveView::Logs(logs) => logs.scroll_up(3),
-                                app::ActiveView::Describe(desc) => desc.scroll_up(3),
-                                app::ActiveView::Yaml(yaml) => yaml.scroll_up(3),
-                                app::ActiveView::Table(table) => table.select_prev(),
-                                app::ActiveView::Helm(helm) => helm.select_prev(),
-                                app::ActiveView::HelmDetail(detail) => {
-                                    if detail.active_tab == views::HelmDetailTab::Revisions {
-                                        detail.select_prev_revision();
-                                    } else {
-                                        detail.scroll_up(3);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        MouseEventKind::ScrollDown => {
-                            app.screen_selection = None;
-                            match &mut app.active_view {
-                                app::ActiveView::Assistant => app.assistant_state.scroll_down(3),
-                                app::ActiveView::Logs(logs) => logs.scroll_down(3),
-                                app::ActiveView::Describe(desc) => desc.scroll_down(3),
-                                app::ActiveView::Yaml(yaml) => yaml.scroll_down(3),
-                                app::ActiveView::Table(table) => table.select_next(),
-                                app::ActiveView::Helm(helm) => helm.select_next(),
-                                app::ActiveView::HelmDetail(detail) => {
-                                    if detail.active_tab == views::HelmDetailTab::Revisions {
-                                        detail.select_next_revision();
-                                    } else {
-                                        detail.scroll_down(3);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        _ => {
-                            app.handle_mouse(mouse).await;
-                        }
+                    AppEvent::Key(key) => {
+                        app.handle_key_event(key).await;
                     }
-                }
-                AppEvent::Paste(text) => {
-                    app.handle_paste(text);
-                }
-                AppEvent::Resize(_, _) => {}
-                AppEvent::Tick => {
-                    app.handle_tick();
-                }
-                AppEvent::StreamEvent { channel, payload } => {
-                    app.handle_stream_event(channel, payload);
-                }
-                AppEvent::ActionResult { title, result } => {
-                    let (action, event_ctx) = if let Some((act, c)) = title.split_once(':') {
-                        (act, Some(c))
-                    } else {
-                        (title.as_str(), None)
-                    };
-
-                    match result {
-                        Ok(msg) => {
-                            if action == "cluster_info_updated" || title == "cluster_info_updated" {
-                                app.handle_cluster_info_update_for_context(event_ctx, &msg);
-                            } else if action == "cluster_overview_updated" || title == "cluster_overview_updated" {
-                                app.handle_cluster_overview_update(&msg);
-                            } else if action == "crds_updated" || title == "crds_updated" {
-                                app.handle_crds_update_for_context(event_ctx, &msg);
-                            } else if title == "update_available" {
-                                app.handle_update_available(&msg);
-                            } else if action.starts_with("ai_") {
-                                let target_state = app.assistant_state_mut_for_context(event_ctx);
-
-                                if action == "ai_reply" {
-                                    target_state.add_assistant_message(msg);
-                                } else if action == "ai_tool_start" {
-                                    let mut parts = msg.splitn(3, '|');
-                                    let id = parts.next().unwrap_or_default().to_string();
-                                    let tool = parts.next().unwrap_or_default().to_string();
-                                    let args = parts.next().unwrap_or_default().to_string();
-                                    target_state.add_tool_call_start(id, tool, args);
-                                } else if action == "ai_tool_done" {
-                                    let mut parts = msg.splitn(2, '|');
-                                    let id = parts.next().unwrap_or_default();
-                                    let status_str = parts.next().unwrap_or_default();
-                                    let status = if status_str == "ok" {
-                                        views::assistant_view::ToolCallStatus::Success
-                                    } else {
-                                        views::assistant_view::ToolCallStatus::Error(status_str.to_string())
-                                    };
-                                    target_state.finish_tool_call(id, status);
-                                } else if action == "ai_session" {
-                                    let (target_conv, session_id) = if let Some((c, s)) = msg.split_once('|') {
-                                        (c, s)
-                                    } else {
-                                        ("", msg.as_str())
-                                    };
-                                    if target_conv.is_empty() || target_conv == target_state.conversation_id {
-                                        target_state.cli_resume_id = if session_id.is_empty() {
-                                            None
+                    AppEvent::Mouse(mouse) => {
+                        use crossterm::event::MouseEventKind;
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp => {
+                                // Scrolling moves content under a screen-anchored
+                                // drag selection; drop the stale highlight.
+                                app.screen_selection = None;
+                                match &mut app.active_view {
+                                    app::ActiveView::Assistant => app.assistant_state.scroll_up(3),
+                                    app::ActiveView::Logs(logs) => logs.scroll_up(3),
+                                    app::ActiveView::Describe(desc) => desc.scroll_up(3),
+                                    app::ActiveView::Yaml(yaml) => yaml.scroll_up(3),
+                                    app::ActiveView::Table(table) => table.select_prev(),
+                                    app::ActiveView::Helm(helm) => helm.select_prev(),
+                                    app::ActiveView::HelmDetail(detail) => {
+                                        if detail.active_tab == views::HelmDetailTab::Revisions {
+                                            detail.select_prev_revision();
                                         } else {
-                                            Some(session_id.to_string())
+                                            detail.scroll_up(3);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            MouseEventKind::ScrollDown => {
+                                app.screen_selection = None;
+                                match &mut app.active_view {
+                                    app::ActiveView::Assistant => {
+                                        app.assistant_state.scroll_down(3)
+                                    }
+                                    app::ActiveView::Logs(logs) => logs.scroll_down(3),
+                                    app::ActiveView::Describe(desc) => desc.scroll_down(3),
+                                    app::ActiveView::Yaml(yaml) => yaml.scroll_down(3),
+                                    app::ActiveView::Table(table) => table.select_next(),
+                                    app::ActiveView::Helm(helm) => helm.select_next(),
+                                    app::ActiveView::HelmDetail(detail) => {
+                                        if detail.active_tab == views::HelmDetailTab::Revisions {
+                                            detail.select_next_revision();
+                                        } else {
+                                            detail.scroll_down(3);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {
+                                app.handle_mouse(mouse).await;
+                            }
+                        }
+                    }
+                    AppEvent::Paste(text) => {
+                        app.handle_paste(text);
+                    }
+                    AppEvent::Resize(_, _) => {}
+                    AppEvent::Tick => {
+                        app.handle_tick();
+                    }
+                    AppEvent::StreamEvent { channel, payload } => {
+                        app.handle_stream_event(channel, payload);
+                    }
+                    AppEvent::ActionResult { title, result } => {
+                        let (action, event_ctx) = if let Some((act, c)) = title.split_once(':') {
+                            (act, Some(c))
+                        } else {
+                            (title.as_str(), None)
+                        };
+
+                        match result {
+                            Ok(msg) => {
+                                if action == "cluster_info_updated"
+                                    || title == "cluster_info_updated"
+                                {
+                                    app.handle_cluster_info_update_for_context(event_ctx, &msg);
+                                } else if action == "cluster_overview_updated"
+                                    || title == "cluster_overview_updated"
+                                {
+                                    app.handle_cluster_overview_update(&msg);
+                                } else if action == "crds_updated" || title == "crds_updated" {
+                                    app.handle_crds_update_for_context(event_ctx, &msg);
+                                } else if title == "update_available" {
+                                    app.handle_update_available(&msg);
+                                } else if action.starts_with("ai_") {
+                                    let target_state =
+                                        app.assistant_state_mut_for_context(event_ctx);
+
+                                    if action == "ai_reply" {
+                                        target_state.add_assistant_message(msg);
+                                    } else if action == "ai_tool_start" {
+                                        let mut parts = msg.splitn(3, '|');
+                                        let id = parts.next().unwrap_or_default().to_string();
+                                        let tool = parts.next().unwrap_or_default().to_string();
+                                        let args = parts.next().unwrap_or_default().to_string();
+                                        target_state.add_tool_call_start(id, tool, args);
+                                    } else if action == "ai_tool_done" {
+                                        let mut parts = msg.splitn(2, '|');
+                                        let id = parts.next().unwrap_or_default();
+                                        let status_str = parts.next().unwrap_or_default();
+                                        let status = if status_str == "ok" {
+                                            views::assistant_view::ToolCallStatus::Success
+                                        } else {
+                                            views::assistant_view::ToolCallStatus::Error(
+                                                status_str.to_string(),
+                                            )
                                         };
+                                        target_state.finish_tool_call(id, status);
+                                    } else if action == "ai_session" {
+                                        let (target_conv, session_id) =
+                                            if let Some((c, s)) = msg.split_once('|') {
+                                                (c, s)
+                                            } else {
+                                                ("", msg.as_str())
+                                            };
+                                        if target_conv.is_empty()
+                                            || target_conv == target_state.conversation_id
+                                        {
+                                            target_state.cli_resume_id = if session_id.is_empty() {
+                                                None
+                                            } else {
+                                                Some(session_id.to_string())
+                                            };
+                                        }
+                                    } else if action == "ai_usage" {
+                                        let parts: Vec<&str> = msg.split('|').collect();
+                                        if parts.len() >= 4 {
+                                            let prompt = parts[0].parse().unwrap_or(0);
+                                            let comp = parts[1].parse().unwrap_or(0);
+                                            let cached = parts[2].parse().unwrap_or(0);
+                                            let total = parts[3].parse().unwrap_or(prompt + comp);
+                                            let duration =
+                                                parts.get(4).and_then(|s| s.parse().ok());
+                                            target_state.set_token_usage(
+                                                views::assistant_view::TokenUsage {
+                                                    prompt_tokens: prompt,
+                                                    completion_tokens: comp,
+                                                    cached_tokens: cached,
+                                                    total_tokens: total,
+                                                    duration_ms: duration,
+                                                },
+                                            );
+                                        }
+                                    } else if action == "ai_chunk" {
+                                        target_state.append_stream_chunk(&msg);
+                                    } else if action == "ai_status" {
+                                        target_state.set_status(msg);
+                                    } else if action == "ai_done" {
+                                        target_state.finish_turn();
                                     }
-                                } else if action == "ai_usage" {
-                                    let parts: Vec<&str> = msg.split('|').collect();
-                                    if parts.len() >= 4 {
-                                        let prompt = parts[0].parse().unwrap_or(0);
-                                        let comp = parts[1].parse().unwrap_or(0);
-                                        let cached = parts[2].parse().unwrap_or(0);
-                                        let total = parts[3].parse().unwrap_or(prompt + comp);
-                                        let duration = parts.get(4).and_then(|s| s.parse().ok());
-                                        target_state.set_token_usage(views::assistant_view::TokenUsage {
-                                            prompt_tokens: prompt,
-                                            completion_tokens: comp,
-                                            cached_tokens: cached,
-                                            total_tokens: total,
-                                            duration_ms: duration,
-                                        });
+                                } else if action == "pod_metrics_updated"
+                                    || title == "pod_metrics_updated"
+                                {
+                                    app.handle_pod_metrics_update_for_context(event_ctx, &msg);
+                                } else if action == "node_metrics_updated"
+                                    || title == "node_metrics_updated"
+                                {
+                                    app.handle_node_metrics_update_for_context(event_ctx, &msg);
+                                } else if title.starts_with("yaml_applied") {
+                                    app.handle_yaml_applied(&title, &msg);
+                                } else {
+                                    if title.starts_with("helm_rollback:")
+                                        || title.starts_with("helm_uninstall:")
+                                    {
+                                        app.refresh_helm_releases();
+                                        if let app::ActiveView::HelmDetail(detail) =
+                                            &app.active_view
+                                        {
+                                            let name = detail.release_name.clone();
+                                            let ns = detail.namespace.clone();
+                                            app.reload_helm_detail(&name, &ns);
+                                        }
                                     }
-                                } else if action == "ai_chunk" {
-                                    target_state.append_stream_chunk(&msg);
-                                } else if action == "ai_status" {
-                                    target_state.set_status(msg);
-                                } else if action == "ai_done" {
+                                    app.set_toast(msg, theme::Theme::status_ok());
+                                }
+                            }
+                            Err(err) => {
+                                if action == "cluster_info_updated"
+                                    || action == "cluster_info_failed"
+                                    || title == "cluster_info_updated"
+                                    || title == "cluster_info_failed"
+                                {
+                                    app.handle_cluster_info_failure_for_context(event_ctx, &err);
+                                } else if action == "crds_updated"
+                                    || action == "crds_failed"
+                                    || title == "crds_updated"
+                                    || title == "crds_failed"
+                                {
+                                    app.handle_crds_failed_for_context(event_ctx, &err);
+                                } else if action == "cluster_overview_updated"
+                                    || title == "cluster_overview_updated"
+                                {
+                                    // Best-effort: ignore if cluster overview cannot connect
+                                } else if action == "pod_metrics_updated"
+                                    || action == "node_metrics_updated"
+                                    || title == "pod_metrics_updated"
+                                    || title == "node_metrics_updated"
+                                {
+                                    // Best-effort: ignore if metrics-server is unavailable
+                                } else if action.starts_with("ai_") {
+                                    let target_state =
+                                        app.assistant_state_mut_for_context(event_ctx);
+                                    target_state
+                                        .append_stream_chunk(&format!("\n[Error: {}]", err));
                                     target_state.finish_turn();
+                                    app.set_toast(err, theme::Theme::status_error());
+                                } else if title.starts_with("yaml_error") {
+                                    app.handle_yaml_error(&err);
+                                } else {
+                                    app.set_toast(err, theme::Theme::status_error());
                                 }
-                            } else if action == "pod_metrics_updated" || title == "pod_metrics_updated" {
-                                app.handle_pod_metrics_update_for_context(event_ctx, &msg);
-                            } else if action == "node_metrics_updated" || title == "node_metrics_updated" {
-                                app.handle_node_metrics_update_for_context(event_ctx, &msg);
-                            } else if title.starts_with("yaml_applied") {
-                                app.handle_yaml_applied(&title, &msg);
-                            } else {
-                                if title.starts_with("helm_rollback:") || title.starts_with("helm_uninstall:") {
-                                    app.refresh_helm_releases();
-                                    if let app::ActiveView::HelmDetail(detail) = &app.active_view {
-                                        let name = detail.release_name.clone();
-                                        let ns = detail.namespace.clone();
-                                        app.reload_helm_detail(&name, &ns);
-                                    }
-                                }
-                                app.set_toast(msg, theme::Theme::status_ok());
-                            }
-                        }
-                        Err(err) => {
-                            if action == "cluster_info_updated"
-                                || action == "cluster_info_failed"
-                                || title == "cluster_info_updated"
-                                || title == "cluster_info_failed"
-                            {
-                                app.handle_cluster_info_failure_for_context(event_ctx, &err);
-                            } else if action == "crds_updated"
-                                || action == "crds_failed"
-                                || title == "crds_updated"
-                                || title == "crds_failed"
-                            {
-                                app.handle_crds_failed_for_context(event_ctx, &err);
-                            } else if action == "cluster_overview_updated" || title == "cluster_overview_updated" {
-                                // Best-effort: ignore if cluster overview cannot connect
-                            } else if action == "pod_metrics_updated"
-                                || action == "node_metrics_updated"
-                                || title == "pod_metrics_updated"
-                                || title == "node_metrics_updated"
-                            {
-                                // Best-effort: ignore if metrics-server is unavailable
-                            } else if action.starts_with("ai_") {
-                                let target_state = app.assistant_state_mut_for_context(event_ctx);
-                                target_state.append_stream_chunk(&format!("\n[Error: {}]", err));
-                                target_state.finish_turn();
-                                app.set_toast(err, theme::Theme::status_error());
-                            } else if title.starts_with("yaml_error") {
-                                app.handle_yaml_error(&err);
-                            } else {
-                                app.set_toast(err, theme::Theme::status_error());
                             }
                         }
                     }
-                }
-                AppEvent::CrdInstancesResult { context, namespace, crd, result } => match result {
-                    Ok(rows) => app.handle_crd_instances_update_for(&context, &namespace, &crd, &rows),
-                    Err(err) => {
-                        app.handle_crd_instances_failed_for(&context, &namespace, &crd, &err)
+                    AppEvent::CrdInstancesResult {
+                        context,
+                        namespace,
+                        crd,
+                        result,
+                    } => {
+                        match result {
+                            Ok(rows) => app
+                                .handle_crd_instances_update_for(&context, &namespace, &crd, &rows),
+                            Err(err) => app
+                                .handle_crd_instances_failed_for(&context, &namespace, &crd, &err),
+                        }
                     }
-                },
-                AppEvent::LineageResult { context, kind, name, result } => {
-                    app.handle_lineage_result_for(&context, &kind, &name, result);
+                    AppEvent::LineageResult {
+                        context,
+                        kind,
+                        name,
+                        result,
+                    } => {
+                        app.handle_lineage_result_for(&context, &kind, &name, result);
+                    }
+                    AppEvent::NodeInspectorResult {
+                        context,
+                        node_name,
+                        result,
+                    } => {
+                        app.handle_node_inspector_result_for(&context, &node_name, result);
+                    }
+                    AppEvent::TopologyResult {
+                        context,
+                        namespaces,
+                        result,
+                    } => {
+                        app.handle_topology_result(&context, namespaces, result);
+                    }
+                    AppEvent::GpuInfoResult { context, result } => {
+                        app.handle_gpu_info_result(&context, result);
+                    }
+                    AppEvent::HelmReleasesResult {
+                        context,
+                        namespace,
+                        result,
+                    } => {
+                        app.handle_helm_releases_result(&context, &namespace, result);
+                    }
+                    AppEvent::HelmDetailResult {
+                        context,
+                        namespace,
+                        name,
+                        revision,
+                        result,
+                    } => {
+                        app.handle_helm_detail_result(
+                            &context, &namespace, &name, revision, result,
+                        );
+                    }
+                    AppEvent::ArgoApplicationsChunk {
+                        context,
+                        is_remote_hub,
+                        hub_context,
+                        chunk,
+                    } => {
+                        app.handle_argo_applications_chunk(
+                            &context,
+                            is_remote_hub,
+                            hub_context,
+                            chunk,
+                        );
+                    }
+                    AppEvent::ArgoDiskSnapshot {
+                        context,
+                        result,
+                        written_at,
+                        hub_context,
+                    } => {
+                        app.handle_argo_disk_snapshot(&context, result, written_at, hub_context);
+                    }
+                    AppEvent::ArgoApplicationsResult {
+                        context,
+                        is_remote_hub,
+                        hub_context,
+                        result,
+                    } => {
+                        app.handle_argo_applications_result(
+                            &context,
+                            is_remote_hub,
+                            hub_context,
+                            result,
+                        );
+                    }
+                    AppEvent::ArgoDetailResult {
+                        context,
+                        namespace,
+                        name,
+                        result,
+                    } => {
+                        app.handle_argo_detail_result(&context, &namespace, &name, result);
+                    }
+                    AppEvent::ArgoActionResult { action, result } => {
+                        app.handle_argo_action_result(&action, result);
+                    }
+                    AppEvent::BgpResult { context, result } => {
+                        app.handle_bgp_result(&context, result);
+                    }
+                    AppEvent::ChangedTriageResult {
+                        context,
+                        namespace,
+                        result,
+                    } => {
+                        app.handle_changed_triage_result(&context, namespace.as_deref(), result);
+                    }
+                    AppEvent::ChangedQuickRcaResult { key, result } => {
+                        app.handle_changed_quick_rca_result(&key, result);
+                    }
+                    AppEvent::ChangedCauseResult { key, result } => {
+                        app.handle_changed_cause_result(&key, result);
+                    }
+                    AppEvent::AgentConsent(pending) => app.consents.push(pending),
+                    AppEvent::ModelsLoaded { key, result } => {
+                        app.handle_models_loaded(&key, result)
+                    }
                 }
-                AppEvent::NodeInspectorResult { context, node_name, result } => {
-                    app.handle_node_inspector_result_for(&context, &node_name, result);
-                }
-                AppEvent::TopologyResult { context, namespaces, result } => {
-                    app.handle_topology_result(&context, namespaces, result);
-                }
-                AppEvent::GpuInfoResult { context, result } => {
-                    app.handle_gpu_info_result(&context, result);
-                }
-                AppEvent::HelmReleasesResult { context, namespace, result } => {
-                    app.handle_helm_releases_result(&context, &namespace, result);
-                }
-                AppEvent::HelmDetailResult { context, namespace, name, revision, result } => {
-                    app.handle_helm_detail_result(&context, &namespace, &name, revision, result);
-                }
-                AppEvent::ArgoApplicationsChunk { context, is_remote_hub, hub_context, chunk } => {
-                    app.handle_argo_applications_chunk(&context, is_remote_hub, hub_context, chunk);
-                }
-                AppEvent::ArgoDiskSnapshot { context, result, written_at, hub_context } => {
-                    app.handle_argo_disk_snapshot(&context, result, written_at, hub_context);
-                }
-                AppEvent::ArgoApplicationsResult { context, is_remote_hub, hub_context, result } => {
-                    app.handle_argo_applications_result(&context, is_remote_hub, hub_context, result);
-                }
-                AppEvent::ArgoDetailResult { context, namespace, name, result } => {
-                    app.handle_argo_detail_result(&context, &namespace, &name, result);
-                }
-                AppEvent::ArgoActionResult { action, result } => {
-                    app.handle_argo_action_result(&action, result);
-                }
-                AppEvent::BgpResult { context, result } => {
-                    app.handle_bgp_result(&context, result);
-                }
-                AppEvent::ChangedTriageResult { context, namespace, result } => {
-                    app.handle_changed_triage_result(&context, namespace.as_deref(), result);
-                }
-                AppEvent::ChangedQuickRcaResult { key, result } => {
-                    app.handle_changed_quick_rca_result(&key, result);
-                }
-                AppEvent::ChangedCauseResult { key, result } => {
-                    app.handle_changed_cause_result(&key, result);
-                }
-                AppEvent::AgentConsent(pending) => app.consents.push(pending),
-                AppEvent::ModelsLoaded { key, result } => app.handle_models_loaded(&key, result),
-            }
 
-            if !app.is_running {
-                break;
-            }
+                if !app.is_running {
+                    break;
+                }
 
-            batch_count += 1;
-            if batch_count >= 256 {
-                break;
-            }
+                batch_count += 1;
+                if batch_count >= 256 {
+                    break;
+                }
 
-            current_event = events.try_recv().ok();
+                current_event = events.try_recv().ok();
+            }
         }
-    }
 
         // The selected `:changed` row's GitHub cause, asked once per rollout.
         app.ensure_changed_cause();
@@ -617,11 +722,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 2. Run external action
             match action {
                 SuspendAction::EditYaml => {
-                    let (editor_res, res_kind, res_ns) = if let app::ActiveView::Yaml(yaml) = &mut app.active_view {
-                        (yaml.spawn_editor(), yaml.resource_kind.clone(), yaml.namespace.clone())
-                    } else {
-                        (Ok(None), String::new(), None)
-                    };
+                    let (editor_res, res_kind, res_ns) =
+                        if let app::ActiveView::Yaml(yaml) = &mut app.active_view {
+                            (
+                                yaml.spawn_editor(),
+                                yaml.resource_kind.clone(),
+                                yaml.namespace.clone(),
+                            )
+                        } else {
+                            (Ok(None), String::new(), None)
+                        };
 
                     match editor_res {
                         Ok(Some(new_yaml)) => {
@@ -650,30 +760,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         // copy the invalidation reads is taken first. One
                                         // result comes back per document, in order.
                                         let applied_from = docs.clone();
-                                        let results = srelens_kube::manifest::apply_documents(&client, docs, fallback_ns, true).await;
-                                        let applied_docs: Vec<_> = results.iter().filter(|d| d.applied).collect();
-                                        let failed_docs: Vec<_> = results.iter().filter(|d| !d.applied).collect();
+                                        let results = srelens_kube::manifest::apply_documents(
+                                            &client,
+                                            docs,
+                                            fallback_ns,
+                                            true,
+                                        )
+                                        .await;
+                                        let applied_docs: Vec<_> =
+                                            results.iter().filter(|d| d.applied).collect();
+                                        let failed_docs: Vec<_> =
+                                            results.iter().filter(|d| !d.applied).collect();
 
                                         // Every applied document, in ITS namespace — not the
                                         // view's (`app::applied_document_scopes`).
-                                        app.invalidate_applied_documents(&applied_from, fallback_ns, &results);
+                                        app.invalidate_applied_documents(
+                                            &applied_from,
+                                            fallback_ns,
+                                            &results,
+                                        );
 
                                         if failed_docs.is_empty() && !applied_docs.is_empty() {
-                                            let updated_names: Vec<String> = applied_docs.iter().map(|d| format!("{}/{}", d.kind, d.name)).collect();
-                                            let msg = format!("Updated {} in cluster", updated_names.join(", "));
-                                            if let app::ActiveView::Yaml(yaml) = &mut app.active_view {
+                                            let updated_names: Vec<String> = applied_docs
+                                                .iter()
+                                                .map(|d| format!("{}/{}", d.kind, d.name))
+                                                .collect();
+                                            let msg = format!(
+                                                "Updated {} in cluster",
+                                                updated_names.join(", ")
+                                            );
+                                            if let app::ActiveView::Yaml(yaml) =
+                                                &mut app.active_view
+                                            {
                                                 yaml.commit_content(new_yaml);
                                             }
                                             app.handle_yaml_applied(
-                                                &format!("yaml_applied:{}:{}", res_kind, res_ns.as_deref().unwrap_or("")),
+                                                &format!(
+                                                    "yaml_applied:{}:{}",
+                                                    res_kind,
+                                                    res_ns.as_deref().unwrap_or("")
+                                                ),
                                                 &msg,
                                             );
                                         } else if !applied_docs.is_empty() {
-                                            let applied_names: Vec<String> = applied_docs.iter().map(|d| format!("{}/{}", d.kind, d.name)).collect();
+                                            let applied_names: Vec<String> = applied_docs
+                                                .iter()
+                                                .map(|d| format!("{}/{}", d.kind, d.name))
+                                                .collect();
                                             let error_msgs: Vec<String> = failed_docs
                                                 .iter()
                                                 .map(|d| {
-                                                    let err = d.error.as_deref().unwrap_or("unknown apply error");
+                                                    let err = d
+                                                        .error
+                                                        .as_deref()
+                                                        .unwrap_or("unknown apply error");
                                                     if !d.kind.is_empty() && !d.name.is_empty() {
                                                         format!("{}/{}: {}", d.kind, d.name, err)
                                                     } else {
@@ -681,15 +821,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     }
                                                 })
                                                 .collect();
-                                            if let app::ActiveView::Yaml(yaml) = &mut app.active_view {
+                                            if let app::ActiveView::Yaml(yaml) =
+                                                &mut app.active_view
+                                            {
                                                 yaml.commit_content(new_yaml);
                                             }
-                                            app.handle_yaml_partial_applied(&applied_names.join(", "), &error_msgs.join("; "));
+                                            app.handle_yaml_partial_applied(
+                                                &applied_names.join(", "),
+                                                &error_msgs.join("; "),
+                                            );
                                         } else {
                                             let errors: Vec<String> = failed_docs
                                                 .iter()
                                                 .map(|d| {
-                                                    let err = d.error.as_deref().unwrap_or("unknown apply error");
+                                                    let err = d
+                                                        .error
+                                                        .as_deref()
+                                                        .unwrap_or("unknown apply error");
                                                     if !d.kind.is_empty() && !d.name.is_empty() {
                                                         format!("{}/{}: {}", d.kind, d.name, err)
                                                     } else {
@@ -710,15 +858,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Ok(None) => {
-                            app.set_toast("No changes made in $EDITOR".to_string(), theme::Theme::status_dim());
+                            app.set_toast(
+                                "No changes made in $EDITOR".to_string(),
+                                theme::Theme::status_dim(),
+                            );
                         }
                         Err(e) => {
-                            app.set_toast(format!("Editor error: {}", e), theme::Theme::status_error());
+                            app.set_toast(
+                                format!("Editor error: {}", e),
+                                theme::Theme::status_error(),
+                            );
                         }
                     }
                 }
-                SuspendAction::PodShell { pod, namespace, container } => {
-                    let target_ns = namespace.as_deref().unwrap_or(app.active_namespace.as_str());
+                SuspendAction::PodShell {
+                    pod,
+                    namespace,
+                    container,
+                } => {
+                    let target_ns = namespace
+                        .as_deref()
+                        .unwrap_or(app.active_namespace.as_str());
                     if let Err(e) = views::ExecRunner::run_pod_shell(
                         &app.active_context,
                         target_ns,
@@ -729,8 +889,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.set_toast(e, theme::Theme::status_error());
                     }
                 }
-                SuspendAction::DebugShell { pod, namespace, container } => {
-                    let target_ns = namespace.as_deref().unwrap_or(app.active_namespace.as_str());
+                SuspendAction::DebugShell {
+                    pod,
+                    namespace,
+                    container,
+                } => {
+                    let target_ns = namespace
+                        .as_deref()
+                        .unwrap_or(app.active_namespace.as_str());
                     if let Err(e) = views::ExecRunner::run_debug_shell(
                         &app.active_context,
                         target_ns,
@@ -787,7 +953,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cleanup_guard.defused = true;
     pop_key_enhancement(terminal.backend_mut());
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture, DisableBracketedPaste)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    )?;
     terminal.show_cursor()?;
     // No agent may still be running in the chat root it removes.
     app.stop_assistant_turns().await;
@@ -803,10 +974,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// Written as a plain synchronous function: it runs before the terminal is
 /// touched and exits, so there is nothing to interleave with.
-fn run_update(
-    check_only: bool,
-    channel: Option<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn run_update(check_only: bool, channel: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // `#[tokio::main]` means this function is called ON a runtime worker
     // thread. `reqwest::blocking` drives its own runtime on a private thread
     // and parks the caller on a channel until it answers; doing that from a
@@ -849,8 +1017,8 @@ fn update_off_the_runtime(check_only: bool, channel: Option<String>) -> Result<(
             .ok_or_else(|| format!("unknown channel {name:?} — use \"stable\" or \"dev\""))?,
         None => Channel::of_version(current),
     };
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("could not find this binary on disk: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("could not find this binary on disk: {e}"))?;
     // After a recovery this process is still reported as running from the
     // displaced name; updating that path would leave the real one alone.
     let exe = self_update::installed_path(&exe);
@@ -958,10 +1126,9 @@ fn run_skill_command(
     subcommand: Option<cli::SkillSubcommand>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::ai_skills::{
-        builtin_skills, delete_skill, fallback_name_from_url, fetch_skill_url,
-        list_all_skills, load_skill_or_builtin, load_user_skills_dir, parse_skill_content,
-        to_markdown, user_skill_file, validate_custom_skill_name, validate_name,
-        write_skill_atomic,
+        builtin_skills, delete_skill, fallback_name_from_url, fetch_skill_url, list_all_skills,
+        load_skill_or_builtin, load_user_skills_dir, parse_skill_content, to_markdown,
+        user_skill_file, validate_custom_skill_name, validate_name, write_skill_atomic,
     };
     use crate::cli::SkillSubcommand;
     use std::io::{IsTerminal, Read};
@@ -1051,7 +1218,10 @@ fn run_skill_command(
             let (content, fallback_name) = if let Some(path) = file {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| format!("could not read file {}: {e}", path.display()))?;
-                let fb = path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
+                let fb = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
                 (text, fb)
             } else if let Some(ref url_str) = url {
                 let text = fetch_skill_url(url_str).map_err(|e| format!("{e}"))?;
@@ -1073,12 +1243,8 @@ fn run_skill_command(
             };
 
             let effective_name = name.as_deref().or(fallback_name.as_deref());
-            let mut skill = parse_skill_content(
-                &content,
-                effective_name,
-                desc.as_deref(),
-            )
-            .map_err(|e| format!("{e}"))?;
+            let mut skill = parse_skill_content(&content, effective_name, desc.as_deref())
+                .map_err(|e| format!("{e}"))?;
 
             if let Some(n) = name {
                 skill.name = n;

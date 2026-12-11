@@ -1091,7 +1091,11 @@ async fn a_copilot_session_named_by_a_turn_is_removed_when_srectl_exits() {
     let session = "5b1c7e0a-3c55-4a8e-9f0e-2d6a4c1b9e77";
     let line = format!(r#"{{"type":"session.start","data":{{"sessionId":"{session}"}}}}"#);
     let bin = tempfile::tempdir().unwrap();
-    let cli = fake_claude(bin.path(), &format!("@echo {line}\r\n"), &format!("echo '{line}'"));
+    let cli = fake_claude(
+        bin.path(),
+        &format!("@echo {line}\r\n"),
+        &format!("echo '{line}'"),
+    );
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("session-state").join(session);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1131,7 +1135,10 @@ async fn a_resumed_copilot_turn_that_times_out_keeps_its_session() {
     .await;
 
     let results = action_results(&mut rx);
-    let sessions: Vec<_> = results.iter().filter(|(title, _)| title == "ai_session:kind-dev").collect();
+    let sessions: Vec<_> = results
+        .iter()
+        .filter(|(title, _)| title == "ai_session:kind-dev")
+        .collect();
     assert_eq!(
         sessions.last().map(|(_, r)| r.clone()),
         Some(Ok(format!("conv-1|{session}"))),

@@ -530,10 +530,18 @@ pub fn build_stats_line(props: &HeaderProps) -> Line<'static> {
             Line::from(spans)
         }
         crate::theme::HeaderStyle::TurboVision => {
+            let conn_status = if props.is_connected {
+                "ONLINE"
+            } else {
+                "OFFLINE"
+            };
             let mut spans = vec![
                 Span::styled("[ ", Style::default().fg(Theme::accent())),
                 Span::styled(format!("{} ", bullet), Style::default().fg(status_color)),
-                Span::styled(version_clean, Theme::header_label()),
+                Span::styled(
+                    format!("{} {}", conn_status, version_clean),
+                    Theme::header_label(),
+                ),
                 Span::styled(" ]═[ ", Style::default().fg(Theme::accent())),
                 Span::styled("NODES: ", Theme::header_label()),
                 Span::styled(format!("{}", props.node_count), Theme::header_val()),

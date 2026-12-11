@@ -563,7 +563,7 @@ pub fn render_statusbar(f: &mut Frame, area: Rect, props: StatusBarProps) {
                         if i > 0 {
                             spans.push(Span::raw(" "));
                         }
-                        let clean_key = key.trim_matches(|c| c == '<' || c == '>');
+                        let clean_key = key.replace(['<', '>'], "");
                         spans.push(Span::styled(
                             format!(" {} ", clean_key),
                             Style::default()
@@ -584,7 +584,7 @@ pub fn render_statusbar(f: &mut Frame, area: Rect, props: StatusBarProps) {
                         if i > 0 {
                             spans.push(Span::styled("  ·  ", Style::default().fg(Theme::dim())));
                         }
-                        let clean_key = key.trim_matches(|c| c == '<' || c == '>');
+                        let clean_key = key.replace(['<', '>'], "");
                         spans.push(Span::styled(
                             clean_key,
                             Style::default()

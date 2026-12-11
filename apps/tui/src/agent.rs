@@ -182,10 +182,12 @@ pub fn build_mcp_server(
     let server = McpServer::new(Arc::new(registry))
         .with_policy(policy)
         // #968: the desktop app's AI Assistant switches hold here too.
-        .with_assistant(Arc::new(srelens_registry::assistant::SettingsAssistant::new(
-            srelens_registry::default_settings_path(),
-            cache,
-        )))
+        .with_assistant(Arc::new(
+            srelens_registry::assistant::SettingsAssistant::new(
+                srelens_registry::default_settings_path(),
+                cache,
+            ),
+        ))
         .with_kind_resolver(srelens_registry::kind_resolver());
     Arc::new(server)
 }
@@ -636,10 +638,12 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
     let server = McpServer::new(Arc::new(registry))
         .with_policy(Arc::new(consent))
         // #968: the desktop app's AI Assistant switches hold here too.
-        .with_assistant(Arc::new(srelens_registry::assistant::SettingsAssistant::new(
-            srelens_registry::default_settings_path(),
-            cache,
-        )))
+        .with_assistant(Arc::new(
+            srelens_registry::assistant::SettingsAssistant::new(
+                srelens_registry::default_settings_path(),
+                cache,
+            ),
+        ))
         .with_kind_resolver(srelens_registry::kind_resolver());
     let mut stopped = turn_over;
     tokio::spawn(srelens_mcp::http::serve_http_with_shutdown(

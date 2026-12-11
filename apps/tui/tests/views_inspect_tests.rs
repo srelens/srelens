@@ -14,19 +14,17 @@ use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 use ratatui::{Frame, Terminal};
 
-use srelens_kube::node_inspector::{
-    NodeConditionInfo, NodeInspectorDetails, NodePodItem, NodeTaintInfo,
-};
 use srectl::ai_config::{AiProvider, AiSettings};
 use srectl::theme::Theme;
 use srectl::views::node_inspector_view::{render_node_inspector_view, NodeInspectorState};
-use srectl::views::overview_view::{
-    render_overview_view, ClusterOverviewData, OverviewViewState,
-};
+use srectl::views::overview_view::{render_overview_view, ClusterOverviewData, OverviewViewState};
 use srectl::views::settings_view::{render_settings_view, SettingField, SettingsViewState};
 use srectl::views::tui_config_view::{render_tui_config_view, TuiConfigViewState};
 use srectl::views::yaml_view::{render_yaml_view, YamlViewState};
 use srectl::{CommandPopupDensity, TuiConfig};
+use srelens_kube::node_inspector::{
+    NodeConditionInfo, NodeInspectorDetails, NodePodItem, NodeTaintInfo,
+};
 
 /// Render one frame and hand back the raw buffer, for the few assertions that
 /// need a cell's style rather than its text.
@@ -3144,11 +3142,7 @@ fn tui_config_argo_timeout_steps_and_applies_to_argo_reads() {
     assert_eq!(srelens_kube::argo::argo_timeout(), request);
 }
 
-fn render_gpu(
-    width: u16,
-    height: u16,
-    state: &srectl::views::gpu_view::GpuViewState,
-) -> String {
+fn render_gpu(width: u16, height: u16, state: &srectl::views::gpu_view::GpuViewState) -> String {
     common::render_text(width, height, |f| {
         srectl::views::gpu_view::render(f, f.area(), state)
     })

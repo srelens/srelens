@@ -63,7 +63,11 @@ async fn journey_copilot_a_typed_model_id_is_kept_and_auto_is_the_listed_one() {
         .iter()
         .map(|m| m.id.clone())
         .collect();
-    assert_eq!(ids, ["", "auto"], "Default, then the one id Copilot's help names");
+    assert_eq!(
+        ids,
+        ["", "auto"],
+        "Default, then the one id Copilot's help names"
+    );
 
     for k in [KeyCode::Down, KeyCode::Down, KeyCode::Up] {
         press(&mut app, key(k)).await;
@@ -72,7 +76,9 @@ async fn journey_copilot_a_typed_model_id_is_kept_and_auto_is_the_listed_one() {
     press(&mut app, key(KeyCode::Enter)).await;
     assert!(settings(&app).picker.is_none());
     assert_eq!(
-        app.ai_settings.get_agent_model(AgentKind::Copilot).as_deref(),
+        app.ai_settings
+            .get_agent_model(AgentKind::Copilot)
+            .as_deref(),
         Some("my-plan-model-7")
     );
     let screen = common::render_app(&mut app, 80, 24);
@@ -82,7 +88,9 @@ async fn journey_copilot_a_typed_model_id_is_kept_and_auto_is_the_listed_one() {
     type_str(&mut app, "AUTO").await;
     press(&mut app, key(KeyCode::Enter)).await;
     assert_eq!(
-        app.ai_settings.get_agent_model(AgentKind::Copilot).as_deref(),
+        app.ai_settings
+            .get_agent_model(AgentKind::Copilot)
+            .as_deref(),
         Some("auto")
     );
 }

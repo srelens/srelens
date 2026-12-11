@@ -9240,7 +9240,10 @@ impl App {
     /// agent process with it: on exit srectl then removes the Cursor chat
     /// root, which a live agent may still be running in.
     pub async fn stop_assistant_turns(&mut self) {
-        let parked = self.mux_state.as_mut().and_then(|mux| mux.inactive_pane.as_mut());
+        let parked = self
+            .mux_state
+            .as_mut()
+            .and_then(|mux| mux.inactive_pane.as_mut());
         let turns: Vec<_> = std::iter::once(&mut self.assistant_state)
             .chain(self.assistant_states.values_mut())
             .chain(parked.map(|pane| &mut pane.assistant_state))

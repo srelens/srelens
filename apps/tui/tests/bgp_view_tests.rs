@@ -10,12 +10,12 @@ mod common;
 use ratatui::backend::TestBackend;
 use ratatui::{Frame, Terminal};
 
-use srelens_kube::bgp::{
-    BgpAdvertisedService, BgpClusterSummary, BgpEngineType, BgpIpPool, BgpNeighbor, BgpSessionState,
-};
 use srectl::commands::{resolve_command, CommandTarget, ResourceKind};
 use srectl::deep_link::DeepLink;
 use srectl::views::bgp_view::{render_bgp_view, BgpTab, BgpViewState};
+use srelens_kube::bgp::{
+    BgpAdvertisedService, BgpClusterSummary, BgpEngineType, BgpIpPool, BgpNeighbor, BgpSessionState,
+};
 
 /// Render one frame and return the buffer as lines of text
 fn render_lines<F>(width: u16, height: u16, draw: F) -> Vec<String>

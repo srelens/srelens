@@ -806,14 +806,8 @@ fn an_unparseable_version_never_triggers_an_update() {
 fn a_binary_a_package_manager_owns_is_recognised() {
     for (path, manager) in [
         ("/opt/homebrew/bin/srectl", "Homebrew"),
-        (
-            "/usr/local/Cellar/srectl/1.0.0/bin/srectl",
-            "Homebrew",
-        ),
-        (
-            "/usr/bin/srectl",
-            "your distribution's package manager",
-        ),
+        ("/usr/local/Cellar/srectl/1.0.0/bin/srectl", "Homebrew"),
+        ("/usr/bin/srectl", "your distribution's package manager"),
         ("/snap/srelens/current/bin/srectl", "snap"),
         ("/nix/store/abc-srelens/bin/srectl", "Nix"),
     ] {
@@ -833,18 +827,9 @@ fn a_binary_a_package_manager_owns_is_recognised() {
 #[test]
 fn a_windows_package_manager_is_recognised_at_any_depth_and_any_case() {
     for (path, manager) in [
-        (
-            r"C:\ProgramData\chocolatey\bin\srectl.exe",
-            "Chocolatey",
-        ),
-        (
-            r"C:\PROGRAMDATA\CHOCOLATEY\bin\srectl.exe",
-            "Chocolatey",
-        ),
-        (
-            r"C:\Users\me\Scoop\Apps\srectl\current\srectl.exe",
-            "Scoop",
-        ),
+        (r"C:\ProgramData\chocolatey\bin\srectl.exe", "Chocolatey"),
+        (r"C:\PROGRAMDATA\CHOCOLATEY\bin\srectl.exe", "Chocolatey"),
+        (r"C:\Users\me\Scoop\Apps\srectl\current\srectl.exe", "Scoop"),
         (r"C:\Users\me\scoop\shims\srectl.exe", "Scoop"),
         (
             r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\x\srectl.exe",

@@ -134,3 +134,45 @@ async fn journey_d7_turbo_vision_tactile_action_buttons() {
     );
     assert_eq!(Theme::border_type(), ratatui::widgets::BorderType::Double);
 }
+
+/// Colour is never the only signal: the Turbo Vision header's connection dot
+/// carries a word beside it, as the NOC header's does.
+#[tokio::test]
+async fn turbo_vision_header_names_the_connection_state_beside_its_dot() {
+    let _settings = common::env::isolate_settings();
+    let mut theme = common::theme::lock();
+    theme.set_by_name("turbo-vision");
+
+    let (mut app, _rx) = common::app().await;
+
+    app.is_connected = false;
+    let screen = render_app(&mut app, 160, 24);
+    assert!(screen.contains("OFFLINE"), "screen: {}", screen);
+
+    app.is_connected = true;
+    let screen = render_app(&mut app, 160, 24);
+    assert!(screen.contains("ONLINE"), "screen: {}", screen);
+    assert!(!screen.contains("OFFLINE"), "screen: {}", screen);
+}
+
+/// A combined shortcut such as `<f>/<F>` keeps both keys readable in the
+/// Turbo Vision and minimal footers, instead of becoming `f>/<F`.
+#[tokio::test]
+async fn structural_footers_render_a_combined_shortcut_without_stray_brackets() {
+    let _settings = common::env::isolate_settings();
+    let mut theme = common::theme::lock();
+
+    let (mut app, _rx) = common::app().await;
+
+    for name in ["turbo-vision", "nord"] {
+        theme.set_by_name(name);
+        let screen = render_app(&mut app, 400, 24);
+        assert!(
+            screen.to_lowercase().contains("portforward"),
+            "{name} screen: {}",
+            screen
+        );
+        assert!(!screen.contains("f>/<F"), "{name} screen: {}", screen);
+        assert!(screen.contains("f/F"), "{name} screen: {}", screen);
+    }
+}
