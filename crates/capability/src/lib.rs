@@ -6,6 +6,7 @@ mod error;
 mod predicate;
 pub mod settings;
 pub mod status;
+pub mod yaml;
 mod text;
 
 pub use predicate::{
