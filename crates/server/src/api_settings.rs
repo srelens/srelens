@@ -275,6 +275,36 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
+    /// RUSTSEC-2026-0650: nesting hidden inside serde_json's private RawValue
+    /// token skipped its depth limit, so a signed-in user's body could
+    /// overflow the stack and abort the whole server. It must be a 400.
+    #[tokio::test]
+    async fn deeply_nested_raw_value_body_is_a_400_not_a_stack_overflow() {
+        let state = state().await;
+        let cookie = login(&state).await;
+        let mut body = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{body}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            body = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/theme")
+                    .header("cookie", &cookie)
+                    .header("x-srelens-csrf", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn empty_key_is_rejected() {
         let state = state().await;

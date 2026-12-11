@@ -804,6 +804,37 @@ impl App {
             }
         }
 
+        // A pane `:mux` parked on Pods, Nodes or Top is still on screen: keep
+        // asking its own cluster on the same cadence, or its readings freeze
+        // beside the focused pane's live ones (#1083). Replies already route
+        // to it by context.
+        let parked_due = self.mux_state.as_mut().and_then(|mux| {
+            let pane = mux.inactive_pane.as_ref()?;
+            let (pods, nodes) = match &pane.active_view {
+                ActiveView::Table(t) => (
+                    t.kind == ResourceKind::Pods || t.kind == ResourceKind::Workloads,
+                    t.kind == ResourceKind::Nodes,
+                ),
+                ActiveView::Top(_) => (true, true),
+                ActiveView::NodeInspector(_) => (false, true),
+                _ => (false, false),
+            };
+            if !(pods || nodes) {
+                return None;
+            }
+            mux.parked_metrics_tick_counter = mux.parked_metrics_tick_counter.saturating_add(1);
+            (mux.parked_metrics_tick_counter % 40 == 1)
+                .then(|| (pane.context.clone(), pane.namespace.clone(), pods, nodes))
+        });
+        if let Some((ctx, ns, pods, nodes)) = parked_due {
+            if pods {
+                self.refresh_pod_metrics_for(ctx.clone(), ns);
+            }
+            if nodes {
+                self.refresh_node_metrics_for(ctx);
+            }
+        }
+
         if matches!(self.active_view, ActiveView::PortForwards(_)) {
             self.sync_port_forwards();
         }
@@ -823,6 +854,31 @@ impl App {
             }
         } else {
             self.helm_tick_counter = 0;
+        }
+
+        // A parked Helm list or release is still on screen too: keep asking
+        // its own cluster, or an upgrade or rollback never shows there (#1097).
+        // One fetch at a time, under the pane's own guard.
+        let parked_helm = self.mux_state.as_mut().and_then(|mux| {
+            let pane = mux.inactive_pane.as_mut()?;
+            let release = match &pane.active_view {
+                ActiveView::Helm(_) => None,
+                ActiveView::HelmDetail(d) => Some((d.release_name.clone(), d.namespace.clone())),
+                _ => return None,
+            };
+            mux.parked_helm_tick_counter = mux.parked_helm_tick_counter.saturating_add(1);
+            if mux.parked_helm_tick_counter % 35 != 1 || pane.helm_refreshing {
+                return None;
+            }
+            pane.helm_refreshing = true;
+            Some((pane.context.clone(), pane.namespace.clone(), release))
+        });
+        match parked_helm {
+            Some((ctx, ns, None)) => self.refresh_helm_releases_for(ctx, ns),
+            Some((ctx, _, Some((name, release_ns)))) => {
+                self.fetch_helm_detail(ctx, release_ns, name, None)
+            }
+            None => {}
         }
 
         // Periodically refresh ArgoCD applications or ArgoCD Application detail
@@ -880,11 +936,42 @@ impl App {
             .or_insert_with(|| crate::views::assistant_view::AssistantViewState::for_context(ctx))
     }
 
+    /// The view, CRDs and filter of the pane showing `context`: the focused
+    /// pane, or the one `:mux` parked. A result that comes back after Ctrl+b
+    /// still belongs to the pane that asked for it (#1079).
+    fn pane_for_context(&mut self, context: &str) -> Option<(&mut ActiveView, &[CrdMeta], &str)> {
+        if self.active_context == context {
+            return Some((
+                &mut self.active_view,
+                self.crds.as_slice(),
+                self.filter_buffer.as_str(),
+            ));
+        }
+        let pane = self.mux_state.as_mut()?.inactive_pane.as_mut()?;
+        (pane.context == context).then_some((
+            &mut pane.active_view,
+            pane.crds.as_slice(),
+            pane.filter_buffer.as_str(),
+        ))
+    }
+
+    /// The namespace the pane showing `context` is on now.
+    fn namespace_for_context(&self, context: &str) -> Option<&str> {
+        if self.active_context == context {
+            return Some(self.active_namespace.as_str());
+        }
+        let pane = self.mux_state.as_ref()?.inactive_pane.as_ref()?;
+        (pane.context == context).then_some(pane.namespace.as_str())
+    }
+
     pub fn refresh_pod_metrics(&self) {
+        self.refresh_pod_metrics_for(self.active_context.clone(), self.active_namespace.clone());
+    }
+
+    /// Ask `ctx` for the pod metrics of `ns`; the reply names `ctx`.
+    pub fn refresh_pod_metrics_for(&self, ctx: String, ns: String) {
         let event_tx = self.event_tx.clone();
         let cache = self.client_cache.clone();
-        let ctx = self.active_context.clone();
-        let ns = self.active_namespace.clone();
 
         tokio::spawn(async move {
             if let Ok(metrics) = srelens_kube::metrics::fetch_pod_metrics(cache, &ctx, &ns).await {
@@ -1428,9 +1515,13 @@ impl App {
     }
 
     pub fn refresh_node_metrics(&self) {
+        self.refresh_node_metrics_for(self.active_context.clone());
+    }
+
+    /// Ask `ctx` for its node metrics; the reply names `ctx`.
+    pub fn refresh_node_metrics_for(&self, ctx: String) {
         let event_tx = self.event_tx.clone();
         let cache = self.client_cache.clone();
-        let ctx = self.active_context.clone();
 
         tokio::spawn(async move {
             if let Ok(metrics) = srelens_kube::metrics::fetch_node_metrics(cache, &ctx).await {
@@ -1819,89 +1910,128 @@ impl App {
         }
     }
 
+    /// A list of `title`'s custom resource for the focused pane.
     pub fn handle_crd_instances_update(&mut self, title: &str, json_str: &str) {
-        if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json_str) {
-            let crd_identifier = title.strip_prefix("crd_instances:").unwrap_or(title);
-            let ctx = self.active_context.clone();
-            // Cache under the scope `restart_active_watch` reads: a cluster-
-            // scoped CRD's list belongs to no namespace. Keyed by the active
-            // namespace instead, it was never found again, and a table shown
-            // after an apply sat on Loading.
-            let discovered = self
-                .crds
-                .iter()
-                .find(|c| c.crd_name == crd_identifier)
-                .cloned()
-                .or_else(|| {
-                    self.crds
-                        .iter()
-                        .find(|c| c.kind == crd_identifier || c.plural == crd_identifier)
-                        .cloned()
-                });
-            let cluster_scoped = discovered.as_ref().is_some_and(|c| !c.namespaced);
-            let ns = if cluster_scoped {
-                String::new()
-            } else {
-                self.active_namespace.clone()
-            };
-            self.resource_cache.insert(
-                (ctx.clone(), ns.clone(), crd_identifier.to_string()),
-                items.clone(),
-            );
-            if let Some(ref d) = discovered {
-                self.resource_cache
-                    .insert((ctx.clone(), ns.clone(), d.crd_name.clone()), items.clone());
-                self.resource_cache
-                    .insert((ctx.clone(), ns.clone(), d.kind.clone()), items.clone());
-                self.resource_cache
-                    .insert((ctx.clone(), ns.clone(), d.plural.clone()), items.clone());
-            }
+        let crd_identifier = title.strip_prefix("crd_instances:").unwrap_or(title);
+        let (ctx, ns) = (self.active_context.clone(), self.active_namespace.clone());
+        self.handle_crd_instances_update_for(&ctx, &ns, crd_identifier, json_str);
+    }
 
-            if let ActiveView::Table(table) = &mut self.active_view {
-                if let ResourceKind::CustomResource(crd) = &mut table.kind {
-                    let matches_table = crd.crd_name == crd_identifier
-                        || (discovered
-                            .as_ref()
-                            .is_some_and(|d| d.crd_name == crd.crd_name))
-                        || crd.kind == crd_identifier
-                        || crd.plural == crd_identifier;
-                    if matches_table {
-                        if crd.printer_columns.is_empty() {
-                            if let Some(ref d) = discovered {
-                                crd.printer_columns = d.printer_columns.clone();
-                                table.columns =
-                                    crate::views::resource_table::default_columns_for_kind(
-                                        &table.kind,
-                                    );
-                            }
+    /// A list of `crd_identifier`'s instances that `fetch_crd_instances` read
+    /// on `context` and `namespace`. It is cached for that context and shown
+    /// in the pane showing it, even one `:mux` parked while it was in flight.
+    pub fn handle_crd_instances_update_for(
+        &mut self,
+        context: &str,
+        namespace: &str,
+        crd_identifier: &str,
+        json_str: &str,
+    ) {
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json_str) else {
+            return;
+        };
+        let discovered = self.pane_for_context(context).and_then(|(_, crds, _)| {
+            crds.iter()
+                .find(|c| c.crd_name == crd_identifier)
+                .or_else(|| {
+                    crds.iter()
+                        .find(|c| c.kind == crd_identifier || c.plural == crd_identifier)
+                })
+                .cloned()
+        });
+        // Cache under the scope `restart_active_watch` reads: a cluster-
+        // scoped CRD's list belongs to no namespace. Keyed by the active
+        // namespace instead, it was never found again, and a table shown
+        // after an apply sat on Loading.
+        let cluster_scoped = discovered.as_ref().is_some_and(|c| !c.namespaced);
+        let ns = if cluster_scoped {
+            String::new()
+        } else {
+            namespace.to_string()
+        };
+        let ctx = context.to_string();
+        self.resource_cache.insert(
+            (ctx.clone(), ns.clone(), crd_identifier.to_string()),
+            items.clone(),
+        );
+        if let Some(ref d) = discovered {
+            self.resource_cache
+                .insert((ctx.clone(), ns.clone(), d.crd_name.clone()), items.clone());
+            self.resource_cache
+                .insert((ctx.clone(), ns.clone(), d.kind.clone()), items.clone());
+            self.resource_cache
+                .insert((ctx.clone(), ns.clone(), d.plural.clone()), items.clone());
+        }
+
+        // Rows read from a namespace the pane has since left are cached above
+        // for that namespace, but must not stand in for the one it shows now.
+        let shown_ns = self.namespace_for_context(context).map(str::to_owned);
+        if let Some((ActiveView::Table(table), _, filter)) = self.pane_for_context(context) {
+            if let ResourceKind::CustomResource(crd) = &mut table.kind {
+                let matches_table = crd.crd_name == crd_identifier
+                    || (discovered
+                        .as_ref()
+                        .is_some_and(|d| d.crd_name == crd.crd_name))
+                    || crd.kind == crd_identifier
+                    || crd.plural == crd_identifier;
+                let current = !crd.namespaced || shown_ns.as_deref() == Some(namespace);
+                if matches_table && current {
+                    if crd.printer_columns.is_empty() {
+                        if let Some(ref d) = discovered {
+                            crd.printer_columns = d.printer_columns.clone();
+                            table.columns =
+                                crate::views::resource_table::default_columns_for_kind(&table.kind);
                         }
-                        table.set_items(items, &self.filter_buffer);
-                        table.is_loading = false;
-                        table.error = None;
                     }
+                    table.set_items(items, filter);
+                    table.is_loading = false;
+                    table.error = None;
                 }
             }
         }
     }
 
+    /// A failed list of `title`'s custom resource for the focused pane.
     pub fn handle_crd_instances_failed(&mut self, title: &str, err: &str) {
         let crd_identifier = title
             .strip_prefix("crd_instances_failed:")
             .or_else(|| title.strip_prefix("crd_instances:"))
             .unwrap_or(title);
+        let ctx = self.active_context.clone();
+        let ns = self.active_namespace.clone();
+        self.handle_crd_instances_failed_for(&ctx, &ns, crd_identifier, err);
+    }
+
+    /// A failed list of `crd_identifier` in `namespace` on `context`: the
+    /// table of the pane showing it keeps the error, as a failed watch does,
+    /// so a parked pane shows it on return and no pane passes old rows off as
+    /// current. The focused pane also toasts it. A failure for a namespace
+    /// the pane has since left is not its table's, and is dropped.
+    pub fn handle_crd_instances_failed_for(
+        &mut self,
+        context: &str,
+        namespace: &str,
+        crd_identifier: &str,
+        err: &str,
+    ) {
+        let focused = self.active_context == context;
+        // A failure for a namespace the pane has since left is not the
+        // table's: setting it would clear the rows it shows now.
+        let shown_ns = self.namespace_for_context(context).map(str::to_owned);
         let mut toast_kind = None;
-        if let ActiveView::Table(table) = &mut self.active_view {
+        if let Some((ActiveView::Table(table), _, _)) = self.pane_for_context(context) {
             if let ResourceKind::CustomResource(crd) = &table.kind {
-                if crd.crd_name == crd_identifier
+                if (crd.crd_name == crd_identifier
                     || crd.kind == crd_identifier
-                    || crd.plural == crd_identifier
+                    || crd.plural == crd_identifier)
+                    && (!crd.namespaced || shown_ns.as_deref() == Some(namespace))
                 {
-                    table.is_loading = false;
                     toast_kind = Some(crd.kind.clone());
+                    table.set_error(err.to_string());
                 }
             }
         }
-        if let Some(kind) = toast_kind {
+        if let Some(kind) = toast_kind.filter(|_| focused) {
             self.set_toast(
                 format!("Failed to list {}: {}", kind, err),
                 Theme::status_error(),
@@ -2539,6 +2669,9 @@ impl App {
 
             // 2. Switch context and namespace
             self.active_context = new_context;
+            // A Helm fetch still out is for the cluster just left, and its
+            // answer frees nothing (#1097), so free the guard here.
+            self.helm_refreshing = false;
 
             // 3. Restore or initialize assistant state for the target context
             if let Some(saved_state) = self.assistant_states.remove(&self.active_context) {
@@ -3021,14 +3154,9 @@ impl App {
             }
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 if let Some(context) = self.consents.cancel() {
-                    let turn = if context == self.active_context {
-                        Some(&mut self.assistant_state)
-                    } else {
-                        self.assistant_states.get_mut(&context)
-                    };
-                    if let Some(turn) = turn {
-                        turn.cancel_turn();
-                    }
+                    // The focused pane, the parked one, or another chat (#1087).
+                    self.assistant_state_mut_for_context(Some(&context))
+                        .cancel_turn();
                 }
             } else {
                 self.consents.press(key, self.consent_arm_delay);
@@ -8046,6 +8174,7 @@ impl App {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
+                        let pin = crate::views::topology_view::pinned_api_version(node, &self.crds);
                         let is_workload = matches!(
                             kind.to_lowercase().as_str(),
                             "deployment" | "statefulset" | "daemonset" | "job" | "cronjob"
@@ -8065,7 +8194,7 @@ impl App {
                                 Theme::status_ok(),
                             );
                         } else if !kind.eq_ignore_ascii_case("External") {
-                            self.open_describe_view(
+                            self.open_describe_view_in_group(
                                 name,
                                 kind,
                                 if ns.is_empty() {
@@ -8073,6 +8202,7 @@ impl App {
                                 } else {
                                     Some(ns.clone())
                                 },
+                                pin,
                             )
                             .await;
                         }
@@ -8083,11 +8213,13 @@ impl App {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
+                        let pin = crate::views::topology_view::pinned_api_version(node, &self.crds);
                         if !kind.eq_ignore_ascii_case("External") {
-                            self.open_describe_view(
+                            self.open_describe_view_in_group(
                                 name,
                                 kind,
                                 if ns.is_empty() { None } else { Some(ns) },
+                                pin,
                             )
                             .await;
                         }
@@ -8098,11 +8230,13 @@ impl App {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
+                        let pin = crate::views::topology_view::pinned_api_version(node, &self.crds);
                         if !kind.eq_ignore_ascii_case("External") {
-                            self.open_yaml_view(
+                            self.open_yaml_view_in_group(
                                 name,
                                 kind,
                                 if ns.is_empty() { None } else { Some(ns) },
+                                pin,
                             )
                             .await;
                         }
@@ -9101,13 +9235,15 @@ impl App {
         }
     }
 
-    /// Stop every Assistant turn, the open context's and the background
-    /// ones', and wait (a few seconds at most) until each has ended, its
+    /// Stop every Assistant turn, the open context's, the background ones'
+    /// and a split's parked pane's, and wait (a few seconds at most) until each has ended, its
     /// agent process with it: on exit srectl then removes the Cursor chat
     /// root, which a live agent may still be running in.
     pub async fn stop_assistant_turns(&mut self) {
+        let parked = self.mux_state.as_mut().and_then(|mux| mux.inactive_pane.as_mut());
         let turns: Vec<_> = std::iter::once(&mut self.assistant_state)
             .chain(self.assistant_states.values_mut())
+            .chain(parked.map(|pane| &mut pane.assistant_state))
             .filter_map(|ai| ai.task.take())
             .collect();
         for turn in &turns {
@@ -10199,6 +10335,8 @@ impl App {
                 filter: String::new(),
             }),
             inactive_pane: None,
+            parked_metrics_tick_counter: 0,
+            parked_helm_tick_counter: 0,
         });
 
         self.set_toast(
@@ -10238,7 +10376,6 @@ impl App {
 
         // 1. Snapshot the left pane from App into ClusterPaneState
         let left_pane = crate::mux::ClusterPaneState::extract_from_app(self);
-        self.ai_settings = left_pane.ai_settings.clone();
 
         // Inherit the left pane's resource view kind if applicable (e.g. Pods, Deployments)
         let target_kind = match &left_pane.active_view {
@@ -10280,8 +10417,14 @@ impl App {
         self.namespaces.clear();
         self.namespace_discovery_error = None;
         self.cluster_overview_data = None;
-        self.assistant_state =
-            crate::views::assistant_view::AssistantViewState::for_context(&new_context);
+        // Bring back the conversation this cluster already had, as
+        // `switch_context_internal` does (#1079).
+        self.assistant_state = self
+            .assistant_states
+            .remove(&new_context)
+            .unwrap_or_else(|| {
+                crate::views::assistant_view::AssistantViewState::for_context(&new_context)
+            });
         self.assistant_state.caveman_level = self.ai_settings.get_caveman_level();
         self.input_mode = crate::ui::statusbar::InputMode::Normal;
         self.command_buffer.clear();
@@ -10318,6 +10461,11 @@ impl App {
         self.command_suggestion_idx = 0;
         self.command_tab_base = None;
         self.command_tab_target = None;
+        // The button's release will reach the other pane, so end a drag in
+        // this one's chat here, or its tick keeps scrolling it (#1087).
+        if self.assistant_state.is_selecting {
+            self.assistant_state.clear_selection();
+        }
 
         let mut mux = match self.mux_state.take() {
             Some(m) => m,
@@ -10360,6 +10508,15 @@ impl App {
                     self.logs_manager.stop(log_ch);
                 }
                 self.assistant_state.cancel_turn();
+                // Keep the closed cluster's conversation for its next visit,
+                // as a context switch does: `:mux` took it out of
+                // `assistant_states` when the pane opened (#1079).
+                let closed_state = std::mem::replace(
+                    &mut self.assistant_state,
+                    crate::views::assistant_view::AssistantViewState::new(),
+                );
+                self.assistant_states
+                    .insert(closed_ctx.clone(), closed_state);
 
                 // 2. Promote the parked/inactive pane into self as the surviving view
                 inactive.apply_to_app(self);
@@ -10932,13 +11089,18 @@ impl App {
         };
 
         tokio::spawn(async move {
+            // The reply names the cluster and namespace it was read from, so
+            // a list that lands after `:mux` moved focus reaches its own pane.
+            let reply = |result| AppEvent::CrdInstancesResult {
+                context: ctx.clone(),
+                namespace: ns.clone(),
+                crd: crd_identifier.clone(),
+                result,
+            };
             let client = match cache.get(&ctx).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = event_tx.send(AppEvent::ActionResult {
-                        title: format!("crd_instances_failed:{}", crd_identifier),
-                        result: Err(e.to_string()),
-                    });
+                    let _ = event_tx.send(reply(Err(e.to_string())));
                     return;
                 }
             };
@@ -10971,16 +11133,11 @@ impl App {
                         .map(|item| crd_row_value(item, &ar.api_version, &crd.kind))
                         .collect();
 
-                    let _ = event_tx.send(AppEvent::ActionResult {
-                        title: format!("crd_instances:{}", crd_identifier),
-                        result: Ok(serde_json::to_string(&items).unwrap_or_default()),
-                    });
+                    let _ =
+                        event_tx.send(reply(Ok(serde_json::to_string(&items).unwrap_or_default())));
                 }
                 Err(e) => {
-                    let _ = event_tx.send(AppEvent::ActionResult {
-                        title: format!("crd_instances_failed:{}", crd_identifier),
-                        result: Err(e.to_string()),
-                    });
+                    let _ = event_tx.send(reply(Err(e.to_string())));
                 }
             }
         });
@@ -12468,6 +12625,7 @@ impl App {
                 Err(e) => Err(format!("Failed to connect to cluster: {}", e)),
             };
             let _ = event_tx.send(crate::event::AppEvent::LineageResult {
+                context: ctx,
                 kind: k,
                 name: n,
                 result: res,
@@ -12475,13 +12633,27 @@ impl App {
         });
     }
 
+    /// A lineage result for the focused pane.
     pub fn handle_lineage_result(
         &mut self,
         kind: &str,
         name: &str,
         result: Result<srelens_kube::lineage::LineageNode, String>,
     ) {
-        if let ActiveView::Tree(tree) = &mut self.active_view {
+        let ctx = self.active_context.clone();
+        self.handle_lineage_result_for(&ctx, kind, name, result);
+    }
+
+    /// A lineage result read from `context`: it fills the Resource Tree of the
+    /// pane showing that cluster, focused or parked by `:mux` (#1083).
+    pub fn handle_lineage_result_for(
+        &mut self,
+        context: &str,
+        kind: &str,
+        name: &str,
+        result: Result<srelens_kube::lineage::LineageNode, String>,
+    ) {
+        if let Some((ActiveView::Tree(tree), _, _)) = self.pane_for_context(context) {
             if tree.root_kind.eq_ignore_ascii_case(kind) && tree.root_name == name {
                 match result {
                     Ok(node) => tree.set_tree(node),
@@ -12516,18 +12688,32 @@ impl App {
                 Err(e) => Err(format!("Failed to connect to cluster: {}", e)),
             };
             let _ = event_tx.send(crate::event::AppEvent::NodeInspectorResult {
+                context: ctx,
                 node_name: n,
                 result: res,
             });
         });
     }
 
+    /// A Node Inspector result for the focused pane.
     pub fn handle_node_inspector_result(
         &mut self,
         node_name: &str,
         result: Result<srelens_kube::node_inspector::NodeInspectorDetails, String>,
     ) {
-        if let ActiveView::NodeInspector(inspector) = &mut self.active_view {
+        let ctx = self.active_context.clone();
+        self.handle_node_inspector_result_for(&ctx, node_name, result);
+    }
+
+    /// A Node Inspector result read from `context`: it fills the inspector of
+    /// the pane showing that cluster, focused or parked by `:mux` (#1083).
+    pub fn handle_node_inspector_result_for(
+        &mut self,
+        context: &str,
+        node_name: &str,
+        result: Result<srelens_kube::node_inspector::NodeInspectorDetails, String>,
+    ) {
+        if let Some((ActiveView::NodeInspector(inspector), _, _)) = self.pane_for_context(context) {
             if inspector.node_name == node_name {
                 match result {
                     Ok(details) => inspector.set_details(details),
@@ -12572,12 +12758,10 @@ impl App {
         _namespaces: Vec<String>,
         result: Result<srelens_kube::topology::TopologyGraphOut, String>,
     ) {
-        if let ActiveView::Topology(topo) = &mut self.active_view {
-            if self.active_context == context {
-                match result {
-                    Ok(graph) => topo.set_graph(graph),
-                    Err(err) => topo.set_error(err),
-                }
+        if let Some((ActiveView::Topology(topo), _, _)) = self.pane_for_context(context) {
+            match result {
+                Ok(graph) => topo.set_graph(graph),
+                Err(err) => topo.set_error(err),
             }
         }
     }
@@ -12608,12 +12792,10 @@ impl App {
         context: &str,
         result: Result<srelens_kube::gpu_info::GpuClusterInfo, String>,
     ) {
-        if let ActiveView::GpuInfo(gpu) = &mut self.active_view {
-            if self.active_context == context {
-                match result {
-                    Ok(info) => gpu.set_info(info),
-                    Err(err) => gpu.set_error(err),
-                }
+        if let Some((ActiveView::GpuInfo(gpu), _, _)) = self.pane_for_context(context) {
+            match result {
+                Ok(info) => gpu.set_info(info),
+                Err(err) => gpu.set_error(err),
             }
         }
     }
@@ -12644,12 +12826,10 @@ impl App {
         context: &str,
         result: Result<srelens_kube::bgp::BgpClusterSummary, String>,
     ) {
-        if let ActiveView::Bgp(bgp) = &mut self.active_view {
-            if self.active_context == context {
-                match result {
-                    Ok(summary) => bgp.set_summary(summary),
-                    Err(err) => bgp.set_error(err),
-                }
+        if let Some((ActiveView::Bgp(bgp), _, _)) = self.pane_for_context(context) {
+            match result {
+                Ok(summary) => bgp.set_summary(summary),
+                Err(err) => bgp.set_error(err),
             }
         }
     }
@@ -13193,21 +13373,20 @@ impl App {
                 helm.is_loading = true;
             }
         }
-        let ctx = self.active_context.clone();
-        let ns = if self.active_namespace.is_empty() {
-            None
-        } else {
-            Some(self.active_namespace.clone())
-        };
-        let ns_str = self.active_namespace.clone();
+        self.refresh_helm_releases_for(self.active_context.clone(), self.active_namespace.clone());
+    }
+
+    /// Ask `ctx` for its Helm releases in `ns` (every namespace when empty);
+    /// the reply names both.
+    pub fn refresh_helm_releases_for(&self, ctx: String, ns: String) {
         let cache = self.client_cache.clone();
         let event_tx = self.event_tx.clone();
-
         tokio::spawn(async move {
-            let res = srelens_kube::helm::fetch_helm_releases(&cache, &ctx, ns.as_deref()).await;
+            let scope = (!ns.is_empty()).then_some(ns.as_str());
+            let res = srelens_kube::helm::fetch_helm_releases(&cache, &ctx, scope).await;
             let _ = event_tx.send(crate::event::AppEvent::HelmReleasesResult {
                 context: ctx,
-                namespace: ns_str,
+                namespace: ns,
                 result: res,
             });
         });
@@ -13219,20 +13398,45 @@ impl App {
         namespace: &str,
         result: Result<Vec<srelens_kube::helm::HelmReleaseSummary>, String>,
     ) {
-        self.helm_refreshing = false;
-        if let ActiveView::Helm(helm) = &mut self.active_view {
-            if self.active_context == context && self.active_namespace == namespace {
+        let parked = self.release_helm_guard(context);
+        let shown_ns = self.namespace_for_context(context).map(str::to_owned);
+        if let Some((ActiveView::Helm(helm), _, _)) = self.pane_for_context(context) {
+            if shown_ns.as_deref() == Some(namespace) {
                 match result {
                     Ok(summaries) => {
-                        let items: Vec<HelmReleaseItem> =
-                            summaries.into_iter().map(Into::into).collect();
-                        helm.set_releases(items);
+                        helm.set_releases(summaries.into_iter().map(Into::into).collect())
                     }
                     Err(err) => helm.set_error(err),
                 }
-            } else {
-                self.refresh_helm_releases();
+                return;
             }
+        }
+        // An answer the focused list cannot use held its guard while it was
+        // out, so ask again now. The parked pane's answers ask nothing of it.
+        if !parked && matches!(self.active_view, ActiveView::Helm(_)) {
+            self.refresh_helm_releases();
+        }
+    }
+
+    /// A Helm answer ends the fetch of the pane that asked, and only that
+    /// one: one fetch at a time is per pane (#1097). Says whether that was
+    /// the parked pane. An answer for a cluster no pane shows frees nothing:
+    /// switching cluster freed the guard already.
+    fn release_helm_guard(&mut self, context: &str) -> bool {
+        if self.active_context == context {
+            self.helm_refreshing = false;
+            return false;
+        }
+        match self
+            .mux_state
+            .as_mut()
+            .and_then(|mux| mux.inactive_pane.as_mut())
+        {
+            Some(pane) if pane.context == context => {
+                pane.helm_refreshing = false;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -13244,24 +13448,7 @@ impl App {
     ) {
         let mut detail_state = HelmDetailViewState::new(name.clone(), namespace.clone());
         detail_state.set_tab(initial_tab);
-        let ctx = self.active_context.clone();
-        let cache = self.client_cache.clone();
-        let event_tx = self.event_tx.clone();
-        let name_c = name.clone();
-        let ns_c = namespace.clone();
-
-        tokio::spawn(async move {
-            let res =
-                srelens_kube::helm::fetch_helm_release_detail(&cache, &ctx, &ns_c, &name_c, None)
-                    .await;
-            let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
-                context: ctx,
-                namespace: ns_c,
-                name: name_c,
-                revision: None,
-                result: res,
-            });
-        });
+        self.fetch_helm_detail(self.active_context.clone(), namespace, name, None);
 
         let old_view =
             std::mem::replace(&mut self.active_view, ActiveView::HelmDetail(detail_state));
@@ -13273,24 +13460,12 @@ impl App {
             detail.is_loading = true;
             detail.error = None;
         }
-        let ctx = self.active_context.clone();
-        let cache = self.client_cache.clone();
-        let event_tx = self.event_tx.clone();
-        let name_c = name.to_string();
-        let ns_c = namespace.to_string();
-
-        tokio::spawn(async move {
-            let res =
-                srelens_kube::helm::fetch_helm_release_detail(&cache, &ctx, &ns_c, &name_c, None)
-                    .await;
-            let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
-                context: ctx,
-                namespace: ns_c,
-                name: name_c,
-                revision: None,
-                result: res,
-            });
-        });
+        self.fetch_helm_detail(
+            self.active_context.clone(),
+            namespace.to_string(),
+            name.to_string(),
+            None,
+        );
     }
 
     pub fn refresh_helm_detail_silent(&mut self, name: &str, namespace: &str) {
@@ -13298,21 +13473,35 @@ impl App {
             return;
         }
         self.helm_refreshing = true;
-        let ctx = self.active_context.clone();
+        self.fetch_helm_detail(
+            self.active_context.clone(),
+            namespace.to_string(),
+            name.to_string(),
+            None,
+        );
+    }
+
+    /// Ask `ctx` for release `name` in `namespace`: its latest revision, or
+    /// `revision`. The reply names all of them.
+    fn fetch_helm_detail(
+        &self,
+        ctx: String,
+        namespace: String,
+        name: String,
+        revision: Option<i64>,
+    ) {
         let cache = self.client_cache.clone();
         let event_tx = self.event_tx.clone();
-        let name_c = name.to_string();
-        let ns_c = namespace.to_string();
-
         tokio::spawn(async move {
-            let res =
-                srelens_kube::helm::fetch_helm_release_detail(&cache, &ctx, &ns_c, &name_c, None)
-                    .await;
+            let res = srelens_kube::helm::fetch_helm_release_detail(
+                &cache, &ctx, &namespace, &name, revision,
+            )
+            .await;
             let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
                 context: ctx,
-                namespace: ns_c,
-                name: name_c,
-                revision: None,
+                namespace,
+                name,
+                revision,
                 result: res,
             });
         });
@@ -13326,12 +13515,11 @@ impl App {
         revision: Option<i64>,
         result: Result<srelens_kube::helm::HelmReleaseDetail, String>,
     ) {
-        self.helm_refreshing = false;
-        if let ActiveView::HelmDetail(detail) = &mut self.active_view {
-            if self.active_context == context
-                && detail.namespace == namespace
-                && detail.release_name == name
-            {
+        self.release_helm_guard(context);
+        let mut previous = None;
+        // The focused pane's release, or the parked pane's (#1097).
+        if let Some((ActiveView::HelmDetail(detail), _, _)) = self.pane_for_context(context) {
+            if detail.namespace == namespace && detail.release_name == name {
                 match result {
                     Ok(rel_detail) => {
                         if let Some(rev) = revision {
@@ -13346,29 +13534,7 @@ impl App {
                         detail.set_detail(rel_detail);
 
                         if curr_rev > 1 && detail.previous_detail.is_none() {
-                            let prev_rev = curr_rev - 1;
-                            let ctx = self.active_context.clone();
-                            let cache = self.client_cache.clone();
-                            let event_tx = self.event_tx.clone();
-                            let name_c = name.to_string();
-                            let ns_c = namespace.to_string();
-                            tokio::spawn(async move {
-                                let res = srelens_kube::helm::fetch_helm_release_detail(
-                                    &cache,
-                                    &ctx,
-                                    &ns_c,
-                                    &name_c,
-                                    Some(prev_rev),
-                                )
-                                .await;
-                                let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
-                                    context: ctx,
-                                    namespace: ns_c,
-                                    name: name_c,
-                                    revision: Some(prev_rev),
-                                    result: res,
-                                });
-                            });
+                            previous = Some(curr_rev - 1);
                         }
                     }
                     Err(err) => {
@@ -13378,6 +13544,15 @@ impl App {
                     }
                 }
             }
+        }
+        // From the cluster that answered, which may be the parked pane's.
+        if let Some(rev) = previous {
+            self.fetch_helm_detail(
+                context.to_string(),
+                namespace.to_string(),
+                name.to_string(),
+                Some(rev),
+            );
         }
     }
 

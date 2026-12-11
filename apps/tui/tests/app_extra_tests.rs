@@ -242,6 +242,26 @@ async fn action_result(
     .unwrap_or_else(|_| panic!("no '{}' event within 20s", title))
 }
 
+/// The next list of `crd`'s instances on the channel.
+async fn crd_instances_result(
+    rx: &mut UnboundedReceiver<AppEvent>,
+    crd: &str,
+) -> Result<String, String> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(AppEvent::CrdInstancesResult { crd: c, result, .. }) if c == crd => {
+                    return result
+                }
+                Some(_) => continue,
+                None => panic!("event channel closed before the {} list", crd),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {} list within 20s", crd))
+}
+
 fn toast(app: &App) -> String {
     app.toast
         .as_ref()
@@ -784,7 +804,7 @@ async fn custom_resource_instances_are_published_with_name_namespace_and_age() {
     let (_settings, mut app, mut rx) = app_on(&cluster).await;
 
     app.fetch_crd_instances(widget_crd());
-    let payload = action_result(&mut rx, "crd_instances:widgets.example.com")
+    let payload = crd_instances_result(&mut rx, "widgets.example.com")
         .await
         .expect("the namespaced list is published");
     let items: Vec<Value> = serde_json::from_str(&payload).expect("a JSON array");
@@ -808,7 +828,7 @@ async fn custom_resource_instances_are_published_with_name_namespace_and_age() {
     );
 
     app.fetch_crd_instances(gadget_crd());
-    let payload = action_result(&mut rx, "crd_instances:gadgets.example.com")
+    let payload = crd_instances_result(&mut rx, "gadgets.example.com")
         .await
         .expect("the cluster-scoped list is published");
     let items: Vec<Value> = serde_json::from_str(&payload).expect("a JSON array");
@@ -2389,6 +2409,194 @@ async fn a_cluster_without_a_metrics_server_publishes_no_metrics_at_all() {
     assert!(app.node_metrics_history.is_empty());
 }
 
+fn mux_context(name: &str) -> srelens_kube::contexts::ContextDto {
+    srelens_kube::contexts::ContextDto {
+        name: name.to_string(),
+        stable_id: format!("file/{}", name),
+        key: format!("file/{}", name),
+        pinned_id: None,
+        cluster: name.to_string(),
+        server: format!("https://{}.example.invalid", name),
+        namespace: "default".to_string(),
+        is_current: false,
+        is_local: false,
+        provider: None,
+        distribution: None,
+        source_file: "config".to_string(),
+        auth_kind: "token".to_string(),
+    }
+}
+
+/// A `:mux` pane parked on Top keeps asking its own cluster for pod and node
+/// metrics, so comparing two clusters side by side does not mix live
+/// readings with frozen ones (#1083).
+#[tokio::test]
+async fn a_parked_mux_pane_keeps_requesting_its_clusters_metrics() {
+    let cluster = fake_cluster(vec![
+        route(
+            "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods",
+            json!({ "kind": "PodMetricsList", "metadata": {}, "items": [{
+                "metadata": { "name": "web-0", "namespace": "default" },
+                "containers": [{ "name": "app", "usage": { "cpu": "200m", "memory": "1Gi" } }],
+            }] }),
+        ),
+        route(
+            "/apis/metrics.k8s.io/v1beta1/nodes",
+            json!({ "kind": "NodeMetricsList", "metadata": {}, "items": [{
+                "metadata": { "name": "node-a" },
+                "usage": { "cpu": "750m", "memory": "3072Mi" },
+            }] }),
+        ),
+    ])
+    .await;
+    let (_settings, mut app, mut rx) = app_on(&cluster).await;
+    app.contexts = vec![mux_context(FAKE_CONTEXT), mux_context("cluster-right")];
+    app.active_view = ActiveView::Top(srectl::views::top_view::TopViewState::new(
+        srectl::views::top_view::TopTab::Pods,
+    ));
+
+    app.handle_key_event(common::ch(':')).await;
+    for c in "mux".chars() {
+        app.handle_key_event(common::ch(c)).await;
+    }
+    app.handle_key_event(common::key(KeyCode::Enter)).await;
+    app.handle_key_event(common::key(KeyCode::Enter)).await;
+    assert_eq!(app.active_context, "cluster-right");
+    // The app starts on Pods, whose watch also asks for pod metrics. Let that
+    // reply land first, so only what the tick asks for counts below.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        action_result(&mut rx, "pod_metrics_updated"),
+    )
+    .await;
+    common::drain(&mut rx);
+
+    app.handle_tick();
+
+    let mut asked = std::collections::BTreeSet::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while asked.len() < 2 {
+            if let Some(AppEvent::ActionResult { title, .. }) = rx.recv().await {
+                if title.ends_with(&format!("_metrics_updated:{FAKE_CONTEXT}")) {
+                    asked.insert(title);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the parked pane's cluster got only {:?}", asked));
+}
+
+/// Opens `:mux` on `cluster-right` with `view` on the fake cluster's pane, so
+/// that pane is parked with `view` still on screen.
+async fn park_on_the_fake_cluster(
+    cluster: &FakeCluster,
+    view: ActiveView,
+) -> (common::env::SettingsGuard, App, UnboundedReceiver<AppEvent>) {
+    let (settings, mut app, mut rx) = app_on(cluster).await;
+    app.contexts = vec![mux_context(FAKE_CONTEXT), mux_context("cluster-right")];
+    app.active_view = view;
+    app.handle_key_event(common::ch(':')).await;
+    for c in "mux".chars() {
+        app.handle_key_event(common::ch(c)).await;
+    }
+    app.handle_key_event(common::key(KeyCode::Enter)).await;
+    app.handle_key_event(common::key(KeyCode::Enter)).await;
+    assert_eq!(app.active_context, "cluster-right");
+    common::drain(&mut rx);
+    (settings, app, rx)
+}
+
+const NO_HELM_RELEASES: &str = "/api/v1/namespaces/default/secrets";
+
+/// A Helm list `:mux` parked is still on screen: the tick keeps asking its
+/// own cluster, and the answer lands on it (#1097). Here the release it shows
+/// has been uninstalled since.
+#[tokio::test]
+async fn a_parked_helm_list_keeps_refreshing_from_its_cluster() {
+    let cluster = fake_cluster(vec![route(
+        NO_HELM_RELEASES,
+        json!({ "kind": "SecretList", "metadata": {}, "items": [] }),
+    )])
+    .await;
+    let mut helm = HelmViewState::new();
+    helm.set_releases(vec![HelmReleaseItem {
+        name: "web".into(),
+        namespace: "default".into(),
+        revision: 1,
+        status: "deployed".into(),
+        chart: "web".into(),
+        chart_version: "1.0.0".into(),
+        app_version: "1.0".into(),
+        updated: "2026-11-01".into(),
+    }]);
+    let (_settings, mut app, mut rx) =
+        park_on_the_fake_cluster(&cluster, ActiveView::Helm(helm)).await;
+
+    app.handle_tick();
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(AppEvent::HelmReleasesResult {
+                context,
+                namespace,
+                result,
+            }) = rx.recv().await
+            {
+                let done = context == FAKE_CONTEXT;
+                app.handle_helm_releases_result(&context, &namespace, result);
+                if done {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the parked pane's cluster was never asked for its releases");
+    let parked = &app
+        .mux_state
+        .as_ref()
+        .unwrap()
+        .inactive_pane
+        .as_ref()
+        .unwrap();
+    let ActiveView::Helm(helm) = &parked.active_view else {
+        panic!("the parked pane should still show Helm");
+    };
+    assert!(
+        helm.releases.is_empty(),
+        "the uninstalled release must leave the parked list"
+    );
+}
+
+/// The same for a Helm release `:mux` parked: the tick asks its own cluster
+/// for that release again (#1097).
+#[tokio::test]
+async fn a_parked_helm_release_keeps_refreshing_from_its_cluster() {
+    let cluster = fake_cluster(vec![route(
+        NO_HELM_RELEASES,
+        json!({ "kind": "SecretList", "metadata": {}, "items": [] }),
+    )])
+    .await;
+    let detail = srectl::views::HelmDetailViewState::new("web".into(), "default".into());
+    let (_settings, mut app, mut rx) =
+        park_on_the_fake_cluster(&cluster, ActiveView::HelmDetail(detail)).await;
+
+    app.handle_tick();
+
+    let (context, name) = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(AppEvent::HelmDetailResult { context, name, .. }) = rx.recv().await {
+                break (context, name);
+            }
+        }
+    })
+    .await
+    .expect("nobody was asked for the parked release");
+    assert_eq!(context, FAKE_CONTEXT);
+    assert_eq!(name, "web");
+}
+
 // ---------------------------------------------------------------------------
 // Command resolution
 // ---------------------------------------------------------------------------
@@ -3002,7 +3210,7 @@ async fn a_warm_watch_with_an_empty_cache_refetches_the_list() {
     let (_settings, mut app, mut rx) = app_on(&cluster).await;
     app.crds = vec![widget_crd()];
     app.switch_view_to_crd(widget_crd()).await;
-    action_result(&mut rx, "crd_instances:widgets.example.com")
+    crd_instances_result(&mut rx, "widgets.example.com")
         .await
         .expect("the first list");
 
@@ -3010,7 +3218,7 @@ async fn a_warm_watch_with_an_empty_cache_refetches_the_list() {
     app.resource_cache.clear();
     app.restart_active_watch().await;
 
-    action_result(&mut rx, "crd_instances:widgets.example.com")
+    crd_instances_result(&mut rx, "widgets.example.com")
         .await
         .expect("the table is refilled by a fresh list, not left on Loading");
 }

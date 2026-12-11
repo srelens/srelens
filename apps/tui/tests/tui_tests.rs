@@ -876,9 +876,9 @@ mod tests {
                 srelens_agent::adapter::AgentKind::Srelens
             );
         }
-        for _ in 0..4 {
+        for _ in 0..5 {
             app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
-                .await; // Claude Code, Codex, Cursor, then Anthropic (0)
+                .await; // Claude Code, Codex, Cursor, Copilot, then Anthropic (0)
         }
 
         if let ActiveView::Settings(s) = &app.active_view {
@@ -987,23 +987,23 @@ mod tests {
         app.handle_key_event(crate::common::ch('k')).await;
         let s = settings_view(&app);
         assert!(s.agents_focused);
-        assert_eq!(s.focused_agent(), AgentKind::Cursor);
+        assert_eq!(s.focused_agent(), AgentKind::Copilot);
         assert_eq!(s.selected_field, SettingField::Agent);
 
         // Up again is the agent above; down comes back to the last agent and
         // down once more to the first provider.
         app.handle_key_event(crate::common::key(KeyCode::Up)).await;
-        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Codex);
+        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Cursor);
         app.handle_key_event(crate::common::key(KeyCode::Down))
             .await;
-        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Cursor);
+        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Copilot);
         app.handle_key_event(crate::common::ch('j')).await;
         let s = settings_view(&app);
         assert!(!s.agents_focused);
         assert_eq!(s.current_provider(), AiProvider::Anthropic);
     }
 
-    /// The cursor on agent row `idx` (srelens, Claude Code, Codex, Cursor),
+    /// The cursor on agent row `idx` (srelens, Claude Code, Codex, Cursor, Copilot),
     /// reached as a user would: down from the last provider.
     async fn go_to_agent(app: &mut srectl::app::App, idx: usize) {
         match &mut app.active_view {
@@ -8095,6 +8095,7 @@ mod tests {
             nodes,
             edges,
             probe: None,
+            unread: Vec::new(),
         };
 
         let mut topo_state = TopologyViewState::new(vec!["default".to_string()]);

@@ -85,6 +85,7 @@ pub fn agent_slug(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "claude",
         AgentKind::Codex => "codex",
         AgentKind::Cursor => "cursor",
+        AgentKind::Copilot => "copilot",
         AgentKind::Srelens => "srelens",
     }
 }
@@ -95,6 +96,7 @@ pub fn agent_install_url(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "https://docs.anthropic.com/en/docs/claude-code/setup",
         AgentKind::Codex => "https://developers.openai.com/codex/cli/",
         AgentKind::Cursor => "https://docs.cursor.com/en/cli/overview",
+        AgentKind::Copilot => "https://docs.github.com/copilot/how-tos/copilot-cli",
         AgentKind::Srelens => "",
     }
 }
@@ -290,6 +292,19 @@ impl AiSettings {
             }
         }
         serde_json::from_value(value)
+    }
+
+    /// This copy's agent, provider and model choices over the rest of
+    /// `shared`: keys, endpoints, limits, theme and anything added later.
+    /// Each `:mux` pane keeps its own choices but saves its whole copy.
+    pub fn with_shared_from(&self, shared: &AiSettings) -> AiSettings {
+        AiSettings {
+            agent: self.agent,
+            agent_models: self.agent_models.clone(),
+            default_provider: self.default_provider,
+            models: self.models.clone(),
+            ..shared.clone()
+        }
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
