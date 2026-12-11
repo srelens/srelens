@@ -6239,7 +6239,7 @@ impl App {
                             || key.modifiers.contains(KeyModifiers::NONE) =>
                     {
                         if let Some(item) = table.selected_item() {
-                            let yaml_str = serde_yaml::to_string(item).unwrap_or_default();
+                            let yaml_str = srelens_capability::yaml::to_string(item).unwrap_or_default();
                             tokio::spawn(async move {
                                 let _ = copy_to_clipboard(&yaml_str);
                             });
@@ -12098,7 +12098,7 @@ impl App {
                     };
                     match srelens_kube::manifest::get_in_server_order(api, &n).await {
                         Ok(obj) => {
-                            if let Ok(y) = serde_yaml::to_string(
+                            if let Ok(y) = srelens_capability::yaml::to_string(
                                 &srelens_kube::manifest::readable_manifest(obj),
                             ) {
                                 return Ok(y);
@@ -12132,7 +12132,7 @@ impl App {
                     };
                     match srelens_kube::manifest::get_in_server_order(api, &n).await {
                         Ok(obj) => {
-                            if let Ok(y) = serde_yaml::to_string(
+                            if let Ok(y) = srelens_capability::yaml::to_string(
                                 &srelens_kube::manifest::readable_manifest(obj),
                             ) {
                                 return Ok(y);
@@ -12159,7 +12159,7 @@ impl App {
                     };
                     match srelens_kube::manifest::get_in_server_order(api, &n).await {
                         Ok(obj) => {
-                            if let Ok(y) = serde_yaml::to_string(
+                            if let Ok(y) = srelens_capability::yaml::to_string(
                                 &srelens_kube::manifest::readable_manifest(obj),
                             ) {
                                 return Ok(y);
@@ -12193,7 +12193,7 @@ impl App {
                             kube::Api::all_with(client.clone(), &ar);
                         if let Ok(obj) = srelens_kube::manifest::get_in_server_order(api, &n).await
                         {
-                            if let Ok(y) = serde_yaml::to_string(
+                            if let Ok(y) = srelens_capability::yaml::to_string(
                                 &srelens_kube::manifest::readable_manifest(obj),
                             ) {
                                 return Ok(y);
@@ -12211,7 +12211,7 @@ impl App {
                     );
                     if let Ok(obj) = srelens_kube::manifest::get_in_server_order(api, &n).await {
                         if let Ok(y) =
-                            serde_yaml::to_string(&srelens_kube::manifest::readable_manifest(obj))
+                            srelens_capability::yaml::to_string(&srelens_kube::manifest::readable_manifest(obj))
                         {
                             return Ok(y);
                         }
