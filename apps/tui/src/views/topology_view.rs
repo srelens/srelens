@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -8,7 +9,6 @@ use ratatui::{
 use srelens_kube::topology::{
     EdgeKind, Health, Lane, Provenance, TopologyEdge, TopologyGraphOut, TopologyNode,
 };
-use std::collections::{HashMap, HashSet};
 
 use crate::theme::Theme;
 
@@ -105,11 +105,7 @@ impl TopologyViewState {
         self.error = None;
 
         // Auto-select the first non-empty lane (preferring Workloads or Services)
-        if let Some(pos) = self
-            .lanes
-            .iter()
-            .position(|l| l.lane == Lane::Workload && !l.node_indices.is_empty())
-        {
+        if let Some(pos) = self.lanes.iter().position(|l| l.lane == Lane::Workload && !l.node_indices.is_empty()) {
             self.selected_lane = pos;
             self.selected_in_lane = 0;
         } else if let Some(pos) = self.lanes.iter().position(|l| !l.node_indices.is_empty()) {
@@ -167,8 +163,7 @@ impl TopologyViewState {
 
     pub fn select_next_node(&mut self) {
         if let Some(lane) = self.lanes.get(self.selected_lane) {
-            if !lane.node_indices.is_empty() && self.selected_in_lane + 1 < lane.node_indices.len()
-            {
+            if !lane.node_indices.is_empty() && self.selected_in_lane + 1 < lane.node_indices.len() {
                 self.selected_in_lane += 1;
             }
         }
@@ -192,9 +187,7 @@ impl TopologyViewState {
 
     /// Trace the full connected path for the currently selected node:
     /// returns set of all node IDs that are upstream ancestors or downstream targets.
-    pub fn connected_path_node_ids(
-        &self,
-    ) -> (HashSet<String>, Vec<&TopologyEdge>, Vec<&TopologyEdge>) {
+    pub fn connected_path_node_ids(&self) -> (HashSet<String>, Vec<&TopologyEdge>, Vec<&TopologyEdge>) {
         let mut connected = HashSet::new();
         let mut incoming_edges = Vec::new();
         let mut outgoing_edges = Vec::new();
@@ -250,10 +243,7 @@ impl TopologyViewState {
 /// The `group/version` to open a Gateway API node at (#1089), so a CRD of the
 /// same kind in another group is never read in its place. `None` for every
 /// other node: those keep the built-in kind lookup.
-pub fn pinned_api_version(
-    node: &TopologyNode,
-    crds: &[crate::commands::CrdMeta],
-) -> Option<String> {
+pub fn pinned_api_version(node: &TopologyNode, crds: &[crate::commands::CrdMeta]) -> Option<String> {
     use srelens_kube::topology::GATEWAY_API_GROUP;
     let gateway_api = node.lane == Lane::Gateway
         || (node.lane == Lane::Route && matches!(node.kind.as_str(), "HTTPRoute" | "GRPCRoute"));
@@ -288,16 +278,8 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
 
     if state.is_loading {
         let msg = Paragraph::new(Line::from(vec![
-            Span::styled(
-                "⚡ Building topology graph ",
-                Style::default()
-                    .fg(Theme::cyan())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "resolving ingresses, services, selectors & dependencies...",
-                Style::default().fg(Theme::dim()),
-            ),
+            Span::styled("⚡ Building topology graph ", Style::default().fg(Theme::cyan()).add_modifier(Modifier::BOLD)),
+            Span::styled("resolving ingresses, services, selectors & dependencies...", Style::default().fg(Theme::dim())),
         ]))
         .wrap(Wrap { trim: true });
         f.render_widget(msg, inner);
@@ -306,16 +288,10 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
 
     if let Some(err) = &state.error {
         let msg = Paragraph::new(vec![
-            Line::from(Span::styled(
-                "✖ Failed to build topology graph:",
-                Theme::status_error().add_modifier(Modifier::BOLD),
-            )),
+            Line::from(Span::styled("✖ Failed to build topology graph:", Theme::status_error().add_modifier(Modifier::BOLD))),
             Line::from(Span::styled(err.clone(), Style::default().fg(Theme::fg()))),
             Line::from(""),
-            Line::from(Span::styled(
-                "Press <r> to retry or <Esc> to return.",
-                Style::default().fg(Theme::dim()),
-            )),
+            Line::from(Span::styled("Press <r> to retry or <Esc> to return.", Style::default().fg(Theme::dim()))),
         ])
         .wrap(Wrap { trim: true });
         f.render_widget(msg, inner);
@@ -338,19 +314,13 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
         let n = graph.unread.len();
         let mut lines = vec![Line::from(vec![
             Span::styled(
-                format!(
-                    "⚠ Could not read {n} Gateway API {}",
-                    if n == 1 { "list" } else { "lists" }
-                ),
+                format!("⚠ Could not read {n} Gateway API {}", if n == 1 { "list" } else { "lists" }),
                 Theme::status_warn(),
             ),
             Span::styled("  — press <r> to retry", Style::default().fg(Theme::dim())),
         ])];
         lines.extend(graph.unread.iter().map(|u| {
-            Line::from(Span::styled(
-                format!("  {} in {}: {}", u.kind, u.namespace, u.reason),
-                Style::default().fg(Theme::fg()),
-            ))
+            Line::from(Span::styled(format!("  {} in {}: {}", u.kind, u.namespace, u.reason), Style::default().fg(Theme::fg())))
         }));
         let width = inner.width.max(1) as usize;
         let wrapped: usize = lines.iter().map(|l| l.width().max(1).div_ceil(width)).sum();
@@ -365,10 +335,9 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
     }
 
     if graph.nodes.is_empty() {
-        let msg = Paragraph::new(Line::from(vec![Span::styled(
-            "No workloads, services or ingresses found in this namespace scope.",
-            Style::default().fg(Theme::dim()),
-        )]))
+        let msg = Paragraph::new(Line::from(vec![
+            Span::styled("No workloads, services or ingresses found in this namespace scope.", Style::default().fg(Theme::dim())),
+        ]))
         .wrap(Wrap { trim: true });
         f.render_widget(msg, inner);
         return;
@@ -396,8 +365,7 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
     // Render lane columns
     let lane_count = state.lanes.len();
     if lane_count > 0 {
-        let lane_constraints: Vec<Constraint> =
-            vec![Constraint::Ratio(1, lane_count as u32); lane_count];
+        let lane_constraints: Vec<Constraint> = vec![Constraint::Ratio(1, lane_count as u32); lane_count];
         let lane_areas = Layout::default()
             .direction(Direction::Horizontal)
             .constraints(lane_constraints)
@@ -420,9 +388,7 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
                 .title(Span::styled(
                     lane_title,
                     if is_lane_focused {
-                        Style::default()
-                            .fg(Theme::accent())
-                            .add_modifier(Modifier::BOLD)
+                        Style::default().fg(Theme::accent()).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Theme::dim())
                     },
@@ -432,9 +398,11 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
             f.render_widget(lane_block, lane_area);
 
             if lane_col.node_indices.is_empty() {
-                let empty_msg =
-                    Paragraph::new(Span::styled(" (none)", Style::default().fg(Theme::dim())))
-                        .wrap(Wrap { trim: true });
+                let empty_msg = Paragraph::new(Span::styled(
+                    " (none)",
+                    Style::default().fg(Theme::dim()),
+                ))
+                .wrap(Wrap { trim: true });
                 f.render_widget(empty_msg, lane_inner);
                 continue;
             }
@@ -445,11 +413,7 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
             // └──────────────┘
             let card_height = 4usize;
             let visible_cards = (lane_inner.height as usize) / card_height;
-            let sel_in_lane = if is_lane_focused {
-                state.selected_in_lane
-            } else {
-                0
-            };
+            let sel_in_lane = if is_lane_focused { state.selected_in_lane } else { 0 };
 
             // Compute windowed scroll for this lane
             let scroll_offset = if sel_in_lane >= visible_cards {
@@ -458,16 +422,9 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
                 0
             };
 
-            for (slot_idx, &node_idx) in lane_col
-                .node_indices
-                .iter()
-                .skip(scroll_offset)
-                .take(visible_cards)
-                .enumerate()
-            {
+            for (slot_idx, &node_idx) in lane_col.node_indices.iter().skip(scroll_offset).take(visible_cards).enumerate() {
                 let node = &graph.nodes[node_idx];
-                let is_node_selected =
-                    is_lane_focused && (scroll_offset + slot_idx == state.selected_in_lane);
+                let is_node_selected = is_lane_focused && (scroll_offset + slot_idx == state.selected_in_lane);
                 let is_in_path = connected_ids.contains(&node.id);
 
                 let card_y = lane_inner.y + (slot_idx * card_height) as u16;
@@ -486,9 +443,7 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
                 };
 
                 let card_border_style = if is_node_selected {
-                    Style::default()
-                        .fg(Theme::sel_fg())
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(Theme::sel_fg()).add_modifier(Modifier::BOLD)
                 } else if is_in_path {
                     Style::default().fg(Theme::cyan())
                 } else {
@@ -512,16 +467,11 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
                     .borders(Borders::ALL)
                     .border_style(card_border_style)
                     .style(Style::default().bg(card_bg))
-                    .title(Span::styled(
-                        card_title,
-                        if is_node_selected {
-                            Style::default()
-                                .fg(Theme::sel_fg())
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(Theme::dim())
-                        },
-                    ));
+                    .title(Span::styled(card_title, if is_node_selected {
+                        Style::default().fg(Theme::sel_fg()).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Theme::dim())
+                    }));
 
                 let card_inner = card_block.inner(card_area);
                 f.render_widget(card_block, card_area);
@@ -536,24 +486,13 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
                 };
 
                 let name_line = Line::from(vec![
-                    Span::styled(
-                        path_marker,
-                        if is_node_selected {
-                            Style::default().fg(Theme::accent())
-                        } else {
-                            Style::default().fg(Theme::cyan())
-                        },
-                    ),
+                    Span::styled(path_marker, if is_node_selected { Style::default().fg(Theme::accent()) } else { Style::default().fg(Theme::cyan()) }),
                     Span::styled(
                         crate::views::sanitize_span_text(&node.name),
                         if is_node_selected {
-                            Style::default()
-                                .fg(Theme::sel_fg())
-                                .add_modifier(Modifier::BOLD)
+                            Style::default().fg(Theme::sel_fg()).add_modifier(Modifier::BOLD)
                         } else if is_in_path {
-                            Style::default()
-                                .fg(Theme::fg())
-                                .add_modifier(Modifier::BOLD)
+                            Style::default().fg(Theme::fg()).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(Theme::fg())
                         },
@@ -571,10 +510,7 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
 
                 let status_line = Line::from(vec![
                     Span::styled(format!("{} ", health_dot), health_style),
-                    Span::styled(
-                        crate::views::sanitize_span_text(&detail_text),
-                        Style::default().fg(Theme::dim()),
-                    ),
+                    Span::styled(crate::views::sanitize_span_text(&detail_text), Style::default().fg(Theme::dim())),
                 ]);
 
                 let card_content =
@@ -590,10 +526,7 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
         let inspector_block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Theme::border_focus()))
-            .title(Span::styled(
-                " Flow & Dependency Inspector ",
-                Theme::title(),
-            ));
+            .title(Span::styled(" Flow & Dependency Inspector ", Theme::title()));
 
         let inspector_inner = inspector_block.inner(inspector_area);
         f.render_widget(inspector_block, inspector_area);
@@ -617,27 +550,11 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
             // Format line 1: Target Identity & Health
             let l1 = Line::from(vec![
                 Span::styled(" Selected: ", Style::default().fg(Theme::dim())),
-                Span::styled(
-                    format!("[{}] ", node.kind),
-                    Style::default()
-                        .fg(Theme::accent())
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{} ", node.name),
-                    Style::default()
-                        .fg(Theme::sel_fg())
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("({})", node.namespace),
-                    Style::default().fg(Theme::dim()),
-                ),
+                Span::styled(format!("[{}] ", node.kind), Style::default().fg(Theme::accent()).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{} ", node.name), Style::default().fg(Theme::sel_fg()).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("({})", node.namespace), Style::default().fg(Theme::dim())),
                 Span::styled("   Health: ", Style::default().fg(Theme::dim())),
-                Span::styled(
-                    format!("● {}", health_label),
-                    health_style.add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(format!("● {}", health_label), health_style.add_modifier(Modifier::BOLD)),
                 Span::styled(ready_str, Style::default().fg(Theme::fg())),
             ]);
 
@@ -662,16 +579,8 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
             };
 
             let l2 = Line::from(vec![
-                Span::styled(
-                    " Incoming: ",
-                    Style::default()
-                        .fg(Theme::cyan())
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    crate::views::sanitize_span_text(&in_summary),
-                    Style::default().fg(Theme::fg()),
-                ),
+                Span::styled(" Incoming: ", Style::default().fg(Theme::cyan()).add_modifier(Modifier::BOLD)),
+                Span::styled(crate::views::sanitize_span_text(&in_summary), Style::default().fg(Theme::fg())),
             ]);
 
             // Format line 3: Outgoing Dependencies / Backings
@@ -700,19 +609,12 @@ pub fn render_topology_view(f: &mut Frame, area: Rect, state: &TopologyViewState
             };
 
             let l3 = Line::from(vec![
-                Span::styled(
-                    " Outgoing: ",
-                    Style::default()
-                        .fg(Theme::green())
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    crate::views::sanitize_span_text(&out_summary),
-                    Style::default().fg(Theme::fg()),
-                ),
+                Span::styled(" Outgoing: ", Style::default().fg(Theme::green()).add_modifier(Modifier::BOLD)),
+                Span::styled(crate::views::sanitize_span_text(&out_summary), Style::default().fg(Theme::fg())),
             ]);
 
-            let inspector_content = Paragraph::new(vec![l1, l2, l3]).wrap(Wrap { trim: true });
+            let inspector_content =
+                Paragraph::new(vec![l1, l2, l3]).wrap(Wrap { trim: true });
             f.render_widget(inspector_content, inspector_inner);
         } else {
             let msg = Paragraph::new(Span::styled(
@@ -822,16 +724,8 @@ mod tests {
     fn drawn(state: &TopologyViewState) -> String {
         use ratatui::{backend::TestBackend, Terminal};
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        terminal
-            .draw(|f| render_topology_view(f, f.area(), state))
-            .unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
+        terminal.draw(|f| render_topology_view(f, f.area(), state)).unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
     }
 
     fn crd(group: &str, version: &str, kind: &str) -> crate::commands::CrdMeta {
@@ -876,14 +770,8 @@ mod tests {
             Some("gateway.networking.k8s.io/v1")
         );
         // Everything else keeps the built-in lookup.
-        assert_eq!(
-            pinned_api_version(&node("Ingress", Lane::Route), &crds),
-            None
-        );
-        assert_eq!(
-            pinned_api_version(&node("Service", Lane::Service), &crds),
-            None
-        );
+        assert_eq!(pinned_api_version(&node("Ingress", Lane::Route), &crds), None);
+        assert_eq!(pinned_api_version(&node("Service", Lane::Service), &crds), None);
     }
 
     #[test]
@@ -895,10 +783,7 @@ mod tests {
             reason: "forbidden".to_string(),
         }];
         let mut with_nodes = TopologyViewState::new(vec!["shop".to_string()]);
-        with_nodes.set_graph(TopologyGraphOut {
-            unread: unread.clone(),
-            ..sample_graph()
-        });
+        with_nodes.set_graph(TopologyGraphOut { unread: unread.clone(), ..sample_graph() });
         let screen = drawn(&with_nodes);
         assert!(screen.contains("HTTPRoute in shop: forbidden"), "{screen}");
         assert!(screen.contains("<r> to retry"), "{screen}");
@@ -909,16 +794,8 @@ mod tests {
         let mut wordy = TopologyViewState::new(vec!["shop".to_string()]);
         wordy.set_graph(TopologyGraphOut {
             unread: vec![
-                srelens_kube::topology::UnreadSource {
-                    namespace: "shop".into(),
-                    kind: "HTTPRoute".into(),
-                    reason: long.into(),
-                },
-                srelens_kube::topology::UnreadSource {
-                    namespace: "shop".into(),
-                    kind: "GRPCRoute".into(),
-                    reason: "timed out".into(),
-                },
+                srelens_kube::topology::UnreadSource { namespace: "shop".into(), kind: "HTTPRoute".into(), reason: long.into() },
+                srelens_kube::topology::UnreadSource { namespace: "shop".into(), kind: "GRPCRoute".into(), reason: "timed out".into() },
             ],
             ..sample_graph()
         });
@@ -928,12 +805,7 @@ mod tests {
 
         // Nothing else drawn is still not "nothing found".
         let mut empty = TopologyViewState::new(vec!["shop".to_string()]);
-        empty.set_graph(TopologyGraphOut {
-            nodes: vec![],
-            edges: vec![],
-            probe: None,
-            unread,
-        });
+        empty.set_graph(TopologyGraphOut { nodes: vec![], edges: vec![], probe: None, unread });
         let screen = drawn(&empty);
         assert!(screen.contains("HTTPRoute in shop: forbidden"), "{screen}");
         assert!(screen.contains("<r> to retry"), "{screen}");
@@ -1076,8 +948,7 @@ mod tests {
             .unwrap();
 
         // 5. Populated graph with all health variants and replica lane
-        let mut full_state =
-            TopologyViewState::new(vec!["prod".to_string(), "staging".to_string()]);
+        let mut full_state = TopologyViewState::new(vec!["prod".to_string(), "staging".to_string()]);
         let mut graph = sample_graph();
         // Add a ReplicaSet node to exercise the Revisions lane
         graph.nodes.push(TopologyNode {

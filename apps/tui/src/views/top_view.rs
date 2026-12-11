@@ -1,9 +1,9 @@
+use std::collections::HashMap;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
-use std::collections::HashMap;
 
 use crate::theme::Theme;
 
@@ -128,41 +128,24 @@ impl TopViewState {
     }
 
     pub fn extract_pod_resources(val: &serde_json::Value) -> (i64, i64, i64, i64) {
-        let mut req_cpu = val
-            .get("cpuReqMillicores")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let mut lim_cpu = val
-            .get("cpuLimMillicores")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let mut req_cpu = val.get("cpuReqMillicores").and_then(|v| v.as_i64()).unwrap_or(0);
+        let mut lim_cpu = val.get("cpuLimMillicores").and_then(|v| v.as_i64()).unwrap_or(0);
         let mut req_mem = val.get("memReqMiB").and_then(|v| v.as_i64()).unwrap_or(0);
         let mut lim_mem = val.get("memLimMiB").and_then(|v| v.as_i64()).unwrap_or(0);
 
         if req_cpu == 0 && lim_cpu == 0 && req_mem == 0 && lim_mem == 0 {
             if let Some(conts) = val.pointer("/spec/containers").and_then(|v| v.as_array()) {
                 for c in conts {
-                    if let Some(c_req_cpu) = c
-                        .pointer("/resources/requests/cpu")
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(c_req_cpu) = c.pointer("/resources/requests/cpu").and_then(|v| v.as_str()) {
                         req_cpu += srelens_kube::metrics::cpu_millicores(c_req_cpu);
                     }
-                    if let Some(c_lim_cpu) =
-                        c.pointer("/resources/limits/cpu").and_then(|v| v.as_str())
-                    {
+                    if let Some(c_lim_cpu) = c.pointer("/resources/limits/cpu").and_then(|v| v.as_str()) {
                         lim_cpu += srelens_kube::metrics::cpu_millicores(c_lim_cpu);
                     }
-                    if let Some(c_req_mem) = c
-                        .pointer("/resources/requests/memory")
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(c_req_mem) = c.pointer("/resources/requests/memory").and_then(|v| v.as_str()) {
                         req_mem += srelens_kube::metrics::mem_mib(c_req_mem);
                     }
-                    if let Some(c_lim_mem) = c
-                        .pointer("/resources/limits/memory")
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(c_lim_mem) = c.pointer("/resources/limits/memory").and_then(|v| v.as_str()) {
                         lim_mem += srelens_kube::metrics::mem_mib(c_lim_mem);
                     }
                 }
@@ -215,50 +198,38 @@ impl TopViewState {
     pub fn sort_current(&mut self) {
         let asc = self.sort_ascending;
         match self.active_tab {
-            TopTab::Pods => match self.sort_by {
-                TopSortBy::Cpu => {
-                    self.pods.sort_by(|a, b| {
-                        let cmp = a.cpu_millicores.cmp(&b.cpu_millicores);
-                        if asc {
-                            cmp
-                        } else {
-                            cmp.reverse()
-                        }
-                    });
+            TopTab::Pods => {
+                match self.sort_by {
+                    TopSortBy::Cpu => {
+                        self.pods.sort_by(|a, b| {
+                            let cmp = a.cpu_millicores.cmp(&b.cpu_millicores);
+                            if asc { cmp } else { cmp.reverse() }
+                        });
+                    }
+                    TopSortBy::Memory => {
+                        self.pods.sort_by(|a, b| {
+                            let cmp = a.mem_mib.cmp(&b.mem_mib);
+                            if asc { cmp } else { cmp.reverse() }
+                        });
+                    }
                 }
-                TopSortBy::Memory => {
-                    self.pods.sort_by(|a, b| {
-                        let cmp = a.mem_mib.cmp(&b.mem_mib);
-                        if asc {
-                            cmp
-                        } else {
-                            cmp.reverse()
-                        }
-                    });
+            }
+            TopTab::Nodes => {
+                match self.sort_by {
+                    TopSortBy::Cpu => {
+                        self.nodes.sort_by(|a, b| {
+                            let cmp = a.cpu_millicores.cmp(&b.cpu_millicores);
+                            if asc { cmp } else { cmp.reverse() }
+                        });
+                    }
+                    TopSortBy::Memory => {
+                        self.nodes.sort_by(|a, b| {
+                            let cmp = a.mem_mib.cmp(&b.mem_mib);
+                            if asc { cmp } else { cmp.reverse() }
+                        });
+                    }
                 }
-            },
-            TopTab::Nodes => match self.sort_by {
-                TopSortBy::Cpu => {
-                    self.nodes.sort_by(|a, b| {
-                        let cmp = a.cpu_millicores.cmp(&b.cpu_millicores);
-                        if asc {
-                            cmp
-                        } else {
-                            cmp.reverse()
-                        }
-                    });
-                }
-                TopSortBy::Memory => {
-                    self.nodes.sort_by(|a, b| {
-                        let cmp = a.mem_mib.cmp(&b.mem_mib);
-                        if asc {
-                            cmp
-                        } else {
-                            cmp.reverse()
-                        }
-                    });
-                }
-            },
+            }
         }
     }
 
@@ -377,9 +348,7 @@ pub fn format_mem(mib: i64) -> String {
 
 fn pct_style(pct: f64) -> Style {
     if pct >= 90.0 {
-        Style::default()
-            .fg(Theme::red())
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(Theme::red()).add_modifier(Modifier::BOLD)
     } else if pct >= 70.0 {
         Style::default().fg(Theme::yellow())
     } else {
@@ -413,19 +382,13 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
     let dir_symbol = if state.sort_ascending { "▲" } else { "▼" };
 
     let pods_tab_style = if state.active_tab == TopTab::Pods {
-        Style::default()
-            .fg(Theme::sel_fg())
-            .bg(Theme::sel_bg())
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(Theme::sel_fg()).bg(Theme::sel_bg()).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Theme::dim())
     };
 
     let nodes_tab_style = if state.active_tab == TopTab::Nodes {
-        Style::default()
-            .fg(Theme::sel_fg())
-            .bg(Theme::sel_bg())
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(Theme::sel_fg()).bg(Theme::sel_bg()).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Theme::dim())
     };
@@ -443,24 +406,10 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
         Span::raw(" "),
         Span::styled(" [2] Nodes ", nodes_tab_style),
         Span::raw("  │  "),
-        Span::styled(
-            format!("Sort: {} {}", sort_label, dir_symbol),
-            Style::default()
-                .fg(Theme::yellow())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " (<c> CPU <m> MEM <S> Rev)  │  ",
-            Style::default().fg(Theme::dim()),
-        ),
-        Span::styled(
-            format!("Total: {} items{}", count, filter_badge),
-            Style::default().fg(Theme::fg()),
-        ),
-        Span::styled(
-            "  │  <Tab> Toggle  <l> Logs  <d> Describe  <Esc> Back ",
-            Style::default().fg(Theme::dim()),
-        ),
+        Span::styled(format!("Sort: {} {}", sort_label, dir_symbol), Style::default().fg(Theme::yellow()).add_modifier(Modifier::BOLD)),
+        Span::styled(" (<c> CPU <m> MEM <S> Rev)  │  ", Style::default().fg(Theme::dim())),
+        Span::styled(format!("Total: {} items{}", count, filter_badge), Style::default().fg(Theme::fg())),
+        Span::styled("  │  <Tab> Toggle  <l> Logs  <d> Describe  <Esc> Back ", Style::default().fg(Theme::dim())),
     ]);
 
     let header_block = Block::default()
@@ -501,16 +450,13 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
             }
 
             let start_idx = if sel >= visible_rows {
-                sel.saturating_sub(visible_rows / 2)
-                    .min(pods.len().saturating_sub(visible_rows))
+                sel.saturating_sub(visible_rows / 2).min(pods.len().saturating_sub(visible_rows))
             } else {
                 0
             };
             let end_idx = (start_idx + visible_rows).min(pods.len());
 
-            let header_style = Style::default()
-                .fg(Theme::yellow())
-                .add_modifier(Modifier::BOLD);
+            let header_style = Style::default().fg(Theme::yellow()).add_modifier(Modifier::BOLD);
             let header = Row::new(vec![
                 Span::styled("NAMESPACE", header_style),
                 Span::styled("NAME", header_style),
@@ -520,8 +466,7 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
                 Span::styled("MEMORY", header_style),
                 Span::styled("% REQ", header_style),
                 Span::styled("% LIM", header_style),
-            ])
-            .bottom_margin(0);
+            ]).bottom_margin(0);
 
             let rows: Vec<Row> = pods[start_idx..end_idx]
                 .iter()
@@ -536,10 +481,7 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
                         Style::default().bg(Theme::bg())
                     };
 
-                    let name_cell = if let Some(forwards) = state
-                        .active_port_forwards
-                        .get(&(pod.namespace.clone(), pod.name.clone()))
-                    {
+                    let name_cell = if let Some(forwards) = state.active_port_forwards.get(&(pod.namespace.clone(), pod.name.clone())) {
                         if !forwards.is_empty() {
                             let pf_str = forwards
                                 .iter()
@@ -555,42 +497,22 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
                             Cell::from(Line::from(vec![
                                 Span::styled(pod.name.clone(), Style::default().fg(Theme::fg())),
                                 Span::raw(" "),
-                                Span::styled(
-                                    format!("[PF: {}]", pf_str),
-                                    Style::default()
-                                        .fg(Theme::cyan())
-                                        .add_modifier(Modifier::BOLD),
-                                ),
+                                Span::styled(format!("[PF: {}]", pf_str), Style::default().fg(Theme::cyan()).add_modifier(Modifier::BOLD)),
                             ]))
                         } else {
-                            Cell::from(Span::styled(
-                                pod.name.clone(),
-                                Style::default().fg(Theme::fg()),
-                            ))
+                            Cell::from(Span::styled(pod.name.clone(), Style::default().fg(Theme::fg())))
                         }
                     } else {
-                        Cell::from(Span::styled(
-                            pod.name.clone(),
-                            Style::default().fg(Theme::fg()),
-                        ))
+                        Cell::from(Span::styled(pod.name.clone(), Style::default().fg(Theme::fg())))
                     };
 
                     let cells = vec![
-                        Cell::from(Span::styled(
-                            pod.namespace.clone(),
-                            Style::default().fg(Theme::dim()),
-                        )),
+                        Cell::from(Span::styled(pod.namespace.clone(), Style::default().fg(Theme::dim()))),
                         name_cell,
-                        Cell::from(Span::styled(
-                            format_cpu(pod.cpu_millicores),
-                            Style::default().fg(Theme::fg()),
-                        )),
+                        Cell::from(Span::styled(format_cpu(pod.cpu_millicores), Style::default().fg(Theme::fg()))),
                         Cell::from(format_pct_span(pod.cpu_req_pct())),
                         Cell::from(format_pct_span(pod.cpu_lim_pct())),
-                        Cell::from(Span::styled(
-                            format_mem(pod.mem_mib),
-                            Style::default().fg(Theme::fg()),
-                        )),
+                        Cell::from(Span::styled(format_mem(pod.mem_mib), Style::default().fg(Theme::fg()))),
                         Cell::from(format_pct_span(pod.mem_req_pct())),
                         Cell::from(format_pct_span(pod.mem_lim_pct())),
                     ];
@@ -611,10 +533,7 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
             for pod in pods {
                 max_ns = max_ns.max(pod.namespace.len());
                 let mut name_len = pod.name.len();
-                if let Some(forwards) = state
-                    .active_port_forwards
-                    .get(&(pod.namespace.clone(), pod.name.clone()))
-                {
+                if let Some(forwards) = state.active_port_forwards.get(&(pod.namespace.clone(), pod.name.clone())) {
                     if !forwards.is_empty() {
                         let pf_str = forwards
                             .iter()
@@ -632,27 +551,11 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
                 }
                 max_name = max_name.max(name_len);
                 max_cpu = max_cpu.max(format_cpu(pod.cpu_millicores).len());
-                max_cpu_req = max_cpu_req.max(
-                    pod.cpu_req_pct()
-                        .map(|p| format!("{:.0}%", p).len())
-                        .unwrap_or(1),
-                );
-                max_cpu_lim = max_cpu_lim.max(
-                    pod.cpu_lim_pct()
-                        .map(|p| format!("{:.0}%", p).len())
-                        .unwrap_or(1),
-                );
+                max_cpu_req = max_cpu_req.max(pod.cpu_req_pct().map(|p| format!("{:.0}%", p).len()).unwrap_or(1));
+                max_cpu_lim = max_cpu_lim.max(pod.cpu_lim_pct().map(|p| format!("{:.0}%", p).len()).unwrap_or(1));
                 max_mem = max_mem.max(format_mem(pod.mem_mib).len());
-                max_mem_req = max_mem_req.max(
-                    pod.mem_req_pct()
-                        .map(|p| format!("{:.0}%", p).len())
-                        .unwrap_or(1),
-                );
-                max_mem_lim = max_mem_lim.max(
-                    pod.mem_lim_pct()
-                        .map(|p| format!("{:.0}%", p).len())
-                        .unwrap_or(1),
-                );
+                max_mem_req = max_mem_req.max(pod.mem_req_pct().map(|p| format!("{:.0}%", p).len()).unwrap_or(1));
+                max_mem_lim = max_mem_lim.max(pod.mem_lim_pct().map(|p| format!("{:.0}%", p).len()).unwrap_or(1));
             }
 
             let widths = [
@@ -683,16 +586,13 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
             }
 
             let start_idx = if sel >= visible_rows {
-                sel.saturating_sub(visible_rows / 2)
-                    .min(nodes.len().saturating_sub(visible_rows))
+                sel.saturating_sub(visible_rows / 2).min(nodes.len().saturating_sub(visible_rows))
             } else {
                 0
             };
             let end_idx = (start_idx + visible_rows).min(nodes.len());
 
-            let header_style = Style::default()
-                .fg(Theme::yellow())
-                .add_modifier(Modifier::BOLD);
+            let header_style = Style::default().fg(Theme::yellow()).add_modifier(Modifier::BOLD);
             let header = Row::new(vec![
                 Span::styled("NAME", header_style),
                 Span::styled("STATUS", header_style),
@@ -702,8 +602,7 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
                 Span::styled("MEM USAGE", header_style),
                 Span::styled("MEM ALLOC", header_style),
                 Span::styled("% MEM", header_style),
-            ])
-            .bottom_margin(0);
+            ]).bottom_margin(0);
 
             let rows: Vec<Row> = nodes[start_idx..end_idx]
                 .iter()
@@ -727,20 +626,11 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
                     let cells = vec![
                         Span::styled(node.name.clone(), Style::default().fg(Theme::fg())),
                         Span::styled(node.status.clone(), status_style),
-                        Span::styled(
-                            format_cpu(node.cpu_millicores),
-                            Style::default().fg(Theme::fg()),
-                        ),
-                        Span::styled(
-                            format_cpu(node.cpu_alloc_millicores),
-                            Style::default().fg(Theme::dim()),
-                        ),
+                        Span::styled(format_cpu(node.cpu_millicores), Style::default().fg(Theme::fg())),
+                        Span::styled(format_cpu(node.cpu_alloc_millicores), Style::default().fg(Theme::dim())),
                         format_pct_span(node.cpu_alloc_pct()),
                         Span::styled(format_mem(node.mem_mib), Style::default().fg(Theme::fg())),
-                        Span::styled(
-                            format_mem(node.mem_alloc_mib),
-                            Style::default().fg(Theme::dim()),
-                        ),
+                        Span::styled(format_mem(node.mem_alloc_mib), Style::default().fg(Theme::dim())),
                         format_pct_span(node.mem_alloc_pct()),
                     ];
 
@@ -762,18 +652,10 @@ pub fn render_top_view(f: &mut Frame, area: Rect, state: &TopViewState) {
                 max_status = max_status.max(node.status.len());
                 max_cpu_u = max_cpu_u.max(format_cpu(node.cpu_millicores).len());
                 max_cpu_a = max_cpu_a.max(format_cpu(node.cpu_alloc_millicores).len());
-                max_cpu_p = max_cpu_p.max(
-                    node.cpu_alloc_pct()
-                        .map(|p| format!("{:.0}%", p).len())
-                        .unwrap_or(1),
-                );
+                max_cpu_p = max_cpu_p.max(node.cpu_alloc_pct().map(|p| format!("{:.0}%", p).len()).unwrap_or(1));
                 max_mem_u = max_mem_u.max(format_mem(node.mem_mib).len());
                 max_mem_a = max_mem_a.max(format_mem(node.mem_alloc_mib).len());
-                max_mem_p = max_mem_p.max(
-                    node.mem_alloc_pct()
-                        .map(|p| format!("{:.0}%", p).len())
-                        .unwrap_or(1),
-                );
+                max_mem_p = max_mem_p.max(node.mem_alloc_pct().map(|p| format!("{:.0}%", p).len()).unwrap_or(1));
             }
 
             let widths = [
@@ -847,14 +729,16 @@ mod tests {
     #[test]
     fn test_top_nodes_rendering() {
         let mut state = TopViewState::new(TopTab::Nodes);
-        let nodes = vec![TopNodeRow {
-            name: "node-worker-1".to_string(),
-            status: "Ready".to_string(),
-            cpu_millicores: 3200,
-            cpu_alloc_millicores: 4000,
-            mem_mib: 12000,
-            mem_alloc_mib: 16000,
-        }];
+        let nodes = vec![
+            TopNodeRow {
+                name: "node-worker-1".to_string(),
+                status: "Ready".to_string(),
+                cpu_millicores: 3200,
+                cpu_alloc_millicores: 4000,
+                mem_mib: 12000,
+                mem_alloc_mib: 16000,
+            },
+        ];
         state.set_data(vec![], nodes);
 
         let backend = TestBackend::new(100, 20);
@@ -894,16 +778,12 @@ mod tests {
         let backend = TestBackend::new(120, 25);
         let mut terminal = Terminal::new(backend).unwrap();
         state.set_data(vec![], vec![]);
-        terminal
-            .draw(|f| render_top_view(f, f.area(), &state))
-            .unwrap();
+        terminal.draw(|f| render_top_view(f, f.area(), &state)).unwrap();
 
         // Switch to Nodes empty state
         state.toggle_tab();
         assert_eq!(state.active_tab, TopTab::Nodes);
-        terminal
-            .draw(|f| render_top_view(f, f.area(), &state))
-            .unwrap();
+        terminal.draw(|f| render_top_view(f, f.area(), &state)).unwrap();
         state.toggle_tab();
 
         // 2. Populated Pods with port forwards and high % thresholds
@@ -963,16 +843,11 @@ mod tests {
         // Active port forwards on api-gw with both same port and mapped port
         state.active_port_forwards.insert(
             ("default".to_string(), "api-gw".to_string()),
-            vec![
-                (8080, 8080, "http".to_string()),
-                (9090, 80, "web".to_string()),
-            ],
+            vec![(8080, 8080, "http".to_string()), (9090, 80, "web".to_string())],
         );
 
         // Render populated Pods table
-        terminal
-            .draw(|f| render_top_view(f, f.area(), &state))
-            .unwrap();
+        terminal.draw(|f| render_top_view(f, f.area(), &state)).unwrap();
 
         // Check selected pod
         assert!(state.selected_pod().is_some());
@@ -1003,9 +878,7 @@ mod tests {
         state.set_sort_by(TopSortBy::Cpu);
 
         // Render populated Nodes table (exercises NotReady status style)
-        terminal
-            .draw(|f| render_top_view(f, f.area(), &state))
-            .unwrap();
+        terminal.draw(|f| render_top_view(f, f.area(), &state)).unwrap();
 
         // Test format_pct_span edge cases
         let _ = format_pct_span(None);

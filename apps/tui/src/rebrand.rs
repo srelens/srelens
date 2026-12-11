@@ -158,12 +158,10 @@ pub fn replaces_existing(reported: Option<&str>, this_version: &str) -> bool {
     // and nothing else: the file at that path is ours only by its name.
     let reported = reported
         .and_then(|out| out.lines().next())
-        .and_then(
-            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
-                ["srectl" | "srelens-tui", version] => Some(version.trim_start_matches('v')),
-                _ => None,
-            },
-        );
+        .and_then(|line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["srectl" | "srelens-tui", version] => Some(version.trim_start_matches('v')),
+            _ => None,
+        });
     reported.is_some_and(|version| is_newer(version, this_version))
 }
 
@@ -212,9 +210,7 @@ fn reported_version(mut probe: Command, limit: Duration) -> Option<String> {
     if !status.success() {
         return None;
     }
-    output
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
+    output.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
 }
 
 /// Copy this binary to `srectl` when that command is not there yet or is older
@@ -358,15 +354,8 @@ mod tests {
 
     #[test]
     fn a_probe_that_exits_with_a_failure_reports_nothing() {
-        let script = if cfg!(windows) {
-            "echo srectl 0.1.0& exit 3"
-        } else {
-            "echo srectl 0.1.0; exit 3"
-        };
-        assert_eq!(
-            reported_version(shell(script), Duration::from_secs(5)),
-            None
-        );
+        let script = if cfg!(windows) { "echo srectl 0.1.0& exit 3" } else { "echo srectl 0.1.0; exit 3" };
+        assert_eq!(reported_version(shell(script), Duration::from_secs(5)), None);
     }
 
     #[test]
@@ -379,10 +368,7 @@ mod tests {
             "echo srectl 0.1.0; sleep 20 &"
         };
         let started = Instant::now();
-        assert_eq!(
-            reported_version(shell(script), Duration::from_secs(1)),
-            None
-        );
+        assert_eq!(reported_version(shell(script), Duration::from_secs(1)), None);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the probe outlived its limit: {:?}",

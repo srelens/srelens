@@ -23,12 +23,7 @@ pub struct ToolboxViewState {
     pub selected_idx: usize,
 }
 
-fn detect_tool(
-    name: &str,
-    alt_names: &[&str],
-    required: bool,
-    version_args: &[&str],
-) -> ToolStatusItem {
+fn detect_tool(name: &str, alt_names: &[&str], required: bool, version_args: &[&str]) -> ToolStatusItem {
     // The lookup Helm operations and the toolbox diagnosis use too, so the
     // TUI cannot disagree with them about what is installed.
     let mut resolved_path = std::iter::once(&name)
@@ -240,17 +235,10 @@ mod tests {
 
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| render_toolbox_view(f, f.area(), &state))
-            .unwrap();
+        terminal.draw(|f| render_toolbox_view(f, f.area(), &state)).unwrap();
 
         // Nonexistent tool detection to test failure branches
-        let missing = detect_tool(
-            "definitely-nonexistent-bin-987",
-            &["also-nonexistent"],
-            false,
-            &["--version"],
-        );
+        let missing = detect_tool("definitely-nonexistent-bin-987", &["also-nonexistent"], false, &["--version"]);
         assert!(!missing.installed);
         assert!(missing.path.is_none());
         assert!(missing.version.is_none());

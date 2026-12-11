@@ -9,8 +9,8 @@ use ratatui::{
     Frame,
 };
 
-use crate::theme::Theme;
 use srelens_kube::metrics::MetricSample;
+use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricsTimeRange {
@@ -78,12 +78,7 @@ pub struct MetricsPanelState {
 }
 
 impl MetricsPanelState {
-    pub fn new(
-        target_kind: String,
-        target_name: String,
-        namespace: Option<String>,
-        samples: Vec<MetricSample>,
-    ) -> Self {
+    pub fn new(target_kind: String, target_name: String, namespace: Option<String>, samples: Vec<MetricSample>) -> Self {
         Self {
             target_kind,
             target_name,
@@ -150,14 +145,9 @@ pub fn bucket_samples(
     }
 
     // Earliest recorded sample offset determines where data starts in the window
-    let earliest_offset = window_samples
-        .first()
-        .unwrap()
-        .timestamp_epoch_ms
-        .saturating_sub(start_time);
+    let earliest_offset = window_samples.first().unwrap().timestamp_epoch_ms.saturating_sub(start_time);
     let earliest_col = if window_ms > 0 {
-        ((earliest_offset as u128 * width as u128 / window_ms as u128) as usize)
-            .min(width.saturating_sub(1))
+        ((earliest_offset as u128 * width as u128 / window_ms as u128) as usize).min(width.saturating_sub(1))
     } else {
         0
     };
@@ -214,13 +204,7 @@ pub fn compute_y_bounds(min_val: u64, max_val: u64) -> (f64, f64, u64, u64, u64)
         }
         let floor = (max_val as f64 * 0.9).max(0.0);
         let ceil = max_val as f64 * 1.1;
-        return (
-            floor,
-            ceil,
-            ceil.round() as u64,
-            max_val,
-            floor.round() as u64,
-        );
+        return (floor, ceil, ceil.round() as u64, max_val, floor.round() as u64);
     }
     let diff = (max_val - min_val) as f64;
     // If min is already near 0 (less than 1.5x diff), anchor baseline to 0
@@ -236,7 +220,11 @@ pub fn compute_y_bounds(min_val: u64, max_val: u64) -> (f64, f64, u64, u64, u64)
 }
 
 /// Renders the interactive Metrics Panel modal overlay with high-resolution line charts.
-pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPanelState) {
+pub fn render_metrics_panel_modal(
+    f: &mut Frame,
+    area: Rect,
+    state: &MetricsPanelState,
+) {
     let samples = &state.samples;
     let modal_w = 84.min(area.width.saturating_sub(4));
     let modal_h = 24.min(area.height.saturating_sub(4));
@@ -300,7 +288,9 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
         MetricsTimeRange::OneHour,
     ];
 
-    let mut range_spans = vec![Span::styled("Time Range: ", Theme::header_label())];
+    let mut range_spans = vec![
+        Span::styled("Time Range: ", Theme::header_label()),
+    ];
 
     let mut btn_rects = Vec::new();
     let mut current_btn_x = body_chunks[0].x + 12;
@@ -347,12 +337,7 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
         let empty_msg = Paragraph::new(vec![
             Line::from(""),
             Line::from(vec![
-                Span::styled(
-                    "⚡ Collecting metrics-server data... ",
-                    Style::default()
-                        .fg(Theme::CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("⚡ Collecting metrics-server data... ", Style::default().fg(Theme::CYAN).add_modifier(Modifier::BOLD)),
                 Span::styled("(Metrics poll every ~4s)", Style::default().fg(Theme::DIM)),
             ]),
         ])
@@ -376,16 +361,8 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
     };
 
     let cur_cpu = samples.last().map(|s| s.cpu_millicores).unwrap_or(0);
-    let min_cpu = active_samples
-        .iter()
-        .map(|s| s.cpu_millicores)
-        .min()
-        .unwrap_or(0);
-    let max_cpu = active_samples
-        .iter()
-        .map(|s| s.cpu_millicores)
-        .max()
-        .unwrap_or(0);
+    let min_cpu = active_samples.iter().map(|s| s.cpu_millicores).min().unwrap_or(0);
+    let max_cpu = active_samples.iter().map(|s| s.cpu_millicores).max().unwrap_or(0);
     let avg_cpu = if !active_samples.is_empty() {
         active_samples.iter().map(|s| s.cpu_millicores).sum::<u64>() / active_samples.len() as u64
     } else {
@@ -393,16 +370,8 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
     };
 
     let cur_mem = samples.last().map(|s| s.memory_mib).unwrap_or(0);
-    let min_mem = active_samples
-        .iter()
-        .map(|s| s.memory_mib)
-        .min()
-        .unwrap_or(0);
-    let max_mem = active_samples
-        .iter()
-        .map(|s| s.memory_mib)
-        .max()
-        .unwrap_or(0);
+    let min_mem = active_samples.iter().map(|s| s.memory_mib).min().unwrap_or(0);
+    let max_mem = active_samples.iter().map(|s| s.memory_mib).max().unwrap_or(0);
     let avg_mem = if !active_samples.is_empty() {
         active_samples.iter().map(|s| s.memory_mib).sum::<u64>() / active_samples.len() as u64
     } else {
@@ -412,28 +381,22 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
     // 1. CPU Canvas Line Chart Box
     let cpu_title = format!(
         " CPU Usage: {}m  ({} min: {}m, avg: {}m, peak: {}m) ",
-        cur_cpu,
-        state.range.label(),
-        min_cpu,
-        avg_cpu,
-        max_cpu
+        cur_cpu, state.range.label(), min_cpu, avg_cpu, max_cpu
     );
     let cpu_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Theme::BORDER))
-        .title(Span::styled(
-            cpu_title,
-            Style::default()
-                .fg(Theme::CYAN)
-                .add_modifier(Modifier::BOLD),
-        ));
+        .title(Span::styled(cpu_title, Style::default().fg(Theme::CYAN).add_modifier(Modifier::BOLD)));
 
     let cpu_inner = cpu_block.inner(body_chunks[1]);
     f.render_widget(cpu_block, body_chunks[1]);
 
     let cpu_splits = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .constraints([
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
         .split(cpu_inner);
 
     let cpu_chart_splits = Layout::default()
@@ -444,50 +407,22 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
         ])
         .split(cpu_splits[0]);
 
-    let (cpu_y_floor, cpu_y_ceil, cpu_y_top, cpu_y_mid, cpu_y_bot) =
-        compute_y_bounds(min_cpu, max_cpu);
+    let (cpu_y_floor, cpu_y_ceil, cpu_y_top, cpu_y_mid, cpu_y_bot) = compute_y_bounds(min_cpu, max_cpu);
 
     let y_height = cpu_chart_splits[0].height as usize;
     let mut cpu_y_spans = Vec::new();
     if y_height >= 5 {
-        cpu_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(cpu_y_top, false)),
-            Style::default().fg(Theme::DIM),
-        )));
-        cpu_y_spans.push(Line::from(Span::styled(
-            "       │",
-            Style::default().fg(Theme::DIM),
-        )));
-        cpu_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(cpu_y_mid, false)),
-            Style::default().fg(Theme::DIM),
-        )));
-        cpu_y_spans.push(Line::from(Span::styled(
-            "       │",
-            Style::default().fg(Theme::DIM),
-        )));
-        cpu_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(cpu_y_bot, false)),
-            Style::default().fg(Theme::DIM),
-        )));
+        cpu_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(cpu_y_top, false)), Style::default().fg(Theme::DIM))));
+        cpu_y_spans.push(Line::from(Span::styled("       │", Style::default().fg(Theme::DIM))));
+        cpu_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(cpu_y_mid, false)), Style::default().fg(Theme::DIM))));
+        cpu_y_spans.push(Line::from(Span::styled("       │", Style::default().fg(Theme::DIM))));
+        cpu_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(cpu_y_bot, false)), Style::default().fg(Theme::DIM))));
     } else if y_height >= 3 {
-        cpu_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(cpu_y_top, false)),
-            Style::default().fg(Theme::DIM),
-        )));
-        cpu_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(cpu_y_mid, false)),
-            Style::default().fg(Theme::DIM),
-        )));
-        cpu_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(cpu_y_bot, false)),
-            Style::default().fg(Theme::DIM),
-        )));
+        cpu_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(cpu_y_top, false)), Style::default().fg(Theme::DIM))));
+        cpu_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(cpu_y_mid, false)), Style::default().fg(Theme::DIM))));
+        cpu_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(cpu_y_bot, false)), Style::default().fg(Theme::DIM))));
     } else {
-        cpu_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(cpu_y_top, false)),
-            Style::default().fg(Theme::DIM),
-        )));
+        cpu_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(cpu_y_top, false)), Style::default().fg(Theme::DIM))));
     }
     f.render_widget(Paragraph::new(cpu_y_spans), cpu_chart_splits[0]);
 
@@ -551,16 +486,9 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
     let time_axis_center_width = (cpu_splits[1].width as usize).saturating_sub(8 + 12);
     let cpu_axis = Line::from(vec![
         Span::raw(" ".repeat(8)),
+        Span::styled(format!("-{}", state.range.label()), Style::default().fg(Theme::DIM)),
         Span::styled(
-            format!("-{}", state.range.label()),
-            Style::default().fg(Theme::DIM),
-        ),
-        Span::styled(
-            format!(
-                "{:^width$}",
-                format!("-{}", state.range.half_label()),
-                width = time_axis_center_width
-            ),
+            format!("{:^width$}", format!("-{}", state.range.half_label()), width = time_axis_center_width),
             Style::default().fg(Theme::DIM),
         ),
         Span::styled("now ", Style::default().fg(Theme::CYAN)),
@@ -570,28 +498,22 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
     // 2. Memory Canvas Line Chart Box
     let mem_title = format!(
         " Memory Usage: {} MiB  ({} min: {} MiB, avg: {} MiB, peak: {} MiB) ",
-        cur_mem,
-        state.range.label(),
-        min_mem,
-        avg_mem,
-        max_mem
+        cur_mem, state.range.label(), min_mem, avg_mem, max_mem
     );
     let mem_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Theme::BORDER))
-        .title(Span::styled(
-            mem_title,
-            Style::default()
-                .fg(Color::Rgb(192, 132, 252))
-                .add_modifier(Modifier::BOLD),
-        ));
+        .title(Span::styled(mem_title, Style::default().fg(Color::Rgb(192, 132, 252)).add_modifier(Modifier::BOLD)));
 
     let mem_inner = mem_block.inner(body_chunks[2]);
     f.render_widget(mem_block, body_chunks[2]);
 
     let mem_splits = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .constraints([
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
         .split(mem_inner);
 
     let mem_chart_splits = Layout::default()
@@ -602,50 +524,22 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
         ])
         .split(mem_splits[0]);
 
-    let (mem_y_floor, mem_y_ceil, mem_y_top, mem_y_mid, mem_y_bot) =
-        compute_y_bounds(min_mem, max_mem);
+    let (mem_y_floor, mem_y_ceil, mem_y_top, mem_y_mid, mem_y_bot) = compute_y_bounds(min_mem, max_mem);
 
     let mem_y_height = mem_chart_splits[0].height as usize;
     let mut mem_y_spans = Vec::new();
     if mem_y_height >= 5 {
-        mem_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(mem_y_top, true)),
-            Style::default().fg(Theme::DIM),
-        )));
-        mem_y_spans.push(Line::from(Span::styled(
-            "       │",
-            Style::default().fg(Theme::DIM),
-        )));
-        mem_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(mem_y_mid, true)),
-            Style::default().fg(Theme::DIM),
-        )));
-        mem_y_spans.push(Line::from(Span::styled(
-            "       │",
-            Style::default().fg(Theme::DIM),
-        )));
-        mem_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(mem_y_bot, true)),
-            Style::default().fg(Theme::DIM),
-        )));
+        mem_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(mem_y_top, true)), Style::default().fg(Theme::DIM))));
+        mem_y_spans.push(Line::from(Span::styled("       │", Style::default().fg(Theme::DIM))));
+        mem_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(mem_y_mid, true)), Style::default().fg(Theme::DIM))));
+        mem_y_spans.push(Line::from(Span::styled("       │", Style::default().fg(Theme::DIM))));
+        mem_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(mem_y_bot, true)), Style::default().fg(Theme::DIM))));
     } else if mem_y_height >= 3 {
-        mem_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(mem_y_top, true)),
-            Style::default().fg(Theme::DIM),
-        )));
-        mem_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(mem_y_mid, true)),
-            Style::default().fg(Theme::DIM),
-        )));
-        mem_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(mem_y_bot, true)),
-            Style::default().fg(Theme::DIM),
-        )));
+        mem_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(mem_y_top, true)), Style::default().fg(Theme::DIM))));
+        mem_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(mem_y_mid, true)), Style::default().fg(Theme::DIM))));
+        mem_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(mem_y_bot, true)), Style::default().fg(Theme::DIM))));
     } else {
-        mem_y_spans.push(Line::from(Span::styled(
-            format!("{:>6} ┤", format_axis_val(mem_y_top, true)),
-            Style::default().fg(Theme::DIM),
-        )));
+        mem_y_spans.push(Line::from(Span::styled(format!("{:>6} ┤", format_axis_val(mem_y_top, true)), Style::default().fg(Theme::DIM))));
     }
     f.render_widget(Paragraph::new(mem_y_spans), mem_chart_splits[0]);
 
@@ -708,16 +602,9 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
 
     let mem_axis = Line::from(vec![
         Span::raw(" ".repeat(8)),
+        Span::styled(format!("-{}", state.range.label()), Style::default().fg(Theme::DIM)),
         Span::styled(
-            format!("-{}", state.range.label()),
-            Style::default().fg(Theme::DIM),
-        ),
-        Span::styled(
-            format!(
-                "{:^width$}",
-                format!("-{}", state.range.half_label()),
-                width = time_axis_center_width
-            ),
+            format!("{:^width$}", format!("-{}", state.range.half_label()), width = time_axis_center_width),
             Style::default().fg(Theme::DIM),
         ),
         Span::styled("now ", Style::default().fg(Color::Rgb(192, 132, 252))),
@@ -733,10 +620,7 @@ pub fn render_metrics_panel_modal(f: &mut Frame, area: Rect, state: &MetricsPane
         Span::styled("<Esc/q>", Theme::header_label()),
         Span::raw(" Close"),
     ]);
-    f.render_widget(
-        Paragraph::new(footer_hints).alignment(Alignment::Center),
-        body_chunks[3],
-    );
+    f.render_widget(Paragraph::new(footer_hints).alignment(Alignment::Center), body_chunks[3]);
 }
 
 #[cfg(test)]
@@ -809,13 +693,10 @@ mod tests {
                 memory_mib: 14787,
             });
         }
-        let panel =
-            MetricsPanelState::new("Node".to_string(), "test-node".to_string(), None, samples);
+        let panel = MetricsPanelState::new("Node".to_string(), "test-node".to_string(), None, samples);
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| render_metrics_panel_modal(f, f.area(), &panel))
-            .unwrap();
+        terminal.draw(|f| render_metrics_panel_modal(f, f.area(), &panel)).unwrap();
 
         let buffer = terminal.backend().buffer();
         let content: String = (0..buffer.area.height)
@@ -853,28 +734,19 @@ mod tests {
         let (cpu_5m, _) = bucket_samples(&samples, 5 * 60 * 1000, 75);
         assert_eq!(cpu_5m.len(), 75);
         let non_zeros_5m = cpu_5m.iter().filter(|&&v| v > 0).count();
-        assert!(
-            non_zeros_5m >= 45,
-            "5m window should contain most samples across 75 width"
-        );
+        assert!(non_zeros_5m >= 45, "5m window should contain most samples across 75 width");
 
         // Window 10m (600,000 ms), width = 75
         let (cpu_10m, _) = bucket_samples(&samples, 10 * 60 * 1000, 75);
         assert_eq!(cpu_10m.len(), 75);
         let non_zeros_10m = cpu_10m.iter().filter(|&&v| v > 0).count();
-        assert!(
-            non_zeros_10m < non_zeros_5m,
-            "10m window should compress timeline compared to 5m"
-        );
+        assert!(non_zeros_10m < non_zeros_5m, "10m window should compress timeline compared to 5m");
         assert!(non_zeros_10m >= 20 && non_zeros_10m <= 30);
 
         // Window 1h (3,600,000 ms), width = 75
         let (cpu_1h, _) = bucket_samples(&samples, 60 * 60 * 1000, 75);
         let non_zeros_1h = cpu_1h.iter().filter(|&&v| v > 0).count();
-        assert!(
-            non_zeros_1h < non_zeros_10m,
-            "1h window should compress data even more"
-        );
+        assert!(non_zeros_1h < non_zeros_10m, "1h window should compress data even more");
         assert!(non_zeros_1h <= 6);
 
         // Samples windowing test:
@@ -917,16 +789,8 @@ mod tests {
 
         // Narrow variance high above 0 (like memory 9000-9027): should zoom in
         let (f_narrow, c_narrow, top_n, mid_n, bot_n) = compute_y_bounds(9000, 9027);
-        assert!(
-            f_narrow > 8900.0,
-            "Floor should zoom in on narrow variance, got {}",
-            f_narrow
-        );
-        assert!(
-            c_narrow < 9100.0,
-            "Ceiling should be tight around max, got {}",
-            c_narrow
-        );
+        assert!(f_narrow > 8900.0, "Floor should zoom in on narrow variance, got {}", f_narrow);
+        assert!(c_narrow < 9100.0, "Ceiling should be tight around max, got {}", c_narrow);
         assert!(top_n > bot_n);
         assert!(mid_n > bot_n && mid_n < top_n);
 
@@ -963,9 +827,7 @@ mod tests {
 
         let backend = TestBackend::new(100, 25);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| render_metrics_panel_modal(f, f.area(), &state))
-            .unwrap();
+        terminal.draw(|f| render_metrics_panel_modal(f, f.area(), &state)).unwrap();
 
         let buffer = terminal.backend().buffer();
         let content: String = (0..buffer.area.height)
@@ -982,14 +844,8 @@ mod tests {
         assert!(content.contains("tools-stage-general-li8f5"));
         assert!(content.contains("CPU Usage:"));
         assert!(content.contains("Memory Usage:"));
-        assert!(
-            content.contains("┤"),
-            "Y-axis tick connector should be present in rendered output"
-        );
-        assert!(
-            content.contains("│"),
-            "Y-axis vertical axis guide should be present"
-        );
+        assert!(content.contains("┤"), "Y-axis tick connector should be present in rendered output");
+        assert!(content.contains("│"), "Y-axis vertical axis guide should be present");
         assert!(content.contains("-5m"));
         assert!(content.contains("now"));
     }

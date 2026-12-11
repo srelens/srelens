@@ -131,7 +131,8 @@ fn a_panicking_guard_restores_the_environment_and_the_next_lock_recovers() {
 #[test]
 fn settings_readers_share_the_guard_with_environment_writers() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let functions = regex::Regex::new(r"(?m)^([ ]*)(?:async )?fn (\w+)\([^\n]*\).*\{").unwrap();
+    let functions =
+        regex::Regex::new(r"(?m)^([ ]*)(?:async )?fn (\w+)\([^\n]*\).*\{").unwrap();
     let readers = regex::Regex::new(
         r#"App::new\(|new_app\(|\bapp\(\)\.await|app_with\(|AiSettings::load\(|TuiConfig::load\(|SettingsViewState::new\(|render_settings(?:_view)?\(|std::env::var\("(?:OPENAI_API_KEY|OPENAI_COMPATIBLE_API_KEY)""#,
     )
@@ -163,10 +164,7 @@ fn settings_readers_share_the_guard_with_environment_writers() {
             let end = regex::Regex::new(&format!(r"(?m)^{}\}}", &function[1])).unwrap();
             let body = &rest[..end.find(rest).expect("function closing brace").start()];
             if let Some(reader) = readers.find(body) {
-                if !guards
-                    .find(body)
-                    .is_some_and(|guard| guard.start() < reader.start())
-                {
+                if !guards.find(body).is_some_and(|guard| guard.start() < reader.start()) {
                     offenders.push(format!("{file}:{}", &function[2]));
                 }
             }

@@ -1100,11 +1100,7 @@ mod tests {
         assert!(AGENTS.contains(&AgentKind::Copilot));
         assert_eq!(
             agent_fields(AgentKind::Copilot),
-            [
-                SettingField::Agent,
-                SettingField::Model,
-                SettingField::Timeout
-            ]
+            [SettingField::Agent, SettingField::Model, SettingField::Timeout]
         );
     }
 

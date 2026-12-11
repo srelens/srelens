@@ -4447,10 +4447,7 @@ async fn stopping_the_assistant_turns_ends_every_one_before_returning() {
 
     assert!(here_ended.load(Ordering::SeqCst), "the open context's turn");
     assert!(there_ended.load(Ordering::SeqCst), "a background turn");
-    assert!(
-        parked_ended.load(Ordering::SeqCst),
-        "the parked pane's turn"
-    );
+    assert!(parked_ended.load(Ordering::SeqCst), "the parked pane's turn");
 }
 
 #[tokio::test]

@@ -38,12 +38,7 @@ pub struct LogsViewState {
 }
 
 impl LogsViewState {
-    pub fn new(
-        pod_name: String,
-        namespace: String,
-        container: Option<String>,
-        channel: String,
-    ) -> Self {
+    pub fn new(pod_name: String, namespace: String, container: Option<String>, channel: String) -> Self {
         Self {
             pod_name,
             namespace,
@@ -66,12 +61,7 @@ impl LogsViewState {
         }
     }
 
-    pub fn new_multi_pod(
-        target_name: String,
-        namespace: String,
-        pod_names: Vec<String>,
-        channel: String,
-    ) -> Self {
+    pub fn new_multi_pod(target_name: String, namespace: String, pod_names: Vec<String>, channel: String) -> Self {
         Self {
             pod_name: target_name,
             namespace,
@@ -168,11 +158,7 @@ impl LogsViewState {
             }
         }
         self.lines.push(clean.clone());
-        self.entries.push(LogEntry {
-            source,
-            line: clean,
-            truncated,
-        });
+        self.entries.push(LogEntry { source, line: clean, truncated });
         if self.follow {
             self.scroll_to_bottom();
         }
@@ -255,15 +241,15 @@ impl LogsViewState {
 }
 
 const SOURCE_COLORS: &[Color] = &[
-    Color::Rgb(6, 182, 212),  // Cyan
-    Color::Rgb(217, 70, 239), // Magenta
-    Color::Rgb(34, 197, 94),  // Green
-    Color::Rgb(234, 179, 8),  // Yellow
-    Color::Rgb(59, 130, 246), // Blue
-    Color::Rgb(249, 115, 22), // Orange
-    Color::Rgb(168, 85, 247), // Purple
-    Color::Rgb(20, 184, 166), // Teal
-    Color::Rgb(244, 63, 94),  // Rose
+    Color::Rgb(6, 182, 212),    // Cyan
+    Color::Rgb(217, 70, 239),   // Magenta
+    Color::Rgb(34, 197, 94),    // Green
+    Color::Rgb(234, 179, 8),    // Yellow
+    Color::Rgb(59, 130, 246),   // Blue
+    Color::Rgb(249, 115, 22),   // Orange
+    Color::Rgb(168, 85, 247),   // Purple
+    Color::Rgb(20, 184, 166),   // Teal
+    Color::Rgb(244, 63, 94),    // Rose
 ];
 
 pub fn source_color(source: &str) -> Color {
@@ -287,23 +273,14 @@ fn chrono_timestamp() -> String {
 }
 
 fn style_log_content<'a>(line: &'a str, search_query: &str, match_style: Style) -> Vec<Span<'a>> {
-    let has_match =
-        !search_query.is_empty() && line.to_lowercase().contains(&search_query.to_lowercase());
+    let has_match = !search_query.is_empty()
+        && line.to_lowercase().contains(&search_query.to_lowercase());
 
     if has_match {
-        super::highlight_text_matches(
-            line,
-            search_query,
-            Style::default().fg(Theme::FG),
-            match_style,
-        )
+        super::highlight_text_matches(line, search_query, Style::default().fg(Theme::FG), match_style)
     } else {
         let lower = line.to_lowercase();
-        let log_style = if lower.contains("error")
-            || lower.contains("fatal")
-            || lower.contains("exception")
-            || lower.contains("panic")
-        {
+        let log_style = if lower.contains("error") || lower.contains("fatal") || lower.contains("exception") || lower.contains("panic") {
             Style::default().fg(Theme::RED)
         } else if lower.contains("warn") || lower.contains("warning") {
             Style::default().fg(Theme::YELLOW)
@@ -460,10 +437,7 @@ fn wrap_spans_to_visual_lines<'a>(
 /// copy read the line as the container wrote it, up to the cut.
 fn cut_note() -> Span<'static> {
     Span::styled(
-        format!(
-            " [line cut at {} KiB]",
-            srelens_kube::logs::MAX_LOG_LINE_BYTES / 1024
-        ),
+        format!(" [line cut at {} KiB]", srelens_kube::logs::MAX_LOG_LINE_BYTES / 1024),
         Style::default().fg(Theme::DIM),
     )
 }
@@ -474,8 +448,14 @@ fn format_entry_wrapped(
     cont_max_w: usize,
     match_style: Style,
 ) -> Vec<Line<'static>> {
-    let line_num = Span::styled(format!("{:5} │ ", i + 1), Style::default().fg(Theme::DIM));
-    let cont_num = Span::styled("      │ ".to_string(), Style::default().fg(Theme::DIM));
+    let line_num = Span::styled(
+        format!("{:5} │ ", i + 1),
+        Style::default().fg(Theme::DIM),
+    );
+    let cont_num = Span::styled(
+        "      │ ".to_string(),
+        Style::default().fg(Theme::DIM),
+    );
 
     let (source_span, source_w, mut content_spans) = if state.is_multi_pod {
         if let Some(entry) = state.entries.get(i) {
@@ -484,30 +464,16 @@ fn format_entry_wrapped(
                 let clean_src = sanitize_log_line(src);
                 let text = format!("[{}] ", clean_src);
                 let w = unicode_width::UnicodeWidthStr::width(text.as_str());
-                (
-                    Some(Span::styled(
-                        text,
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    )),
-                    w,
-                )
+                (Some(Span::styled(text, Style::default().fg(color).add_modifier(Modifier::BOLD))), w)
             } else {
                 (None, 0)
             };
-            (
-                src_span,
-                src_w,
-                style_log_content(&entry.line, &state.search_query, match_style),
-            )
+            (src_span, src_w, style_log_content(&entry.line, &state.search_query, match_style))
         } else {
             (None, 0, Vec::new())
         }
     } else if let Some(line) = state.lines.get(i) {
-        (
-            None,
-            0,
-            style_log_content(line, &state.search_query, match_style),
-        )
+        (None, 0, style_log_content(line, &state.search_query, match_style))
     } else {
         (None, 0, Vec::new())
     };
@@ -616,10 +582,9 @@ pub fn render_logs_view(f: &mut Frame, area: Rect, state: &LogsViewState) {
     f.render_widget(block, area);
 
     if total_lines == 0 {
-        let msg = Paragraph::new(Line::from(vec![Span::styled(
-            "Waiting for logs...",
-            Style::default().fg(Theme::DIM),
-        )]));
+        let msg = Paragraph::new(Line::from(vec![
+            Span::styled("Waiting for logs...", Style::default().fg(Theme::DIM)),
+        ]));
         f.render_widget(msg, inner);
         return;
     }
@@ -645,7 +610,10 @@ pub fn render_logs_view(f: &mut Frame, area: Rect, state: &LogsViewState) {
 
         let mut lines = Vec::with_capacity(end_idx.saturating_sub(start_idx));
         for i in start_idx..end_idx {
-            let line_num = Span::styled(format!("{:5} │ ", i + 1), Style::default().fg(Theme::DIM));
+            let line_num = Span::styled(
+                format!("{:5} │ ", i + 1),
+                Style::default().fg(Theme::DIM),
+            );
 
             let mut content_spans = Vec::new();
             if state.is_multi_pod {
@@ -658,11 +626,7 @@ pub fn render_logs_view(f: &mut Frame, area: Rect, state: &LogsViewState) {
                             Style::default().fg(color).add_modifier(Modifier::BOLD),
                         ));
                     }
-                    content_spans.extend(style_log_content(
-                        &entry.line,
-                        &state.search_query,
-                        match_style,
-                    ));
+                    content_spans.extend(style_log_content(&entry.line, &state.search_query, match_style));
                 }
             } else if let Some(line) = state.lines.get(i) {
                 content_spans.extend(style_log_content(line, &state.search_query, match_style));
@@ -747,10 +711,7 @@ mod tests {
         assert_eq!(state.known_sources.len(), 2);
 
         state.push_entry(Some("frontend-1".to_string()), "server started".to_string());
-        state.push_entry(
-            Some("frontend-2".to_string()),
-            "connected to db".to_string(),
-        );
+        state.push_entry(Some("frontend-2".to_string()), "connected to db".to_string());
         state.push_entry(Some("frontend-3".to_string()), "cache ready".to_string());
 
         assert_eq!(state.entries.len(), 3);
@@ -816,11 +777,7 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -829,28 +786,18 @@ mod tests {
     /// line does not (#747).
     #[test]
     fn a_cut_line_says_so() {
-        let mut state = LogsViewState::new(
-            "web-1".to_string(),
-            "default".to_string(),
-            None,
-            "chan-747".to_string(),
-        );
+        let mut state =
+            LogsViewState::new("web-1".to_string(), "default".to_string(), None, "chan-747".to_string());
         state.push_log_line(None, "the start of it".to_string(), true);
         state.push_entry(None, "whole".to_string());
         for wrap in [true, false] {
             state.wrap = wrap;
             let rendered = render(&state);
-            assert_eq!(
-                rendered.matches("[line cut at 64 KiB]").count(),
-                1,
-                "wrap {wrap}:\n{rendered}"
-            );
+            assert_eq!(rendered.matches("[line cut at 64 KiB]").count(), 1, "wrap {wrap}:\n{rendered}");
             assert!(rendered.contains("the start of it [line cut at 64 KiB]"));
         }
         assert!(state.entries[0].truncated && !state.entries[1].truncated);
-        assert_eq!(
-            state.lines[0], "the start of it",
-            "the note is not part of the line"
-        );
+        assert_eq!(state.lines[0], "the start of it", "the note is not part of the line");
     }
 }
+
