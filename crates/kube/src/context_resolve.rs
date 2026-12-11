@@ -565,7 +565,7 @@ mod tests {
     }
 
     fn token_auth(token: &str) -> AuthInfo {
-        serde_yaml::from_str(&format!("token: \"{token}\"\n")).expect("valid auth-info fixture")
+        srelens_capability::yaml::from_str(&format!("token: \"{token}\"\n")).expect("valid auth-info fixture")
     }
 
     fn client_cert_auth() -> AuthInfo {

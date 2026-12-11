@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use std::collections::BTreeMap;
 
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 use k8s_openapi::api::core::v1::Secret;
 use kube::api::ListParams;
@@ -174,13 +175,13 @@ pub struct GetSecretOut {
 }
 
 /// A string map under `key`, with anything that is not a string left out.
-fn string_map(parent: Option<&serde_yaml::Value>, key: &str) -> BTreeMap<String, String> {
+fn string_map(parent: Option<&yaml::Value>, key: &str) -> BTreeMap<String, String> {
     parent
         .and_then(|p| p.get(key))
         .and_then(|m| m.as_mapping())
         .map(|m| {
             m.iter()
-                .filter_map(|(k, v)| Some((k.as_str()?.to_string(), v.as_str()?.to_string())))
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
                 .collect()
         })
         .unwrap_or_default()
@@ -188,13 +189,13 @@ fn string_map(parent: Option<&serde_yaml::Value>, key: &str) -> BTreeMap<String,
 
 /// What `k8s.getSecret` answers with, from a Secret as the API server sent it.
 /// `data` values are already base64 on the wire, so they pass through as read.
-fn secret_out(object: serde_yaml::Mapping) -> Result<GetSecretOut, CapabilityError> {
+fn secret_out(object: yaml::Mapping) -> Result<GetSecretOut, CapabilityError> {
     let object = crate::manifest::readable_manifest(object);
-    let root = serde_yaml::Value::Mapping(object);
+    let root = yaml::Value::Mapping(object);
     Ok(GetSecretOut {
         data: string_map(Some(&root), "data"),
         annotations: string_map(root.get("metadata"), "annotations"),
-        yaml: serde_yaml::to_string(&root).map_err(|e| CapabilityError::Handler(e.to_string()))?,
+        yaml: yaml::to_string(&root).map_err(|e| CapabilityError::Handler(e.to_string()))?,
     })
 }
 
@@ -220,7 +221,7 @@ pub fn get_secret_capability(cache: Arc<ClientCache>) -> Capability {
                     .map_err(|e| CapabilityError::Handler(e.to_string()))?;
                 // As the map the server sent, in its key order: `api.get`
                 // decodes into a `Secret` and loses it (#1046).
-                let object: serde_yaml::Mapping =
+                let object: yaml::Mapping =
                     tokio::time::timeout(request_timeout(), api.into_client().request(request))
                         .await
                         .map_err(|_| CapabilityError::Handler("get secret timed out".into()))?
@@ -256,7 +257,7 @@ mod tests {
     /// own key order with nothing blanked.
     #[test]
     fn get_secret_returns_values_annotations_and_the_manifest_in_server_order() {
-        let served: serde_yaml::Mapping = serde_yaml::from_str(
+        let served: yaml::Mapping = yaml::from_str(
             r#"
 kind: Secret
 apiVersion: v1
@@ -297,8 +298,8 @@ type: Opaque
 
     #[test]
     fn get_secret_reads_a_secret_with_no_data_or_annotations_as_empty() {
-        let served: serde_yaml::Mapping =
-            serde_yaml::from_str("kind: Secret\napiVersion: v1\nmetadata:\n  name: empty\n").unwrap();
+        let served: yaml::Mapping =
+            yaml::from_str("kind: Secret\napiVersion: v1\nmetadata:\n  name: empty\n").unwrap();
         let out = secret_out(served).unwrap();
         assert!(out.data.is_empty());
         assert!(out.annotations.is_empty());
