@@ -1016,7 +1016,7 @@ async fn the_yaml_view_keeps_the_servers_key_order() {
 
     assert_eq!(
         yaml_text(&app),
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  namespace: default\n  uid: u1\n  resourceVersion: '7'\n  labels:\n    tier: web\n    app: shop\ndata:\n  zeta: '1'\n  alpha: '2'\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  namespace: default\n  uid: u1\n  resourceVersion: \"7\"\n  labels:\n    tier: web\n    app: shop\ndata:\n  zeta: \"1\"\n  alpha: \"2\"\n",
     );
 }
 
