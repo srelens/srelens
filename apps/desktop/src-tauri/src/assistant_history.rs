@@ -38,6 +38,12 @@ pub struct Session {
     /// session files written before this field existed.
     #[serde(default)]
     pub agent_kind: Option<String>,
+    /// Every Copilot session the conversation has been held in (#1125), kept
+    /// by `save_session` across agent switches and fresh sessions, which save
+    /// over `cli_session_id`: deleting the chat removes them all. The
+    /// frontend never sends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copilot_sessions: Vec<String>,
     /// How many tool calls the conversation made, written by the frontend at
     /// save time (#386). Absent for sessions saved before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,11 +194,20 @@ fn read_session(dir: &Path, id: &str) -> Result<Session, String> {
     serde_json::from_str(&raw).map_err(|e| format!("corrupt session {}: {e}", path.display()))
 }
 
-/// The Copilot session a saved chat was held in, if Copilot was its agent:
-/// what `chat_history_delete` removes from Copilot's own store with the chat.
-fn copilot_session_of(dir: &Path, id: &str) -> Option<String> {
-    let session = read_session(dir, id).ok()?;
-    (session.agent_kind.as_deref() == Some("copilot")).then_some(session.cli_session_id)?
+/// The Copilot sessions a saved chat was held in: what `chat_history_delete`
+/// removes from Copilot's own store with the chat.
+fn copilot_sessions_of(dir: &Path, id: &str) -> Vec<String> {
+    read_session(dir, id).map(|session| held_copilot_sessions(&session)).unwrap_or_default()
+}
+
+/// `session.copilot_sessions`, plus the one it is held in now if Copilot is
+/// its agent.
+fn held_copilot_sessions(session: &Session) -> Vec<String> {
+    let mut held = session.copilot_sessions.clone();
+    if session.agent_kind.as_deref() == Some("copilot") {
+        held.extend(session.cli_session_id.clone().filter(|id| !held.contains(id)));
+    }
+    held
 }
 
 /// Remove `session` from Copilot's store under `home`, unless a turn is
@@ -268,6 +283,14 @@ fn list_sessions(dir: &Path) -> Result<Vec<SessionMeta>, String> {
 /// lags a session file that's already safely on disk, rather than pointing
 /// at an id with no backing file.
 fn save_session(dir: &Path, session: &Session) -> Result<(), String> {
+    // The Copilot sessions saved before, which this save may name no longer.
+    let mut held = copilot_sessions_of(dir, &session.id);
+    for id in held_copilot_sessions(session) {
+        if !held.contains(&id) {
+            held.push(id);
+        }
+    }
+    let session = &Session { copilot_sessions: held, ..session.clone() };
     write_session_atomic(dir, session)?;
     let meta = SessionMeta {
         id: session.id.clone(),
@@ -318,7 +341,7 @@ pub fn chat_history_delete(
 ) -> Result<(), String> {
     let dir = resolve_sessions_dir(&app)?;
     // Read before the file that names it goes.
-    let copilot_session = copilot_session_of(&dir, &id);
+    let copilot_sessions = copilot_sessions_of(&dir, &id);
     delete_session(
         &dir,
         &crate::assistant::cursor_state_dir(&app)?,
@@ -326,8 +349,10 @@ pub fn chat_history_delete(
         &chats.cursor_chats,
         &id,
     )?;
-    if let (Some(session), Some(home)) = (copilot_session, srelens_agent::copilot_home()) {
-        remove_idle_copilot_session(&chats.cursor_chats, &home, &id, &session);
+    if let Some(home) = srelens_agent::copilot_home() {
+        for session in copilot_sessions {
+            remove_idle_copilot_session(&chats.cursor_chats, &home, &id, &session);
+        }
     }
     Ok(())
 }
@@ -369,6 +394,7 @@ mod tests {
             skills: vec!["skill-a".to_string()],
             cli_session_id: Some("cli-123".to_string()),
             agent_kind: Some("codex".to_string()),
+            copilot_sessions: Vec::new(),
             calls: None,
             duration_ms: None,
             messages: vec![serde_json::json!({"role": "user", "text": "hi"})],
@@ -532,10 +558,28 @@ mod tests {
         save_session(&dir, &copilot).unwrap();
         save_session(&dir, &sample_session("codex", 1)).unwrap();
 
-        assert_eq!(copilot_session_of(&dir, "mine").as_deref(), Some("a4f16191-3faf-498d-88d0-f62020151070"));
-        assert_eq!(copilot_session_of(&dir, "codex"), None);
-        assert_eq!(copilot_session_of(&dir, "never-saved"), None);
-        assert_eq!(copilot_session_of(&dir, ".."), None);
+        assert_eq!(copilot_sessions_of(&dir, "mine"), ["a4f16191-3faf-498d-88d0-f62020151070"]);
+        assert!(copilot_sessions_of(&dir, "codex").is_empty());
+        assert!(copilot_sessions_of(&dir, "never-saved").is_empty());
+        assert!(copilot_sessions_of(&dir, "..").is_empty());
+    }
+
+    /// #1125: a switch away from Copilot, or a fresh Copilot session, saves
+    /// over the id the chat was held in. Deleting the chat still finds it.
+    #[test]
+    fn a_chat_names_every_copilot_session_it_was_held_in() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let mut chat = sample_session("mine", 1);
+        chat.agent_kind = Some("copilot".to_string());
+        chat.cli_session_id = Some("first".to_string());
+        save_session(&dir, &chat).unwrap();
+        chat.cli_session_id = Some("second".to_string());
+        save_session(&dir, &chat).unwrap();
+        // Switched to Codex: the frontend saves the chat without either id.
+        save_session(&dir, &sample_session("mine", 2)).unwrap();
+
+        assert_eq!(copilot_sessions_of(&dir, "mine"), ["first", "second"]);
     }
 
     /// A turn answering in the chat from another window still needs its
