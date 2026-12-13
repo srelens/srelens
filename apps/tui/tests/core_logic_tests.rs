@@ -1221,6 +1221,11 @@ fn every_agent_has_its_settings_key_and_install_page() {
             "cursor",
             "https://docs.cursor.com/en/cli/overview",
         ),
+        (
+            AgentKind::Copilot,
+            "copilot",
+            "https://docs.github.com/copilot/how-tos/copilot-cli",
+        ),
         (AgentKind::Srelens, "srelens", ""),
     ];
     for (kind, slug, url) in table {

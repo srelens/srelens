@@ -19,6 +19,10 @@ url = "2"
 # A dashboard card's date predicates (#540) read RFC 3339 timestamps. Already in
 # the workspace through kube; no clock feature, since the caller supplies now.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+# YAML goes through `yaml.rs` and nowhere else (#1111). serde-saphyr is a parser
+# in safe Rust; indexmap keeps a mapping in the order it was read.
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
+indexmap = { version = "2", features = ["serde"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

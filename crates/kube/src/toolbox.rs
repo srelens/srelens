@@ -13,6 +13,7 @@ use crate::kubeconfig::KubeError;
 use crate::path_lookup::{platform_pathext, resolve_on_path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,7 +54,7 @@ pub struct ContextRequirements {
 /// Contexts are returned in document order; a context whose user has no exec
 /// block yields an empty requirement list.
 pub fn context_requirements(yaml: &str) -> Result<Vec<ContextRequirements>, KubeError> {
-    let raw: Raw = serde_yaml::from_str(yaml).map_err(|e| KubeError::Parse(e.to_string()))?;
+    let raw: Raw = yaml::from_str(yaml).map_err(|e| KubeError::Parse(e.to_string()))?;
     let exec_of = |user: &str| {
         raw.users
             .iter()
@@ -361,7 +362,7 @@ pub fn diagnose_context_capability(
                 })?;
                 let config = kube::config::Kubeconfig::read_from(&resolved.source)
                     .map_err(|e| CapabilityError::Handler(e.to_string()))?;
-                let yaml = serde_yaml::to_string(&config)
+                let yaml = yaml::to_string(&config)
                     .map_err(|e| CapabilityError::Handler(e.to_string()))?;
                 let all = context_requirements(&yaml)
                     .map_err(|e| CapabilityError::Handler(e.to_string()))?;

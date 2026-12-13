@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -274,7 +275,7 @@ pub struct DeleteContextOut {
 /// Build the capability that deletes a context (and its now-unused cluster and
 /// user entries) from whichever kubeconfig file it was found in.
 ///
-/// The kubeconfig is rewritten via `serde_yaml`, so any existing YAML comments
+/// The kubeconfig is parsed and written back, so any existing YAML comments
 /// or formatting in the source file are not preserved — this is a known
 /// limitation. The write itself is atomic: the new contents are written to a
 /// temporary file in the same directory and then renamed over the original,
@@ -307,7 +308,7 @@ pub fn delete_context_capability(cache: Arc<ClientCache>) -> Capability {
                         Err(_) => continue,
                     };
 
-                    let mut yaml_value: serde_yaml::Value = match serde_yaml::from_str(&content) {
+                    let mut yaml_value: yaml::Value = match yaml::from_str(&content) {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
@@ -377,14 +378,14 @@ pub fn delete_context_capability(cache: Arc<ClientCache>) -> Capability {
                                 // Update current-context if needed
                                 if let Some(current_context) = mapping.get_mut("current-context") {
                                     if current_context.as_str() == Some(&context_name) {
-                                        mapping.remove("current-context");
+                                        mapping.shift_remove("current-context");
                                     }
                                 }
 
                                 // Write back atomically: write to a temp file in the same
                                 // directory, then rename over the original so a mid-write
                                 // failure can't truncate or corrupt the kubeconfig.
-                                let updated_yaml = serde_yaml::to_string(&yaml_value)
+                                let updated_yaml = yaml::to_string(&yaml_value)
                                     .map_err(|e| CapabilityError::Handler(e.to_string()))?;
                                 let dir =
                                     path.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -1053,5 +1054,62 @@ users:
         assert!(!file_content.contains("user-a"));
 
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    /// The file is the user's own kubeconfig: what stays must stay where it
+    /// was, in the user's key order, with values that still read as text.
+    #[tokio::test]
+    async fn deleting_the_current_context_leaves_the_rest_of_the_file_in_order() {
+        let path = std::env::temp_dir().join(format!(
+            "srelens-test-delete-order-{}-{}.yaml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        tokio::fs::write(
+            &path,
+            concat!(
+                "current-context: ctx-a\n",
+                "kind: Config\n",
+                "apiVersion: v1\n",
+                "preferences: {}\n",
+                "clusters:\n",
+                "- name: a\n  cluster:\n    server: https://a\n",
+                "- name: b\n  cluster:\n    server: https://b\n    insecure-skip-tls-verify: true\n",
+                "contexts:\n",
+                "- name: ctx-a\n  context:\n    cluster: a\n    user: user-a\n",
+                "- name: ctx-b\n  context:\n    user: user-b\n    cluster: b\n    namespace: \"012\"\n",
+                "users:\n",
+                "- name: user-a\n  user: {}\n",
+                "- name: user-b\n  user:\n    token: \"yes\"\n",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let cache = ClientCache::new(path.clone());
+        let mut reg = Registry::new();
+        reg.register(delete_context_capability(cache.clone()));
+        let out = reg.invoke("k8s.deleteContext", json!({ "context": "ctx-a" })).await.unwrap();
+        assert_eq!(out["success"], true);
+
+        let rewritten = tokio::fs::read_to_string(&path).await.unwrap();
+        let _ = tokio::fs::remove_file(&path).await;
+        assert_eq!(
+            rewritten,
+            concat!(
+                "kind: Config\n",
+                "apiVersion: v1\n",
+                "preferences: {}\n",
+                "clusters:\n",
+                "- name: b\n  cluster:\n    server: https://b\n    insecure-skip-tls-verify: true\n",
+                "contexts:\n",
+                "- name: ctx-b\n  context:\n    user: user-b\n    cluster: b\n    namespace: \"012\"\n",
+                "users:\n",
+                "- name: user-b\n  user:\n    token: \"yes\"\n",
+            )
+        );
     }
 }

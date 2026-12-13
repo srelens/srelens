@@ -146,7 +146,7 @@ limits do.
   it, or having no srelens window open at all count as **deny**. Confirmation
   requests from concurrent calls queue rather than colliding.
 - **The assistant's own agents are told apart from other clients.** When the
-  assistant launches Claude, Codex or Cursor for a turn, it hands that CLI a
+  assistant launches Claude, Codex, Cursor or Copilot for a turn, it hands that CLI a
   token minted for the turn — not the token from Settings — and revokes it
   when the turn ends, or as soon as you revoke or rotate the Settings token. A confirmation raised under that token is recorded in
   that conversation's transcript. One raised with the Settings token, by any
