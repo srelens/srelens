@@ -200,6 +200,18 @@ fn copilot_sessions_of(dir: &Path, id: &str) -> Vec<String> {
     read_session(dir, id).map(|session| held_copilot_sessions(&session)).unwrap_or_default()
 }
 
+/// The Copilot sessions the saved file of chat `id` names, for a save to keep.
+/// Only a missing file names none: one that cannot be read fails the save
+/// rather than lose them. A corrupt one names none it can give.
+fn saved_copilot_sessions(dir: &Path, id: &str) -> Result<Vec<String>, String> {
+    let path = session_path(dir, id)?;
+    match fs::read_to_string(&path) {
+        Ok(raw) => Ok(serde_json::from_str(&raw).map(|session| held_copilot_sessions(&session)).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
 /// `session.copilot_sessions`, plus the one it is held in now if Copilot is
 /// its agent.
 fn held_copilot_sessions(session: &Session) -> Vec<String> {
@@ -284,7 +296,7 @@ fn list_sessions(dir: &Path) -> Result<Vec<SessionMeta>, String> {
 /// at an id with no backing file.
 fn save_session(dir: &Path, session: &Session) -> Result<(), String> {
     // The Copilot sessions saved before, which this save may name no longer.
-    let mut held = copilot_sessions_of(dir, &session.id);
+    let mut held = saved_copilot_sessions(dir, &session.id)?;
     for id in held_copilot_sessions(session) {
         if !held.contains(&id) {
             held.push(id);
@@ -580,6 +592,21 @@ mod tests {
         save_session(&dir, &sample_session("mine", 2)).unwrap();
 
         assert_eq!(copilot_sessions_of(&dir, "mine"), ["first", "second"]);
+    }
+
+    /// PR #1126 review: a save that cannot read the chat it replaces would
+    /// drop the Copilot sessions it names, so it fails instead. A chat never
+    /// saved names none, and one whose file is corrupt names none it can give.
+    #[test]
+    fn a_save_reads_the_copilot_sessions_it_replaces_or_fails() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        fs::create_dir_all(dir.join("unreadable.json")).unwrap();
+        fs::write(dir.join("corrupt.json"), "{").unwrap();
+
+        assert!(saved_copilot_sessions(&dir, "unreadable").is_err());
+        assert_eq!(saved_copilot_sessions(&dir, "never-saved"), Ok(Vec::new()));
+        assert_eq!(saved_copilot_sessions(&dir, "corrupt"), Ok(Vec::new()));
     }
 
     /// A turn answering in the chat from another window still needs its
