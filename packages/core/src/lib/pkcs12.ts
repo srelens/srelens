@@ -19,12 +19,25 @@ const RSA_ENCRYPTION = "1.2.840.113549.1.1.1";
 const EC_PUBLIC_KEY = "1.2.840.10045.2.1";
 const ITERATIONS = 2048;
 
-/** The DER bodies of every `label` block in a PEM text, in order. */
+/**
+ * The DER bodies of every `label` block in a PEM text, in order. A forward
+ * scan with `indexOf`, as `certificateBlocks` does: a lazy regex searches
+ * the rest of the text again for every BEGIN without an END, which is
+ * quadratic on a malformed key.
+ */
 function pemBlocks(pem: string, label: string): ArrayBuffer[] {
-  const re = new RegExp(`-----BEGIN ${label}-----([\\s\\S]*?)-----END ${label}-----`, "g");
-  return [...pem.matchAll(re)].map(
-    (m) => Uint8Array.from(atob(m[1]!.replace(/\s+/g, "")), (c) => c.charCodeAt(0)).buffer,
-  );
+  const begin = `-----BEGIN ${label}-----`;
+  const end = `-----END ${label}-----`;
+  const blocks: ArrayBuffer[] = [];
+  for (let from = 0; ; ) {
+    const start = pem.indexOf(begin, from);
+    if (start === -1) return blocks;
+    const stop = pem.indexOf(end, start + begin.length);
+    if (stop === -1) return blocks;
+    const body = pem.slice(start + begin.length, stop).replace(/\s+/g, "");
+    blocks.push(Uint8Array.from(atob(body), (ch) => ch.charCodeAt(0)).buffer);
+    from = stop + end.length;
+  }
 }
 
 /**

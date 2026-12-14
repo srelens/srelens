@@ -84,6 +84,13 @@ describe("buildPkcs12 (#1128)", () => {
     await expect(open(pfx, "not-the-passphrase")).rejects.toThrow();
   });
 
+  it("turns down a key of many unclosed headers in linear time, not quadratic", async () => {
+    const junk = "-----BEGIN PRIVATE KEY-----\n".repeat(20000);
+    const started = performance.now();
+    await expect(buildPkcs12(RSA_CERT, junk, PASSWORD)).rejects.toThrow();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
   it("refuses an encrypted private key rather than packing it unreadable", async () => {
     await expect(buildPkcs12(RSA_CERT, ENCRYPTED_KEY, PASSWORD)).rejects.toThrow(/encrypted/i);
   });

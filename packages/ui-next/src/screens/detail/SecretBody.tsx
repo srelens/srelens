@@ -236,8 +236,9 @@ type SaveValue = (key: string, plaintext: string) => Promise<string | undefined>
  */
 function isPlainText(base64: string): boolean {
   try {
-    decodeText(base64, true);
-    return true;
+    // A textarea turns every CR and CRLF into LF, so a value holding one
+    // cannot round-trip through the editor: it stays read-only.
+    return !decodeText(base64, true).includes("\r");
   } catch {
     return false;
   }

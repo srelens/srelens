@@ -637,6 +637,13 @@ describe("editing a revealed value in place (#1128)", () => {
     expect(screen.queryByRole("button", { name: "Edit blob" })).toBeNull();
   });
 
+  it("does not offer Edit for a value with carriage returns, which a textarea would rewrite", async () => {
+    getSecret.mockResolvedValue({ data: { blob: btoa("line-1\r\nline-2") } });
+    render(<SecretDetailsBody object={secret({ blob: "" })} context="ctx" />);
+    await userEvent.click(await revealable());
+    expect(screen.queryByRole("button", { name: "Edit blob" })).toBeNull();
+  });
+
   it("does not offer Edit on an immutable Secret", async () => {
     render(<SecretDetailsBody object={secret({ token: "" }, { immutable: true })} context="ctx" />);
     await userEvent.click(await revealable());
