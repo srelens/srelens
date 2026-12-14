@@ -30,6 +30,12 @@ vi.mock("@srelens/core", async (importOriginal) => ({
 
 vi.mock("../../lib/saveOrDownload", () => ({ saveOrDownload }));
 
+// "prod" is the one protected cluster in these tests (#101).
+vi.mock("../../lib/protection", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/protection")>()),
+  useProtection: (name: string | null | undefined) => (name === "prod" ? { name: "prod", workspace: "Default" } : null),
+}));
+
 import { GenericBody } from "./GenericBody";
 import { detailFacts } from "./detailData";
 import { SecretAnnotationsSection, SecretDetailsBody } from "./SecretBody";
@@ -605,6 +611,25 @@ describe("editing a revealed value in place (#1128)", () => {
     expect(screen.getByText(FIXTURE_VALUE)).toBeDefined();
   });
 
+  it("keeps a leading byte-order mark, so an unchanged save writes the same bytes back", async () => {
+    getSecret.mockResolvedValue({ data: { token: btoa("\xEF\xBB\xBFfixture") } });
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    await openEditor();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(updateConfigData).toHaveBeenCalledWith("ctx", "Secret", "default", "s-1", { token: "\uFEFFfixture" });
+  });
+
+  it("asks for the cluster name before saving on a protected cluster", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="prod" />);
+    await userEvent.type(await openEditor(), "x");
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    await userEvent.type(screen.getByRole("textbox", { name: "Type prod to confirm" }), "prod");
+    expect(save.disabled).toBe(false);
+    await userEvent.click(save);
+    expect(updateConfigData).toHaveBeenCalledWith("prod", "Secret", "default", "s-1", { token: FIXTURE_VALUE + "x" });
+  });
+
   it("does not offer Edit for a value that is not plain text, which a text save would corrupt", async () => {
     getSecret.mockResolvedValue({ data: { blob: btoa("\xff\xfe\x00\x81") } });
     render(<SecretDetailsBody object={secret({ blob: "" })} context="ctx" />);
@@ -684,6 +709,13 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save .pfx" }));
     await waitFor(() => expect(screen.getByText(/private key is encrypted/)).toBeDefined());
     expect(saveOrDownload).not.toHaveBeenCalled();
+  });
+
+  it("says why when a download could not be saved", async () => {
+    saveOrDownload.mockRejectedValueOnce(new Error("disk full"));
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await download("Download certificate (.crt)");
+    await waitFor(() => expect(screen.getByText(/disk full/)).toBeDefined());
   });
 
   it("offers no download while the values are not on hand", () => {

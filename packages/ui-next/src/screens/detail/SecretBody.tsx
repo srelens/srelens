@@ -18,6 +18,7 @@ import {
 } from "@srelens/core";
 import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Table, TextArea, TextInput, type Column } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
+import { useProtectedConfirm } from "../../lib/protectedConfirm";
 import { saveOrDownload } from "../../lib/saveOrDownload";
 import { Section } from "./Section";
 import { AnnotationLines, StringList } from "./sections";
@@ -130,11 +131,14 @@ function SecretEntry({
   value,
   state,
   save,
+  cluster,
 }: {
   name: string;
   value: string;
   state: SecretDataState;
   save?: SaveValue;
+  /** The cluster a save writes to; a protected one asks for its name first (#101). */
+  cluster: string;
 }) {
   const [revealed, setRevealed] = useState(false);
   // The draft while editing; `null` when not. Edited in place, over the
@@ -147,14 +151,16 @@ function SecretEntry({
   const editing = shown && draft !== null;
   // A value that is not text cannot go back through `stringData` unchanged.
   const editable = shown && !!save && isPlainText(value);
+  const typed = useProtectedConfirm(editing ? cluster : null);
 
   function stopEditing() {
     setDraft(null);
     setSaveError("");
+    typed.reset();
   }
 
   async function commit() {
-    if (draft === null || !save) return;
+    if (draft === null || !save || !typed.ready) return;
     setBusy(true);
     setSaveError("");
     const error = await save(name, draft);
@@ -171,7 +177,7 @@ function SecretEntry({
           {!available && <span className="text-[0.75rem] text-muted">{withheldReason(state)}</span>}
           {shown && !editing && <CopyButton iconOnly label={`Copy ${name}`} text={() => decodeBase64(value)} />}
           {editable && !editing && (
-            <Button type="button" variant="ghost" size="xs" aria-label={`Edit ${name}`} onClick={() => setDraft(decodeBase64(value))}>
+            <Button type="button" variant="ghost" size="xs" aria-label={`Edit ${name}`} onClick={() => setDraft(decodeText(value))}>
               Edit
             </Button>
           )}
@@ -198,9 +204,10 @@ function SecretEntry({
             rows={Math.min(12, Math.max(2, draft.split("\n").length))}
             disabled={busy}
           />
+          {typed.field}
           {saveError && <FailureAlert title={`Could not save ${name}`} error={saveError} />}
           <div className="flex items-center gap-2">
-            <Button type="button" variant="primary" size="xs" disabled={busy} onClick={() => void commit()}>
+            <Button type="button" variant="primary" size="xs" disabled={busy || !typed.ready} onClick={() => void commit()}>
               {busy ? "Saving…" : "Save"}
             </Button>
             <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={stopEditing}>
@@ -228,12 +235,18 @@ type SaveValue = (key: string, plaintext: string) => Promise<string | undefined>
  */
 function isPlainText(base64: string): boolean {
   try {
-    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    decodeText(base64, true);
     return true;
   } catch {
     return false;
   }
+}
+
+/** A base64 value as text, byte-order mark kept: `decodeBase64` drops it, and
+ *  a draft seeded without it would save different bytes than it was given. */
+function decodeText(base64: string, fatal = false): string {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  return new TextDecoder("utf-8", { fatal, ignoreBOM: true }).decode(bytes);
 }
 
 /**
@@ -246,7 +259,7 @@ function isPlainText(base64: string): boolean {
  * refusal intact — so this section is drawn in full either way, and only the
  * per-key value is withheld.
  */
-function SecretDataSection({ state, save }: { state: SecretDataState; save?: SaveValue }) {
+function SecretDataSection({ state, save, cluster }: { state: SecretDataState; save?: SaveValue; cluster: string }) {
   const keys = Object.keys(state.data);
   return (
     // Remembered as `Data`, not as `Data (3 keys)`: the heading counts what
@@ -258,7 +271,7 @@ function SecretDataSection({ state, save }: { state: SecretDataState; save?: Sav
       ) : (
         <div className="flex flex-col gap-4">
           {keys.map((key) => (
-            <SecretEntry key={key} name={key} value={str(state.data[key])} state={state} save={save} />
+            <SecretEntry key={key} name={key} value={str(state.data[key])} state={state} save={save} cluster={cluster} />
           ))}
         </div>
       )}
@@ -367,27 +380,34 @@ function TlsDownloads({ name, certificate, privateKey }: { name: string; certifi
   // The .pfx asks for its passphrase first: `null` while not asking.
   const [passphrase, setPassphrase] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [pfxError, setPfxError] = useState("");
+  // Why the last download did not land: a .pfx that could not be built, or a
+  // file the host could not write.
+  const [error, setError] = useState("");
 
-  async function savePfx() {
-    if (!passphrase) return;
+  async function save(filename: string, content: () => Promise<string | Uint8Array>) {
     setBusy(true);
-    setPfxError("");
+    setError("");
     try {
-      await saveOrDownload(`${name}.pfx`, await buildPkcs12(certificate, privateKey, passphrase));
-      setPassphrase(null);
+      await saveOrDownload(filename, await content());
+      return true;
     } catch (e) {
-      setPfxError(e instanceof Error ? e.message : String(e));
+      setError(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  async function savePfx() {
+    if (!passphrase) return;
+    if (await save(`${name}.pfx`, () => buildPkcs12(certificate, privateKey, passphrase))) setPassphrase(null);
   }
 
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap gap-1">
         {files.map(([label, filename, content]) => (
-          <Button key={filename} type="button" variant="ghost" size="xs" aria-label={label} onClick={() => void saveOrDownload(filename, content)}>
+          <Button key={filename} type="button" variant="ghost" size="xs" aria-label={label} disabled={busy} onClick={() => void save(filename, async () => content)}>
             {filename.slice(filename.lastIndexOf("."))}
           </Button>
         ))}
@@ -424,9 +444,9 @@ function TlsDownloads({ name, certificate, privateKey }: { name: string; certifi
               Cancel
             </Button>
           </div>
-          {pfxError && <FailureAlert title="Could not build the .pfx" error={pfxError} />}
         </div>
       )}
+      {error && <FailureAlert title="Could not save the file" error={error} />}
     </div>
   );
 }
@@ -679,7 +699,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       <>
         {refusal}
         <TlsSection state={state} name={name} />
-        <SecretDataSection state={state} save={save} />
+        <SecretDataSection state={state} save={save} cluster={context} />
       </>
     );
   }
@@ -688,7 +708,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       <>
         {refusal}
         <DockerSection state={state} type={type} />
-        <SecretDataSection state={state} save={save} />
+        <SecretDataSection state={state} save={save} cluster={context} />
       </>
     );
   }
@@ -698,7 +718,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       {/* `getObject` blanks the VALUES and keeps the KEYS, so the count is a
           fact on every path — including a refused one. */}
       <GeneralSection object={object} keyCount={Object.keys(state.data).length} />
-      <SecretDataSection state={state} save={save} />
+      <SecretDataSection state={state} save={save} cluster={context} />
     </>
   );
 }
