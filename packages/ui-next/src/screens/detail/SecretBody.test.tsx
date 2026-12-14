@@ -10,7 +10,8 @@ import type { K8sObject, PodMetric, PodSummary } from "@srelens/core";
 // only so the composition test can render `GenericBody` without a live
 // cluster call escaping the mock boundary. `importOriginal` keeps every
 // formatter (`decodeBase64`, `dockerRegistries`, `formatBytes`, ...) intact.
-const { getSecret, podsForSelector, podMetrics, updateConfigData, saveOrDownload } = vi.hoisted(() => ({
+const { getSecret, podsForSelector, podMetrics, updateConfigData, saveOrDownload, buildPkcs12 } = vi.hoisted(() => ({
+  buildPkcs12: vi.fn(async (..._args: unknown[]): Promise<Uint8Array> => new Uint8Array([0x30, 0x82])),
   updateConfigData: vi.fn(async (..._args: unknown[]): Promise<{ ok?: boolean; error?: string }> => ({ ok: true })),
   saveOrDownload: vi.fn(async (_filename: string, _content: string | Uint8Array): Promise<void> => {}),
   getSecret: vi.fn(async (): Promise<{ data?: Record<string, string>; annotations?: Record<string, string>; yaml?: string; error?: string }> => ({ data: undefined })),
@@ -24,6 +25,7 @@ vi.mock("@srelens/core", async (importOriginal) => ({
   podsForSelector,
   podMetrics,
   updateConfigData,
+  buildPkcs12,
 }));
 
 vi.mock("../../lib/saveOrDownload", () => ({ saveOrDownload }));
@@ -657,6 +659,31 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
     expect(filename).toBe("s-1.der");
     expect(bytes).toBeInstanceOf(Uint8Array);
     expect(new TextDecoder().decode(bytes as Uint8Array)).toBe(DER);
+  });
+
+  it("asks for a passphrase, then saves the chain and key as one .pfx", async () => {
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await download("Download certificate and key (.pfx)");
+    const save = screen.getByRole("button", { name: "Save .pfx" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    const field = screen.getByLabelText("Passphrase for the .pfx") as HTMLInputElement;
+    // Typed, not shown.
+    expect(field.type).toBe("password");
+    await userEvent.type(field, "fixture-pass");
+    await userEvent.click(save);
+    expect(buildPkcs12).toHaveBeenCalledWith(CRT, KEY, "fixture-pass");
+    await waitFor(() => expect(saveOrDownload).toHaveBeenCalledWith("s-1.pfx", new Uint8Array([0x30, 0x82])));
+    await waitFor(() => expect(screen.queryByLabelText("Passphrase for the .pfx")).toBeNull());
+  });
+
+  it("says why when the .pfx cannot be built, and saves nothing", async () => {
+    buildPkcs12.mockRejectedValueOnce(new Error("The private key is encrypted, so it cannot be packed into a .pfx"));
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await download("Download certificate and key (.pfx)");
+    await userEvent.type(screen.getByLabelText("Passphrase for the .pfx"), "fixture-pass");
+    await userEvent.click(screen.getByRole("button", { name: "Save .pfx" }));
+    await waitFor(() => expect(screen.getByText(/private key is encrypted/)).toBeDefined());
+    expect(saveOrDownload).not.toHaveBeenCalled();
   });
 
   it("offers no download while the values are not on hand", () => {

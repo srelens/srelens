@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   absoluteTimestamp,
+  buildPkcs12,
   certificateHealth,
   certificateRows,
   decodeBase64,
@@ -15,7 +16,7 @@ import {
   type DockerRegistryRow,
   type K8sObject,
 } from "@srelens/core";
-import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Table, TextArea, type Column } from "@srelens/ui-kit";
+import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Table, TextArea, TextInput, type Column } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
 import { saveOrDownload } from "../../lib/saveOrDownload";
 import { Section } from "./Section";
@@ -352,9 +353,9 @@ function TlsSection({ state, name }: { state: SecretDataState; name: string }) {
 
 /**
  * The TLS material as files (#1128): the chain and the key as PEM, both in one
- * bundle, and the leaf certificate as binary DER. Drawn only once the values
- * are on hand, like every other fact in {@link TlsSection}. PKCS#12 (.pfx)
- * would need a passphrase and an encoder this package does not carry.
+ * bundle, the leaf certificate as binary DER, and chain plus key as a
+ * passphrase-sealed PKCS#12 (.pfx). Drawn only once the values are on hand,
+ * like every other fact in {@link TlsSection}.
  */
 function TlsDownloads({ name, certificate, privateKey }: { name: string; certificate: string; privateKey: string }) {
   const leaf = certificate && leafDer(certificate);
@@ -363,13 +364,69 @@ function TlsDownloads({ name, certificate, privateKey }: { name: string; certifi
   if (privateKey) files.push(["Download private key (.key)", `${name}.key`, privateKey]);
   if (certificate && privateKey) files.push(["Download bundle (.pem)", `${name}.pem`, pemJoin(certificate, privateKey)]);
   if (leaf) files.push(["Download certificate (.der)", `${name}.der`, leaf]);
+  // The .pfx asks for its passphrase first: `null` while not asking.
+  const [passphrase, setPassphrase] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [pfxError, setPfxError] = useState("");
+
+  async function savePfx() {
+    if (!passphrase) return;
+    setBusy(true);
+    setPfxError("");
+    try {
+      await saveOrDownload(`${name}.pfx`, await buildPkcs12(certificate, privateKey, passphrase));
+      setPassphrase(null);
+    } catch (e) {
+      setPfxError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
-    <div className="flex flex-wrap gap-1">
-      {files.map(([label, filename, content]) => (
-        <Button key={filename} type="button" variant="ghost" size="xs" aria-label={label} onClick={() => void saveOrDownload(filename, content)}>
-          {filename.slice(filename.lastIndexOf("."))}
-        </Button>
-      ))}
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap gap-1">
+        {files.map(([label, filename, content]) => (
+          <Button key={filename} type="button" variant="ghost" size="xs" aria-label={label} onClick={() => void saveOrDownload(filename, content)}>
+            {filename.slice(filename.lastIndexOf("."))}
+          </Button>
+        ))}
+        {certificate && privateKey && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label="Download certificate and key (.pfx)"
+            onClick={() => setPassphrase((p) => (p === null ? "" : null))}
+          >
+            .pfx
+          </Button>
+        )}
+      </div>
+      {passphrase !== null && (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <TextInput
+              type="password"
+              aria-label="Passphrase for the .pfx"
+              placeholder="Passphrase for the .pfx"
+              autoComplete="new-password"
+              value={passphrase}
+              onValueChange={setPassphrase}
+              onEnter={() => void savePfx()}
+              onEscape={() => setPassphrase(null)}
+              disabled={busy}
+            />
+            <Button type="button" variant="primary" size="xs" className="shrink-0" disabled={busy || !passphrase} onClick={() => void savePfx()}>
+              {busy ? "Saving…" : "Save .pfx"}
+            </Button>
+            <Button type="button" variant="ghost" size="xs" className="shrink-0" disabled={busy} onClick={() => setPassphrase(null)}>
+              Cancel
+            </Button>
+          </div>
+          {pfxError && <FailureAlert title="Could not build the .pfx" error={pfxError} />}
+        </div>
+      )}
     </div>
   );
 }
