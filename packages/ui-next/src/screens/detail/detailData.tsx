@@ -36,7 +36,7 @@ import { JobDetailsBody } from "./JobBody";
 import { NodeDetailsBody } from "./NodeBody";
 import { PodContainersBody, PodContainersTable, PodDetailsBody, podFacts } from "./PodBody";
 import { AnnotationsSection, LabelsSection } from "./sections";
-import { SecretAnnotationsSection, SecretDetailsBody } from "./SecretBody";
+import { SecretAnnotationsSection, SecretDetailsBody, useSecretReadAgain } from "./SecretBody";
 import { ServiceDetailsBody } from "./ServiceBody";
 import { useDeployRevisions, WorkloadDetailsBody, workloadFacts, type RevisionsState } from "./WorkloadBody";
 import type { DetailFact, FactsFor } from "./facts";
@@ -570,6 +570,17 @@ export function useDetailPaneState({
     const result = await getManifest(context, kind, namespace, name, undefined, crd);
     return result.yaml === undefined ? { error: result.error } : { data: { yaml: result.yaml } };
   });
+  // A Secret read again after an inline save (#1128) must not leave this pane
+  // on the manifest from before it. Called for every kind; only a Secret
+  // ever moves it.
+  const readAgainCount = useSecretReadAgain(context, namespace ?? "", name);
+  const seenReadAgain = useRef(readAgainCount);
+  const reloadYaml = yamlState.reload;
+  useEffect(() => {
+    if (seenReadAgain.current === readAgainCount) return;
+    seenReadAgain.current = readAgainCount;
+    reloadYaml?.();
+  }, [readAgainCount, reloadYaml]);
   const eventsState = useLoad<{ events: EventSummary[]; truncated?: boolean }>(
     openedPanes.has(PANE_EVENTS),
     target,

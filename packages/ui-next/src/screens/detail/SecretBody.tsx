@@ -639,6 +639,35 @@ function readAgain(key: string): void {
   for (const listener of attemptListeners) listener();
 }
 
+/**
+ * How many times this Secret has been asked for again — after an inline save,
+ * or a Retry. The YAML pane reads the same Secret on its own and reloads when
+ * this moves, or it would go on showing the value as it was before the save.
+ */
+export function useSecretReadAgain(context: string, namespace: string, name: string): number {
+  const key = JSON.stringify([context, namespace, name]);
+  return useSyncExternalStore(subscribeAttempts, () => attempts.get(key) ?? 0);
+}
+
+type SecretRead = Awaited<ReturnType<typeof getSecret>>;
+/**
+ * The newest answer for each Secret that some surface has on screen, so a
+ * surface that stays mounted adopts a read another one made later: the
+ * header's Download menu outlives the Overview, which reads again each time
+ * it is opened, and a certificate rotated in between must not be the old one
+ * in the file. Held only while a surface for that Secret is mounted, so no
+ * value outlives the screen that showed it.
+ */
+let readSeq = 0;
+const newest = new Map<string, { read: SecretRead; seq: number }>();
+const holders = new Map<string, number>();
+function publishRead(key: string, read: SecretRead): number {
+  const seq = ++readSeq;
+  if (holders.has(key)) newest.set(key, { read, seq });
+  for (const listener of attemptListeners) listener();
+  return seq;
+}
+
 function useSecretData(
   context: string,
   namespace: string,
@@ -646,25 +675,39 @@ function useSecretData(
   redacted: Record<string, string>,
   blankedAnnotations: Record<string, string> = {},
 ): SecretDataState {
-  const [fetched, setFetched] = useState<Awaited<ReturnType<typeof getSecret>> | null>(null);
+  const [own, setOwn] = useState<{ read: SecretRead; seq: number } | null>(null);
   const key = JSON.stringify([context, namespace, name]);
   const attempt = useSyncExternalStore(subscribeAttempts, () => attempts.get(key) ?? 0);
+  const shared = useSyncExternalStore(subscribeAttempts, () => newest.get(key));
   useEffect(() => {
-    setFetched(null);
+    holders.set(key, (holders.get(key) ?? 0) + 1);
+    return () => {
+      const left = (holders.get(key) ?? 1) - 1;
+      if (left > 0) holders.set(key, left);
+      else {
+        holders.delete(key);
+        newest.delete(key);
+      }
+    };
+  }, [key]);
+  useEffect(() => {
+    setOwn(null);
     if (!context) return;
     let active = true;
-    readSecret(context, namespace, name).then(
-      (r) => {
-        if (active) setFetched(r);
-      },
-      (e: unknown) => {
-        if (active) setFetched({ error: e instanceof Error ? e.message : String(e) });
-      },
+    const settle = (read: SecretRead) => {
+      const seq = publishRead(key, read);
+      if (active) setOwn({ read, seq });
+    };
+    readSecret(context, namespace, name).then(settle, (e: unknown) =>
+      settle({ error: e instanceof Error ? e.message : String(e) }),
     );
     return () => {
       active = false;
     };
-  }, [context, namespace, name, attempt]);
+  }, [context, namespace, name, key, attempt]);
+  // This surface's own read until it has one; after that, whichever read of
+  // this Secret is newest, its own or one another surface made since.
+  const fetched = own === null ? null : shared && shared.seq > own.seq ? shared.read : own.read;
 
   const blanked = { data: redacted, annotations: blankedAnnotations };
   if (!context) return { status: "ready", ...blanked };
