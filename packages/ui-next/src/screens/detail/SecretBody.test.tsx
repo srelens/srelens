@@ -10,7 +10,10 @@ import type { K8sObject, PodMetric, PodSummary } from "@srelens/core";
 // only so the composition test can render `GenericBody` without a live
 // cluster call escaping the mock boundary. `importOriginal` keeps every
 // formatter (`decodeBase64`, `dockerRegistries`, `formatBytes`, ...) intact.
-const { getSecret, podsForSelector, podMetrics } = vi.hoisted(() => ({
+const { getSecret, podsForSelector, podMetrics, updateConfigData, saveOrDownload, buildPkcs12 } = vi.hoisted(() => ({
+  buildPkcs12: vi.fn(async (..._args: unknown[]): Promise<Uint8Array> => new Uint8Array([0x30, 0x82])),
+  updateConfigData: vi.fn(async (..._args: unknown[]): Promise<{ ok?: boolean; error?: string }> => ({ ok: true })),
+  saveOrDownload: vi.fn(async (_filename: string, _content: string | Uint8Array): Promise<void> => {}),
   getSecret: vi.fn(async (): Promise<{ data?: Record<string, string>; annotations?: Record<string, string>; yaml?: string; error?: string }> => ({ data: undefined })),
   podsForSelector: vi.fn(async (): Promise<{ pods?: PodSummary[]; error?: string }> => ({ pods: [] })),
   podMetrics: vi.fn(async (): Promise<{ metrics?: PodMetric[]; error?: string }> => ({ metrics: [] })),
@@ -21,11 +24,21 @@ vi.mock("@srelens/core", async (importOriginal) => ({
   getSecret,
   podsForSelector,
   podMetrics,
+  updateConfigData,
+  buildPkcs12,
+}));
+
+vi.mock("../../lib/saveOrDownload", () => ({ saveOrDownload }));
+
+// "prod" is the one protected cluster in these tests (#101).
+vi.mock("../../lib/protection", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/protection")>()),
+  useProtection: (name: string | null | undefined) => (name === "prod" ? { name: "prod", workspace: "Default" } : null),
 }));
 
 import { GenericBody } from "./GenericBody";
 import { detailFacts } from "./detailData";
-import { SecretAnnotationsSection, SecretDetailsBody } from "./SecretBody";
+import { SecretAnnotationsSection, SecretDetailsBody, SecretDownloadMenu } from "./SecretBody";
 
 // Obviously-fake fixture text — never anything that reads as a real
 // credential, per the task's secrecy ruling.
@@ -544,5 +557,221 @@ describe("a shown value", () => {
     expect(value.className).toContain("text-ink");
     expect(value.className).toContain("text-[0.75rem]");
     expect(value.className).not.toContain("text-muted");
+  });
+});
+
+describe("editing a revealed value in place (#1128)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getSecret.mockResolvedValue({ data: { token: FIXTURE_B64 } });
+    updateConfigData.mockResolvedValue({ ok: true });
+  });
+
+  async function openEditor(): Promise<HTMLTextAreaElement> {
+    await userEvent.click(await revealable());
+    await userEvent.click(screen.getByRole("button", { name: "Edit token" }));
+    return screen.getByRole("textbox", { name: "Value for token" }) as HTMLTextAreaElement;
+  }
+
+  it("offers Edit only while a value is revealed", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    const reveal = await revealable();
+    expect(screen.queryByRole("button", { name: "Edit token" })).toBeNull();
+    await userEvent.click(reveal);
+    expect(screen.getByRole("button", { name: "Edit token" })).toBeDefined();
+  });
+
+  it("saves the edited plaintext for that key alone, then reads the values again", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    const box = await openEditor();
+    expect(box.value).toBe(FIXTURE_VALUE);
+    await userEvent.clear(box);
+    await userEvent.type(box, "edited-fixture");
+    const reads = getSecret.mock.calls.length;
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(updateConfigData).toHaveBeenCalledWith("ctx", "Secret", "default", "s-1", { token: "edited-fixture" });
+    await waitFor(() => expect(getSecret.mock.calls.length).toBeGreaterThan(reads));
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Value for token" })).toBeNull());
+  });
+
+  it("keeps the editor open with the cluster's reason when the save is refused", async () => {
+    updateConfigData.mockResolvedValue({ error: 'secrets "s-1" is forbidden' });
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    await userEvent.type(await openEditor(), "x");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByText(/forbidden/)).toBeDefined());
+    expect(screen.getByRole("textbox", { name: "Value for token" })).toBeDefined();
+  });
+
+  it("discards the edit on Cancel without writing", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    await userEvent.type(await openEditor(), "x");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(updateConfigData).not.toHaveBeenCalled();
+    expect(screen.getByText(FIXTURE_VALUE)).toBeDefined();
+  });
+
+  it("keeps a leading byte-order mark, so an unchanged save writes the same bytes back", async () => {
+    getSecret.mockResolvedValue({ data: { token: btoa("\xEF\xBB\xBFfixture") } });
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    await openEditor();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(updateConfigData).toHaveBeenCalledWith("ctx", "Secret", "default", "s-1", { token: "\uFEFFfixture" });
+  });
+
+  it("asks for the cluster name before saving on a protected cluster", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="prod" />);
+    await userEvent.type(await openEditor(), "x");
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    await userEvent.type(screen.getByRole("textbox", { name: "Type prod to confirm" }), "prod");
+    expect(save.disabled).toBe(false);
+    await userEvent.click(save);
+    expect(updateConfigData).toHaveBeenCalledWith("prod", "Secret", "default", "s-1", { token: FIXTURE_VALUE + "x" });
+  });
+
+  it("does not offer Edit for a value that is not plain text, which a text save would corrupt", async () => {
+    getSecret.mockResolvedValue({ data: { blob: btoa("\xff\xfe\x00\x81") } });
+    render(<SecretDetailsBody object={secret({ blob: "" })} context="ctx" />);
+    await userEvent.click(await revealable());
+    expect(screen.queryByRole("button", { name: "Edit blob" })).toBeNull();
+  });
+
+  it("does not offer Edit for a value with carriage returns, which a textarea would rewrite", async () => {
+    getSecret.mockResolvedValue({ data: { blob: btoa("line-1\r\nline-2") } });
+    render(<SecretDetailsBody object={secret({ blob: "" })} context="ctx" />);
+    await userEvent.click(await revealable());
+    expect(screen.queryByRole("button", { name: "Edit blob" })).toBeNull();
+  });
+
+  it("does not offer Edit on an immutable Secret", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" }, { immutable: true })} context="ctx" />);
+    await userEvent.click(await revealable());
+    expect(screen.queryByRole("button", { name: "Edit token" })).toBeNull();
+  });
+});
+
+describe("downloading a TLS Secret's certificate (#1128)", () => {
+  const DER = "fixture-der-bytes-not-a-certificate";
+  const CRT = `-----BEGIN CERTIFICATE-----\n${btoa(DER)}\n-----END CERTIFICATE-----\n`;
+  const KEY = "-----BEGIN PRIVATE KEY-----\nFAKE-NOT-A-REAL-KEY\n-----END PRIVATE KEY-----\n";
+  const tls = () => secret({ "tls.crt": "", "tls.key": "" }, { type: "kubernetes.io/tls" });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getSecret.mockResolvedValue({ data: { "tls.crt": btoa(CRT), "tls.key": btoa(KEY) } });
+  });
+
+  /** Open the header's Download menu, then pick one of its formats. */
+  async function download(name: string): Promise<void> {
+    const trigger = await screen.findByRole("button", { name: "Download" });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    await userEvent.click(trigger);
+    await userEvent.click(await screen.findByRole("button", { name }));
+  }
+
+  it("saves the certificate chain as .crt", async () => {
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    await download("Download certificate (.crt)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.crt", CRT);
+  });
+
+  it("saves the private key as .key", async () => {
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    await download("Download private key (.key)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.key", KEY);
+  });
+
+  it("saves certificate and key together as one .pem bundle", async () => {
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    await download("Download bundle (.pem)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.pem", CRT + KEY);
+  });
+
+  it("saves the leaf certificate as binary DER", async () => {
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    await download("Download certificate (.der)");
+    const [filename, bytes] = saveOrDownload.mock.calls[0]!;
+    expect(filename).toBe("s-1.der");
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(new TextDecoder().decode(bytes as Uint8Array)).toBe(DER);
+  });
+
+  it("asks for a passphrase, then saves the chain and key as one .pfx", async () => {
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    await download("Download certificate and key (.pfx)");
+    const save = screen.getByRole("button", { name: "Save .pfx" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    const field = screen.getByLabelText("Passphrase for the .pfx") as HTMLInputElement;
+    // Typed, not shown.
+    expect(field.type).toBe("password");
+    await userEvent.type(field, "fixture-pass");
+    await userEvent.click(save);
+    expect(buildPkcs12).toHaveBeenCalledWith(CRT, KEY, "fixture-pass");
+    await waitFor(() => expect(saveOrDownload).toHaveBeenCalledWith("s-1.pfx", new Uint8Array([0x30, 0x82])));
+    await waitFor(() => expect(screen.queryByLabelText("Passphrase for the .pfx")).toBeNull());
+  });
+
+  it("says why when the .pfx cannot be built, and saves nothing", async () => {
+    buildPkcs12.mockRejectedValueOnce(new Error("The private key is encrypted, so it cannot be packed into a .pfx"));
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    await download("Download certificate and key (.pfx)");
+    await userEvent.type(screen.getByLabelText("Passphrase for the .pfx"), "fixture-pass");
+    await userEvent.click(screen.getByRole("button", { name: "Save .pfx" }));
+    await waitFor(() => expect(screen.getByText(/private key is encrypted/)).toBeDefined());
+    expect(saveOrDownload).not.toHaveBeenCalled();
+  });
+
+  it("says why when a download could not be saved", async () => {
+    saveOrDownload.mockRejectedValueOnce(new Error("disk full"));
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    await download("Download certificate (.crt)");
+    await waitFor(() => expect(screen.getByText(/disk full/)).toBeDefined());
+  });
+
+  it("lets no superseded read, landing late, take the place of a newer one", async () => {
+    const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${btoa(body)}\n-----END CERTIFICATE-----\n`;
+    const answer = (body: string) => ({ data: { "tls.crt": btoa(pem(body)) } });
+    getSecret.mockResolvedValue(answer("first"));
+    const view = (overview: boolean) => (
+      <>
+        <SecretDownloadMenu object={tls()} context="ctx" />
+        {overview && <SecretDetailsBody object={tls()} context="ctx" />}
+      </>
+    );
+    const { rerender } = render(view(false));
+    const trigger = await screen.findByRole("button", { name: "Download" });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    // Overview opens and its read hangs; it is closed and opened again, and
+    // the second read answers first, with the rotated certificate.
+    let late!: (r: ReturnType<typeof answer>) => void;
+    getSecret.mockImplementationOnce(() => new Promise((resolve) => (late = resolve)));
+    rerender(view(true));
+    await waitFor(() => expect(getSecret).toHaveBeenCalledTimes(2));
+    rerender(view(false));
+    getSecret.mockResolvedValueOnce(answer("rotated"));
+    rerender(view(true));
+    await waitFor(() => expect(getSecret).toHaveBeenCalledTimes(3));
+    late(answer("stale"));
+    await new Promise((r) => setTimeout(r, 0));
+    await download("Download certificate (.crt)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.crt", pem("rotated"));
+  });
+
+  it("keeps the menu shut while the values are not on hand", () => {
+    getSecret.mockImplementation(() => new Promise(() => {}));
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    expect(screen.getByRole("button", { name: "Download" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("draws no Download for a Secret that is not TLS", () => {
+    const { container } = render(<SecretDownloadMenu object={secret({ token: "" })} context="ctx" />);
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("moves the formats off the Overview body and into the header menu", async () => {
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await screen.findByText("PKCS#8");
+    expect(screen.queryByRole("button", { name: /^Download/ })).toBeNull();
   });
 });
