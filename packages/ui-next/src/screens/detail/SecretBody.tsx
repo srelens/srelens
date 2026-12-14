@@ -16,8 +16,9 @@ import {
   type DockerRegistryRow,
   type K8sObject,
 } from "@srelens/core";
-import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Table, TextArea, TextInput, type Column } from "@srelens/ui-kit";
+import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Popover, Table, TextArea, TextInput, type Column } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
+import { Icons } from "../../lib/icons";
 import { useProtectedConfirm } from "../../lib/protectedConfirm";
 import { saveOrDownload } from "../../lib/saveOrDownload";
 import { Section } from "./Section";
@@ -294,7 +295,7 @@ function SecretDataSection({ state, save, cluster }: { state: SecretDataState; s
  * None of these facts come from the private key. The raw `tls.crt`/`tls.key`
  * bytes are shown beneath, in `SecretDataSection`, like any other key.
  */
-function TlsSection({ state, name }: { state: SecretDataState; name: string }) {
+function TlsSection({ state }: { state: SecretDataState }) {
   const { data } = state;
   // Every fact below this line comes from the VALUES, so none of it may be
   // stated when the values are not on hand — see {@link SecretDataState}. The
@@ -345,9 +346,6 @@ function TlsSection({ state, name }: { state: SecretDataState; name: string }) {
           {leaf && leaf.sans.length > 0 && <KV k="DNS / IP names" v={<StringList items={leaf.sans} />} />}
           {data["tls.crt"] && <KV k="Certificate data" v={formatBytes(decodedByteLength(data["tls.crt"]))} />}
           {data["tls.key"] && <KV k="Private key data" v={formatBytes(decodedByteLength(data["tls.key"]))} />}
-          {(certificate || privateKey) && (
-            <KV k="Download" v={<TlsDownloads name={name} certificate={certificate} privateKey={privateKey} />} />
-          )}
           {certificates === null && count > 0 && <LoadingState compact label="Reading certificates" />}
           {certificates && certificates.length > 0 && (
             <Table columns={CERTIFICATE_COLUMNS} data={certificates} getRowKey={(row) => row.key} />
@@ -365,18 +363,66 @@ function TlsSection({ state, name }: { state: SecretDataState; name: string }) {
 }
 
 /**
- * The TLS material as files (#1128): the chain and the key as PEM, both in one
- * bundle, the leaf certificate as binary DER, and chain plus key as a
- * passphrase-sealed PKCS#12 (.pfx). Drawn only once the values are on hand,
- * like every other fact in {@link TlsSection}.
+ * A TLS Secret's Download menu, in the screen's header beside Edit and Delete
+ * (#1128): the chain and the key as PEM, both in one bundle, the leaf
+ * certificate as binary DER, and chain plus key as a passphrase-sealed PKCS#12
+ * (.pfx). Draws nothing for any other Secret.
+ *
+ * It reads the values itself, through the same `useSecretData` the Overview
+ * body uses; the two mount together, so the audit trail still records one
+ * `k8s.getSecret`. The trigger stays disabled until the values are on hand,
+ * as every fact in {@link TlsSection} is withheld until then.
  */
-function TlsDownloads({ name, certificate, privateKey }: { name: string; certificate: string; privateKey: string }) {
+export function SecretDownloadMenu({ object, context }: { object: K8sObject; context: string }) {
+  if (str(object.type) !== "kubernetes.io/tls") return null;
+  return <TlsDownloadMenu object={object} context={context} />;
+}
+
+function TlsDownloadMenu({ object, context }: { object: K8sObject; context: string }) {
+  const meta = object.metadata ?? {};
+  const name = str(meta.name);
+  const state = useSecretData(context, str(meta.namespace), name, (object.data ?? {}) as Record<string, string>);
+  const certificate = decodeBase64(str(state.data["tls.crt"]));
+  const privateKey = decodeBase64(str(state.data["tls.key"]));
+  const ready = hasValues(state) && !!(certificate || privateKey);
+  const DownloadIcon = Icons.download;
+  return (
+    <Popover
+      label="Download"
+      align="end"
+      disabled={!ready}
+      className="min-w-[15rem] p-[2px]"
+      trigger={
+        <span className="btn" data-variant="secondary" data-size="sm" aria-disabled={!ready || undefined}>
+          <DownloadIcon size={12} aria-hidden="true" />
+          Download
+        </span>
+      }
+    >
+      {(close) => <TlsDownloads name={name} certificate={certificate} privateKey={privateKey} onSaved={close} />}
+    </Popover>
+  );
+}
+
+/** The menu's rows, and the .pfx passphrase they open in place. */
+function TlsDownloads({
+  name,
+  certificate,
+  privateKey,
+  onSaved,
+}: {
+  name: string;
+  certificate: string;
+  privateKey: string;
+  onSaved: () => void;
+}) {
   const leaf = certificate && leafDer(certificate);
-  const files: [label: string, filename: string, content: string | Uint8Array][] = [];
-  if (certificate) files.push(["Download certificate (.crt)", `${name}.crt`, certificate]);
-  if (privateKey) files.push(["Download private key (.key)", `${name}.key`, privateKey]);
-  if (certificate && privateKey) files.push(["Download bundle (.pem)", `${name}.pem`, pemJoin(certificate, privateKey)]);
-  if (leaf) files.push(["Download certificate (.der)", `${name}.der`, leaf]);
+  const files: [label: string, text: string, filename: string, content: string | Uint8Array][] = [];
+  if (certificate) files.push(["Download certificate (.crt)", "Certificate", `${name}.crt`, certificate]);
+  if (privateKey) files.push(["Download private key (.key)", "Private key", `${name}.key`, privateKey]);
+  if (certificate && privateKey)
+    files.push(["Download bundle (.pem)", "Certificate and key", `${name}.pem`, pemJoin(certificate, privateKey)]);
+  if (leaf) files.push(["Download certificate (.der)", "Certificate, binary", `${name}.der`, leaf]);
   // The .pfx asks for its passphrase first: `null` while not asking.
   const [passphrase, setPassphrase] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -389,64 +435,72 @@ function TlsDownloads({ name, certificate, privateKey }: { name: string; certifi
     setError("");
     try {
       await saveOrDownload(filename, await content());
-      return true;
+      onSaved();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function savePfx() {
-    if (!passphrase) return;
-    if (await save(`${name}.pfx`, () => buildPkcs12(certificate, privateKey, passphrase))) setPassphrase(null);
-  }
-
+  const row = "ns-row flex items-center justify-between gap-4 rounded-[5px] disabled:cursor-not-allowed disabled:opacity-50";
+  const ext = (filename: string) => (
+    <span className="font-mono text-[0.75rem] text-muted">{filename.slice(filename.lastIndexOf("."))}</span>
+  );
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap gap-1">
-        {files.map(([label, filename, content]) => (
-          <Button key={filename} type="button" variant="ghost" size="xs" aria-label={label} disabled={busy} onClick={() => void save(filename, async () => content)}>
-            {filename.slice(filename.lastIndexOf("."))}
-          </Button>
-        ))}
-        {certificate && privateKey && (
+    <div className="flex flex-col">
+      {files.map(([label, text, filename, content]) => (
+        <button key={filename} type="button" className={row} aria-label={label} disabled={busy} onClick={() => void save(filename, async () => content)}>
+          {text}
+          {ext(filename)}
+        </button>
+      ))}
+      {certificate && privateKey && (
+        <button
+          type="button"
+          className={row}
+          aria-label="Download certificate and key (.pfx)"
+          aria-expanded={passphrase !== null}
+          disabled={busy}
+          onClick={() => setPassphrase((p) => (p === null ? "" : null))}
+        >
+          PKCS#12, with a passphrase
+          {ext(`${name}.pfx`)}
+        </button>
+      )}
+      {passphrase !== null && (
+        <div className="flex items-center gap-2 px-2 py-1.5">
+          <TextInput
+            type="password"
+            aria-label="Passphrase for the .pfx"
+            placeholder="Passphrase"
+            autoComplete="new-password"
+            autoFocus
+            value={passphrase}
+            onValueChange={setPassphrase}
+            onEnter={() => {
+              if (passphrase) void save(`${name}.pfx`, () => buildPkcs12(certificate, privateKey, passphrase));
+            }}
+            onEscape={() => setPassphrase(null)}
+            disabled={busy}
+          />
           <Button
             type="button"
-            variant="ghost"
+            variant="primary"
             size="xs"
-            aria-label="Download certificate and key (.pfx)"
-            onClick={() => setPassphrase((p) => (p === null ? "" : null))}
+            className="shrink-0"
+            disabled={busy || !passphrase}
+            onClick={() => void save(`${name}.pfx`, () => buildPkcs12(certificate, privateKey, passphrase))}
           >
-            .pfx
+            {busy ? "Saving…" : "Save .pfx"}
           </Button>
-        )}
-      </div>
-      {passphrase !== null && (
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center gap-2">
-            <TextInput
-              type="password"
-              aria-label="Passphrase for the .pfx"
-              placeholder="Passphrase for the .pfx"
-              autoComplete="new-password"
-              value={passphrase}
-              onValueChange={setPassphrase}
-              onEnter={() => void savePfx()}
-              onEscape={() => setPassphrase(null)}
-              disabled={busy}
-            />
-            <Button type="button" variant="primary" size="xs" className="shrink-0" disabled={busy || !passphrase} onClick={() => void savePfx()}>
-              {busy ? "Saving…" : "Save .pfx"}
-            </Button>
-            <Button type="button" variant="ghost" size="xs" className="shrink-0" disabled={busy} onClick={() => setPassphrase(null)}>
-              Cancel
-            </Button>
-          </div>
         </div>
       )}
-      {error && <FailureAlert title="Could not save the file" error={error} />}
+      {error && (
+        <div className="px-2 py-1.5">
+          <FailureAlert title="Could not save the file" error={error} />
+        </div>
+      )}
     </div>
   );
 }
@@ -698,7 +752,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
     return (
       <>
         {refusal}
-        <TlsSection state={state} name={name} />
+        <TlsSection state={state} />
         <SecretDataSection state={state} save={save} cluster={context} />
       </>
     );

@@ -38,7 +38,7 @@ vi.mock("../../lib/protection", async (importOriginal) => ({
 
 import { GenericBody } from "./GenericBody";
 import { detailFacts } from "./detailData";
-import { SecretAnnotationsSection, SecretDetailsBody } from "./SecretBody";
+import { SecretAnnotationsSection, SecretDetailsBody, SecretDownloadMenu } from "./SecretBody";
 
 // Obviously-fake fixture text — never anything that reads as a real
 // credential, per the task's secrecy ruling.
@@ -655,30 +655,34 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
     getSecret.mockResolvedValue({ data: { "tls.crt": btoa(CRT), "tls.key": btoa(KEY) } });
   });
 
+  /** Open the header's Download menu, then pick one of its formats. */
   async function download(name: string): Promise<void> {
+    const trigger = await screen.findByRole("button", { name: "Download" });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    await userEvent.click(trigger);
     await userEvent.click(await screen.findByRole("button", { name }));
   }
 
   it("saves the certificate chain as .crt", async () => {
-    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
     await download("Download certificate (.crt)");
     expect(saveOrDownload).toHaveBeenCalledWith("s-1.crt", CRT);
   });
 
   it("saves the private key as .key", async () => {
-    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
     await download("Download private key (.key)");
     expect(saveOrDownload).toHaveBeenCalledWith("s-1.key", KEY);
   });
 
   it("saves certificate and key together as one .pem bundle", async () => {
-    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
     await download("Download bundle (.pem)");
     expect(saveOrDownload).toHaveBeenCalledWith("s-1.pem", CRT + KEY);
   });
 
   it("saves the leaf certificate as binary DER", async () => {
-    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
     await download("Download certificate (.der)");
     const [filename, bytes] = saveOrDownload.mock.calls[0]!;
     expect(filename).toBe("s-1.der");
@@ -687,7 +691,7 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
   });
 
   it("asks for a passphrase, then saves the chain and key as one .pfx", async () => {
-    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
     await download("Download certificate and key (.pfx)");
     const save = screen.getByRole("button", { name: "Save .pfx" }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);
@@ -703,7 +707,7 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
 
   it("says why when the .pfx cannot be built, and saves nothing", async () => {
     buildPkcs12.mockRejectedValueOnce(new Error("The private key is encrypted, so it cannot be packed into a .pfx"));
-    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
     await download("Download certificate and key (.pfx)");
     await userEvent.type(screen.getByLabelText("Passphrase for the .pfx"), "fixture-pass");
     await userEvent.click(screen.getByRole("button", { name: "Save .pfx" }));
@@ -713,14 +717,25 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
 
   it("says why when a download could not be saved", async () => {
     saveOrDownload.mockRejectedValueOnce(new Error("disk full"));
-    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
     await download("Download certificate (.crt)");
     await waitFor(() => expect(screen.getByText(/disk full/)).toBeDefined());
   });
 
-  it("offers no download while the values are not on hand", () => {
+  it("keeps the menu shut while the values are not on hand", () => {
     getSecret.mockImplementation(() => new Promise(() => {}));
+    render(<SecretDownloadMenu object={tls()} context="ctx" />);
+    expect(screen.getByRole("button", { name: "Download" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("draws no Download for a Secret that is not TLS", () => {
+    const { container } = render(<SecretDownloadMenu object={secret({ token: "" })} context="ctx" />);
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("moves the formats off the Overview body and into the header menu", async () => {
     render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await screen.findByText("PKCS#8");
     expect(screen.queryByRole("button", { name: /^Download/ })).toBeNull();
   });
 });

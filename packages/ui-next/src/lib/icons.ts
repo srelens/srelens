@@ -10,6 +10,7 @@ import {
   Circle,
   Clock3,
   Compass,
+  Download,
   Copy,
   Cpu,
   Database,
@@ -211,6 +212,7 @@ export const Icons = {
   // The application log screen's own actions.
   refresh: RefreshCw,
   copy: Copy,
+  download: Download,
   reveal: FolderOpen,
 
   // The row menu's write actions, shared by every kind that offers them.

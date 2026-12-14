@@ -201,6 +201,21 @@ describe("ResourceTabView — the full tab the design draws", () => {
     expect(podMetrics).not.toHaveBeenCalled();
   });
 
+  it("puts a TLS Secret's Download menu in the header, beside its other actions (#1128)", async () => {
+    getObject.mockResolvedValue({
+      object: { kind: "Secret", apiVersion: "v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" }, data: { "tls.crt": "", "tls.key": "" } },
+    });
+    render_(<ResourceTabView context="prod-eu" kind="Secret" namespace="default" name="web-tls" />);
+    expect(await screen.findByRole("button", { name: "Download" })).toBeDefined();
+  });
+
+  it("draws no Download for a kind that has nothing to download", async () => {
+    getObject.mockResolvedValue({ object: CONFIGMAP });
+    render_(<ResourceTabView context="prod-eu" kind="ConfigMap" namespace="default" name="cm-1" />);
+    await screen.findByRole("heading", { level: 1, name: "cm-1" });
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  });
+
   describe("the breadcrumb header", () => {
     it("heads the page with the name, then cluster / namespace / kind", async () => {
       await openPod();
