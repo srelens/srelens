@@ -49,7 +49,7 @@ use bridge::{invoke_capability, AppAudit, AppRegistry};
 use bundle_cmd::{bundle_export, bundle_import, bundle_pick_file, bundle_preview};
 use exec::{exec_close, exec_input, exec_resize, start_pod_exec};
 use external::open_external;
-use files::{pick_kubeconfig_files, save_pasted_kubeconfig, save_text_file};
+use files::{pick_kubeconfig_files, save_bytes_file, save_pasted_kubeconfig, save_text_file};
 use forward::{list_forwards, start_port_forward, stop_port_forward};
 use helm::{helm_op_close, start_helm_op};
 use logs::{export_log_spool, quit as quit_logs, read_log_spool, start_log_stream, stop_log_stream};
@@ -561,6 +561,7 @@ pub fn run() {
             read_log_spool,
             export_log_spool,
             save_text_file,
+            save_bytes_file,
             open_external,
             pick_kubeconfig_files,
             save_pasted_kubeconfig,

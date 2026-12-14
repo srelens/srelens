@@ -10,7 +10,9 @@ import type { K8sObject, PodMetric, PodSummary } from "@srelens/core";
 // only so the composition test can render `GenericBody` without a live
 // cluster call escaping the mock boundary. `importOriginal` keeps every
 // formatter (`decodeBase64`, `dockerRegistries`, `formatBytes`, ...) intact.
-const { getSecret, podsForSelector, podMetrics } = vi.hoisted(() => ({
+const { getSecret, podsForSelector, podMetrics, updateConfigData, saveOrDownload } = vi.hoisted(() => ({
+  updateConfigData: vi.fn(async (..._args: unknown[]): Promise<{ ok?: boolean; error?: string }> => ({ ok: true })),
+  saveOrDownload: vi.fn(async (_filename: string, _content: string | Uint8Array): Promise<void> => {}),
   getSecret: vi.fn(async (): Promise<{ data?: Record<string, string>; annotations?: Record<string, string>; yaml?: string; error?: string }> => ({ data: undefined })),
   podsForSelector: vi.fn(async (): Promise<{ pods?: PodSummary[]; error?: string }> => ({ pods: [] })),
   podMetrics: vi.fn(async (): Promise<{ metrics?: PodMetric[]; error?: string }> => ({ metrics: [] })),
@@ -21,7 +23,10 @@ vi.mock("@srelens/core", async (importOriginal) => ({
   getSecret,
   podsForSelector,
   podMetrics,
+  updateConfigData,
 }));
+
+vi.mock("../../lib/saveOrDownload", () => ({ saveOrDownload }));
 
 import { GenericBody } from "./GenericBody";
 import { detailFacts } from "./detailData";
@@ -544,5 +549,119 @@ describe("a shown value", () => {
     expect(value.className).toContain("text-ink");
     expect(value.className).toContain("text-[0.75rem]");
     expect(value.className).not.toContain("text-muted");
+  });
+});
+
+describe("editing a revealed value in place (#1128)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getSecret.mockResolvedValue({ data: { token: FIXTURE_B64 } });
+    updateConfigData.mockResolvedValue({ ok: true });
+  });
+
+  async function openEditor(): Promise<HTMLTextAreaElement> {
+    await userEvent.click(await revealable());
+    await userEvent.click(screen.getByRole("button", { name: "Edit token" }));
+    return screen.getByRole("textbox", { name: "Value for token" }) as HTMLTextAreaElement;
+  }
+
+  it("offers Edit only while a value is revealed", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    const reveal = await revealable();
+    expect(screen.queryByRole("button", { name: "Edit token" })).toBeNull();
+    await userEvent.click(reveal);
+    expect(screen.getByRole("button", { name: "Edit token" })).toBeDefined();
+  });
+
+  it("saves the edited plaintext for that key alone, then reads the values again", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    const box = await openEditor();
+    expect(box.value).toBe(FIXTURE_VALUE);
+    await userEvent.clear(box);
+    await userEvent.type(box, "edited-fixture");
+    const reads = getSecret.mock.calls.length;
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(updateConfigData).toHaveBeenCalledWith("ctx", "Secret", "default", "s-1", { token: "edited-fixture" });
+    await waitFor(() => expect(getSecret.mock.calls.length).toBeGreaterThan(reads));
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Value for token" })).toBeNull());
+  });
+
+  it("keeps the editor open with the cluster's reason when the save is refused", async () => {
+    updateConfigData.mockResolvedValue({ error: 'secrets "s-1" is forbidden' });
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    await userEvent.type(await openEditor(), "x");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByText(/forbidden/)).toBeDefined());
+    expect(screen.getByRole("textbox", { name: "Value for token" })).toBeDefined();
+  });
+
+  it("discards the edit on Cancel without writing", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" })} context="ctx" />);
+    await userEvent.type(await openEditor(), "x");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(updateConfigData).not.toHaveBeenCalled();
+    expect(screen.getByText(FIXTURE_VALUE)).toBeDefined();
+  });
+
+  it("does not offer Edit for a value that is not plain text, which a text save would corrupt", async () => {
+    getSecret.mockResolvedValue({ data: { blob: btoa("\xff\xfe\x00\x81") } });
+    render(<SecretDetailsBody object={secret({ blob: "" })} context="ctx" />);
+    await userEvent.click(await revealable());
+    expect(screen.queryByRole("button", { name: "Edit blob" })).toBeNull();
+  });
+
+  it("does not offer Edit on an immutable Secret", async () => {
+    render(<SecretDetailsBody object={secret({ token: "" }, { immutable: true })} context="ctx" />);
+    await userEvent.click(await revealable());
+    expect(screen.queryByRole("button", { name: "Edit token" })).toBeNull();
+  });
+});
+
+describe("downloading a TLS Secret's certificate (#1128)", () => {
+  const DER = "fixture-der-bytes-not-a-certificate";
+  const CRT = `-----BEGIN CERTIFICATE-----\n${btoa(DER)}\n-----END CERTIFICATE-----\n`;
+  const KEY = "-----BEGIN PRIVATE KEY-----\nFAKE-NOT-A-REAL-KEY\n-----END PRIVATE KEY-----\n";
+  const tls = () => secret({ "tls.crt": "", "tls.key": "" }, { type: "kubernetes.io/tls" });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getSecret.mockResolvedValue({ data: { "tls.crt": btoa(CRT), "tls.key": btoa(KEY) } });
+  });
+
+  async function download(name: string): Promise<void> {
+    await userEvent.click(await screen.findByRole("button", { name }));
+  }
+
+  it("saves the certificate chain as .crt", async () => {
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await download("Download certificate (.crt)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.crt", CRT);
+  });
+
+  it("saves the private key as .key", async () => {
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await download("Download private key (.key)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.key", KEY);
+  });
+
+  it("saves certificate and key together as one .pem bundle", async () => {
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await download("Download bundle (.pem)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.pem", CRT + KEY);
+  });
+
+  it("saves the leaf certificate as binary DER", async () => {
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    await download("Download certificate (.der)");
+    const [filename, bytes] = saveOrDownload.mock.calls[0]!;
+    expect(filename).toBe("s-1.der");
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(new TextDecoder().decode(bytes as Uint8Array)).toBe(DER);
+  });
+
+  it("offers no download while the values are not on hand", () => {
+    getSecret.mockImplementation(() => new Promise(() => {}));
+    render(<SecretDetailsBody object={tls()} context="ctx" />);
+    expect(screen.queryByRole("button", { name: /^Download/ })).toBeNull();
   });
 });

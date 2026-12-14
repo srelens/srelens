@@ -10,12 +10,14 @@ import {
   getSecret,
   plural,
   str,
+  updateConfigData,
   type CertificateRow,
   type DockerRegistryRow,
   type K8sObject,
 } from "@srelens/core";
-import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Table, type Column } from "@srelens/ui-kit";
+import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Table, TextArea, type Column } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
+import { saveOrDownload } from "../../lib/saveOrDownload";
 import { Section } from "./Section";
 import { AnnotationLines, StringList } from "./sections";
 
@@ -122,33 +124,115 @@ const CERTIFICATE_COLUMNS: Column<CertificateRow>[] = [
  * rather than removed: the affordance is what says the value EXISTS and is
  * merely out of reach, and the label beside it says why.
  */
-function SecretEntry({ name, value, state }: { name: string; value: string; state: SecretDataState }) {
+function SecretEntry({
+  name,
+  value,
+  state,
+  save,
+}: {
+  name: string;
+  value: string;
+  state: SecretDataState;
+  save?: SaveValue;
+}) {
   const [revealed, setRevealed] = useState(false);
+  // The draft while editing; `null` when not. Edited in place, over the
+  // revealed value, and only there: Hide drops the draft with the value.
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const available = hasValues(state);
   const shown = available && revealed;
+  const editing = shown && draft !== null;
+  // A value that is not text cannot go back through `stringData` unchanged.
+  const editable = shown && !!save && isPlainText(value);
+
+  function stopEditing() {
+    setDraft(null);
+    setSaveError("");
+  }
+
+  async function commit() {
+    if (draft === null || !save) return;
+    setBusy(true);
+    setSaveError("");
+    const error = await save(name, draft);
+    setBusy(false);
+    if (error) setSaveError(error);
+    else stopEditing();
+  }
+
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
         <span className="font-mono text-[0.75rem] font-medium">{name}</span>
         <div className="flex items-center gap-2">
           {!available && <span className="text-[0.75rem] text-muted">{withheldReason(state)}</span>}
-          {shown && <CopyButton iconOnly label={`Copy ${name}`} text={() => decodeBase64(value)} />}
+          {shown && !editing && <CopyButton iconOnly label={`Copy ${name}`} text={() => decodeBase64(value)} />}
+          {editable && !editing && (
+            <Button type="button" variant="ghost" size="xs" aria-label={`Edit ${name}`} onClick={() => setDraft(decodeBase64(value))}>
+              Edit
+            </Button>
+          )}
           <Button
             type="button"
             variant="ghost"
             size="xs"
-            disabled={!available}
-            onClick={() => setRevealed((r) => !r)}
+            disabled={!available || busy}
+            onClick={() => {
+              setRevealed((r) => !r);
+              stopEditing();
+            }}
           >
             {shown ? "Hide" : "Reveal"}
           </Button>
         </div>
       </div>
-      <pre className="whitespace-pre-wrap break-all font-mono text-[0.75rem] text-ink">
-        {shown ? decodeBase64(value) : "••••••••"}
-      </pre>
+      {editing ? (
+        <div className="flex flex-col gap-2">
+          <TextArea
+            aria-label={`Value for ${name}`}
+            value={draft}
+            onValueChange={setDraft}
+            rows={Math.min(12, Math.max(2, draft.split("\n").length))}
+            disabled={busy}
+          />
+          {saveError && <FailureAlert title={`Could not save ${name}`} error={saveError} />}
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="primary" size="xs" disabled={busy} onClick={() => void commit()}>
+              {busy ? "Saving…" : "Save"}
+            </Button>
+            <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={stopEditing}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <pre className="whitespace-pre-wrap break-all font-mono text-[0.75rem] text-ink">
+          {shown ? decodeBase64(value) : "••••••••"}
+        </pre>
+      )}
     </div>
   );
+}
+
+/** Write one key's new plaintext; resolves to the refusal, or nothing on success. */
+type SaveValue = (key: string, plaintext: string) => Promise<string | undefined>;
+
+/**
+ * Does this base64 value decode to text? `k8s.updateConfigData` writes through
+ * `stringData`, so a value that is not valid UTF-8 (a keystore, a DER blob)
+ * would come back altered. Those stay read-only here; the Edit screen's YAML
+ * is the way to change them.
+ */
+function isPlainText(base64: string): boolean {
+  try {
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -161,7 +245,7 @@ function SecretEntry({ name, value, state }: { name: string; value: string; stat
  * refusal intact — so this section is drawn in full either way, and only the
  * per-key value is withheld.
  */
-function SecretDataSection({ state }: { state: SecretDataState }) {
+function SecretDataSection({ state, save }: { state: SecretDataState; save?: SaveValue }) {
   const keys = Object.keys(state.data);
   return (
     // Remembered as `Data`, not as `Data (3 keys)`: the heading counts what
@@ -173,7 +257,7 @@ function SecretDataSection({ state }: { state: SecretDataState }) {
       ) : (
         <div className="flex flex-col gap-4">
           {keys.map((key) => (
-            <SecretEntry key={key} name={key} value={str(state.data[key])} state={state} />
+            <SecretEntry key={key} name={key} value={str(state.data[key])} state={state} save={save} />
           ))}
         </div>
       )}
@@ -196,7 +280,7 @@ function SecretDataSection({ state }: { state: SecretDataState }) {
  * None of these facts come from the private key. The raw `tls.crt`/`tls.key`
  * bytes are shown beneath, in `SecretDataSection`, like any other key.
  */
-function TlsSection({ state }: { state: SecretDataState }) {
+function TlsSection({ state, name }: { state: SecretDataState; name: string }) {
   const { data } = state;
   // Every fact below this line comes from the VALUES, so none of it may be
   // stated when the values are not on hand — see {@link SecretDataState}. The
@@ -247,6 +331,9 @@ function TlsSection({ state }: { state: SecretDataState }) {
           {leaf && leaf.sans.length > 0 && <KV k="DNS / IP names" v={<StringList items={leaf.sans} />} />}
           {data["tls.crt"] && <KV k="Certificate data" v={formatBytes(decodedByteLength(data["tls.crt"]))} />}
           {data["tls.key"] && <KV k="Private key data" v={formatBytes(decodedByteLength(data["tls.key"]))} />}
+          {(certificate || privateKey) && (
+            <KV k="Download" v={<TlsDownloads name={name} certificate={certificate} privateKey={privateKey} />} />
+          )}
           {certificates === null && count > 0 && <LoadingState compact label="Reading certificates" />}
           {certificates && certificates.length > 0 && (
             <Table columns={CERTIFICATE_COLUMNS} data={certificates} getRowKey={(row) => row.key} />
@@ -261,6 +348,46 @@ function TlsSection({ state }: { state: SecretDataState }) {
       )}
     </Section>
   );
+}
+
+/**
+ * The TLS material as files (#1128): the chain and the key as PEM, both in one
+ * bundle, and the leaf certificate as binary DER. Drawn only once the values
+ * are on hand, like every other fact in {@link TlsSection}. PKCS#12 (.pfx)
+ * would need a passphrase and an encoder this package does not carry.
+ */
+function TlsDownloads({ name, certificate, privateKey }: { name: string; certificate: string; privateKey: string }) {
+  const leaf = certificate && leafDer(certificate);
+  const files: [label: string, filename: string, content: string | Uint8Array][] = [];
+  if (certificate) files.push(["Download certificate (.crt)", `${name}.crt`, certificate]);
+  if (privateKey) files.push(["Download private key (.key)", `${name}.key`, privateKey]);
+  if (certificate && privateKey) files.push(["Download bundle (.pem)", `${name}.pem`, pemJoin(certificate, privateKey)]);
+  if (leaf) files.push(["Download certificate (.der)", `${name}.der`, leaf]);
+  return (
+    <div className="flex flex-wrap gap-1">
+      {files.map(([label, filename, content]) => (
+        <Button key={filename} type="button" variant="ghost" size="xs" aria-label={label} onClick={() => void saveOrDownload(filename, content)}>
+          {filename.slice(filename.lastIndexOf("."))}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+/** Two PEM texts as one file, with the line break PEM needs between them. */
+function pemJoin(a: string, b: string): string {
+  return a.endsWith("\n") ? a + b : `${a}\n${b}`;
+}
+
+/** The first certificate of a PEM chain, as DER bytes; null if there is none to decode. */
+function leafDer(pem: string): Uint8Array | null {
+  const body = /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/.exec(pem)?.[1];
+  if (!body) return null;
+  try {
+    return Uint8Array.from(atob(body.replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+  } catch {
+    return null;
+  }
 }
 
 const DOCKER_COLUMNS: Column<DockerRegistryRow>[] = [
@@ -458,15 +585,29 @@ export function SecretAnnotationsSection({
 /**
  * A Secret's Overview pane — classic's `SecretBody`: dispatches on `type` to
  * TLS material, Docker registries, or a general summary, then always shows
- * the Data section beneath. Editing (`ConfigDataEditor`'s Save/Copy) is not
- * wired here — ui-next's Overview panes are read-only, the same call every
- * other body in this table has made for its own write affordance.
+ * the Data section beneath. A revealed value can be edited in place and saved
+ * (#1128), classic `ConfigDataEditor`'s write; every other Overview pane here
+ * stays read-only.
  */
 export function SecretDetailsBody({ object, context }: { object: K8sObject; context: string }) {
   const meta = object.metadata ?? {};
   const type = str(object.type) || "Opaque";
   const redacted = (object.data ?? {}) as Record<string, string>;
-  const state = useSecretData(context, str(meta.namespace), str(meta.name), redacted);
+  const namespace = str(meta.namespace);
+  const name = str(meta.name);
+  const state = useSecretData(context, namespace, name, redacted);
+  // In-place edit of one revealed value (#1128). Not on a static preview (no
+  // cluster to write to) nor an immutable Secret (the apiserver refuses).
+  // A saved value is read again for every surface, the TLS facts included.
+  const save: SaveValue | undefined =
+    context && object.immutable !== true
+      ? async (key, plaintext) => {
+          const out = await updateConfigData(context, "Secret", namespace, name, { [key]: plaintext });
+          if (out.error) return out.error;
+          readAgain(JSON.stringify([context, namespace, name]));
+          return undefined;
+        }
+      : undefined;
   // An ALERT and not an error state: the object loaded, so the type, the key
   // names and the count below are real and must stay on screen. What failed is
   // one sub-read, and replacing the pane with a card would throw away the facts
@@ -480,8 +621,8 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
     return (
       <>
         {refusal}
-        <TlsSection state={state} />
-        <SecretDataSection state={state} />
+        <TlsSection state={state} name={name} />
+        <SecretDataSection state={state} save={save} />
       </>
     );
   }
@@ -490,7 +631,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       <>
         {refusal}
         <DockerSection state={state} type={type} />
-        <SecretDataSection state={state} />
+        <SecretDataSection state={state} save={save} />
       </>
     );
   }
@@ -500,7 +641,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       {/* `getObject` blanks the VALUES and keeps the KEYS, so the count is a
           fact on every path — including a refused one. */}
       <GeneralSection object={object} keyCount={Object.keys(state.data).length} />
-      <SecretDataSection state={state} />
+      <SecretDataSection state={state} save={save} />
     </>
   );
 }
