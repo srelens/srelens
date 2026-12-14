@@ -661,11 +661,11 @@ type SecretRead = Awaited<ReturnType<typeof getSecret>>;
 let readSeq = 0;
 const newest = new Map<string, { read: SecretRead; seq: number }>();
 const holders = new Map<string, number>();
-function publishRead(key: string, read: SecretRead): number {
-  const seq = ++readSeq;
-  if (holders.has(key)) newest.set(key, { read, seq });
+/** Numbered when the read is ASKED, so one that answers late never counts as newer than a read asked after it. */
+function publishRead(key: string, read: SecretRead, seq: number): void {
+  if (!holders.has(key) || (newest.get(key)?.seq ?? 0) > seq) return;
+  newest.set(key, { read, seq });
   for (const listener of attemptListeners) listener();
-  return seq;
 }
 
 function useSecretData(
@@ -694,9 +694,13 @@ function useSecretData(
     setOwn(null);
     if (!context) return;
     let active = true;
+    const seq = ++readSeq;
+    // A read whose surface has gone, or been asked again, is dropped: it
+    // neither shows nor publishes.
     const settle = (read: SecretRead) => {
-      const seq = publishRead(key, read);
-      if (active) setOwn({ read, seq });
+      if (!active) return;
+      publishRead(key, read, seq);
+      setOwn({ read, seq });
     };
     readSecret(context, namespace, name).then(settle, (e: unknown) =>
       settle({ error: e instanceof Error ? e.message : String(e) }),

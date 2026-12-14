@@ -729,6 +729,35 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
     await waitFor(() => expect(screen.getByText(/disk full/)).toBeDefined());
   });
 
+  it("lets no superseded read, landing late, take the place of a newer one", async () => {
+    const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${btoa(body)}\n-----END CERTIFICATE-----\n`;
+    const answer = (body: string) => ({ data: { "tls.crt": btoa(pem(body)) } });
+    getSecret.mockResolvedValue(answer("first"));
+    const view = (overview: boolean) => (
+      <>
+        <SecretDownloadMenu object={tls()} context="ctx" />
+        {overview && <SecretDetailsBody object={tls()} context="ctx" />}
+      </>
+    );
+    const { rerender } = render(view(false));
+    const trigger = await screen.findByRole("button", { name: "Download" });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    // Overview opens and its read hangs; it is closed and opened again, and
+    // the second read answers first, with the rotated certificate.
+    let late!: (r: ReturnType<typeof answer>) => void;
+    getSecret.mockImplementationOnce(() => new Promise((resolve) => (late = resolve)));
+    rerender(view(true));
+    await waitFor(() => expect(getSecret).toHaveBeenCalledTimes(2));
+    rerender(view(false));
+    getSecret.mockResolvedValueOnce(answer("rotated"));
+    rerender(view(true));
+    await waitFor(() => expect(getSecret).toHaveBeenCalledTimes(3));
+    late(answer("stale"));
+    await new Promise((r) => setTimeout(r, 0));
+    await download("Download certificate (.crt)");
+    expect(saveOrDownload).toHaveBeenCalledWith("s-1.crt", pem("rotated"));
+  });
+
   it("keeps the menu shut while the values are not on hand", () => {
     getSecret.mockImplementation(() => new Promise(() => {}));
     render(<SecretDownloadMenu object={tls()} context="ctx" />);
