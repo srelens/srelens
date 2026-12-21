@@ -93,7 +93,12 @@ pub(super) fn host_with(token: &str, key: &str) -> Host {
         &mut registry,
         path.clone(),
         fake_core(),
-        srelens_kube::client_cache::ClientCache::new_many(vec![config.clone()]),
+        srelens_kube::client_cache::ClientCache::new_many(vec![
+            // Read first and not there yet: what a test writes here takes
+            // its contexts' names from `clusters.yaml`.
+            dir.path().join("earlier.yaml"),
+            config.clone(),
+        ]),
     );
     let cluster = Arc::new(Cluster::default());
     cluster.objects.lock().unwrap().insert(
@@ -589,6 +594,26 @@ async fn the_tunnel_ends_when_the_app_is_disabled() {
         )
         .await;
     assert_eq!(refused, "Extension was disabled or updated");
+}
+
+/// The name the sidecar sent passes to another cluster while the tunnel is
+/// open: the app is still held to the cluster the tunnel is on.
+#[tokio::test(start_paused = true)]
+async fn the_tunnel_ends_when_its_cluster_is_removed_after_its_name_moved() {
+    let host = host();
+    let mut tunnel = host
+        .connect(ask("broker", Some("kafka"), Some("kafka-0"), None))
+        .await;
+    let earlier = kubeconfig(host._dir.path(), "earlier.yaml", &["cluster/a"]);
+    still_open(&mut tunnel, 2).await;
+    configure(
+        &host.path,
+        json!({"action": "clusters", "id": KAFKA,
+            "contexts": [format!("{}#cluster/a", earlier.display())]}),
+    )
+    .unwrap();
+    let why = ends(&mut tunnel).await;
+    assert!(why.contains("not enabled for this cluster"), "{why}");
 }
 
 #[tokio::test(start_paused = true)]

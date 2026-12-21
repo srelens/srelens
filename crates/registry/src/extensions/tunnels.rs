@@ -120,7 +120,7 @@ impl PodTunnels {
         let mut inventory = self.inventory.clone();
         inventory.borrow_and_update();
         let namespace = &ask.context.namespace;
-        let authority = Authority::tunnel(
+        let mut authority = Authority::tunnel(
             self.parts.clone(),
             &app.id,
             app.revision,
@@ -132,6 +132,9 @@ impl PodTunnels {
             .await
             .map_err(|why| refused(for_program(why)))?;
         seen.context = Some(context.clone());
+        // The monitor rechecks the cluster the tunnel is on, not whichever one
+        // the sidecar's name for it means by then.
+        authority.context.clone_from(&context);
         if manifest.kind != ManifestKind::Executable {
             return Err(refused(format!(
                 "App {} is not an executable app; only an app's program opens pod connections",

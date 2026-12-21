@@ -91,7 +91,7 @@ pub(crate) struct Authority {
     pub(crate) id: String,
     revision: u64,
     capability: String,
-    context: String,
+    pub(crate) context: String,
     /// The one pod target the binding must have; `None` for any of them.
     /// Only a sidecar's tunnel asks for `k8s.connectPod`.
     target: Option<&'static str>,
