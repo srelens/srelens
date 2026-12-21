@@ -383,6 +383,36 @@ describe("Overview — the problem count", () => {
     expect(caption("Problems")).toBe("1 critical · not everything checked");
   });
 
+  it("drops a warning once it is an hour old, without being reopened", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      core.listEvents.mockResolvedValue({ events: [aWarning("Deployment/api", "FailedCreate", 59)] });
+      open();
+      await waitFor(() => expect(value("Problems")).toBe("2"));
+
+      act(() => void vi.advanceTimersByTime(120_000));
+
+      expect(value("Problems")).toBe("1");
+      expect(core.listEvents).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says why events were not checked, and checks them again on request", async () => {
+    core.listEvents.mockResolvedValueOnce({ error: "events is forbidden" });
+    open();
+
+    const why = await waitFor(() => screen.getByText(/Could not check events/));
+    expect(why.textContent).toContain("events is forbidden");
+    expect(value("Problems")).toBe("1+");
+
+    await userEvent.click(screen.getByRole("button", { name: "Check events again" }));
+
+    await waitFor(() => expect(value("Problems")).toBe("1"));
+    expect(screen.queryByText(/Could not check events/)).toBeNull();
+  });
+
   it("opens the Problems screen on this cluster", async () => {
     const openTab = vi.spyOn(store, "openTab");
     open();
@@ -661,6 +691,11 @@ describe("Overview — the nodes table", () => {
     const folded = document.querySelector('[data-slot="raw"]') as HTMLDetailsElement;
     expect(folded.open).toBe(false);
     expect(folded.textContent).toContain("nodes is forbidden");
+
+    // And a way out of it, without leaving the screen.
+    core.listNodes.mockResolvedValue({ nodes: NODES });
+    await userEvent.click(screen.getByRole("button", { name: "Refresh the Overview" }));
+    await waitFor(() => expect(screen.queryByText(/no longer refreshing/i)).toBeNull());
     clock.mockRestore();
   });
 

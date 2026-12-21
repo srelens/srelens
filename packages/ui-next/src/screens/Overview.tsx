@@ -257,6 +257,7 @@ function Stale({ overview }: { overview: OverviewData }) {
       <Alert tone="warn" title="Showing the last reading — this is no longer refreshing">
         {stale.detail}
         <RawError text={stale.raw ?? ""} className="mt-1" />
+        <Button variant="ghost" size="sm" aria-label="Refresh the Overview" onClick={overview.reload}>Retry</Button>
       </Alert>
     </div>
   );
@@ -560,6 +561,16 @@ function Capacity({ context, overview }: { context: string; overview: OverviewDa
         <Stat label="CPU" value={cpu.value} delta={cpu.caption} tone={cpu.tone} />
         <Stat label="Memory" value={memory.value} delta={memory.caption} tone={memory.tone} />
       </div>
+      {/* Only events: refused pods and nodes are explained by their own bands.
+          A failed refresh is `Stale`'s to say, at the top. */}
+      {overview.problems.error && !overview.problems.stale && (
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+          <FailureWord error={overview.problems.error} lead="Could not check events for problems: " />
+          <Button variant="ghost" size="sm" aria-label="Check events again" onClick={overview.problems.reload}>
+            Retry
+          </Button>
+        </div>
+      )}
     </Section>
   );
 }

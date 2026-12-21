@@ -23,6 +23,7 @@ import {
   type ResourceKind,
   type StatefulSetSummary,
 } from "@srelens/core";
+import { useNow } from "./ageCell";
 import { readCached, useCachedResource } from "./cachedResource";
 import type { EventRow } from "./kinds/events";
 import { deriveProblems, HIGH_RESTART_COUNT } from "./problems";
@@ -294,6 +295,10 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
   const pending =
     (!unsettled && !pods.error) || (!nodesAnswered && !nodes.error) || (!warnings && !events.error);
 
+  // Warnings age out of the count while the screen stays open. In steps, because
+  // each one renders the whole Overview.
+  const now = useNow(10_000);
+
   const counted = useMemo(() => {
     if (pending) return { count: null, critical: 0, unchecked: [], truncated: false };
     const unchecked = [
@@ -306,6 +311,7 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
       pods: unsettled ?? [],
       nodes: nodeRows.map((row) => row.node),
       events: warnings?.rows ?? [],
+      now,
     });
     const count = rows.length + (readyRestarts ?? []).filter((n) => n >= HIGH_RESTART_COUNT).length;
     return {
@@ -314,7 +320,7 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
       unchecked,
       truncated: short,
     };
-  }, [pending, unsettled, readyRestarts, truncated, nodeRows, nodesAnswered, warnings]);
+  }, [pending, unsettled, readyRestarts, truncated, nodeRows, nodesAnswered, warnings, now]);
 
   return { ...counted, error: events.error, stale: events.stale, reload: events.reload };
 }
