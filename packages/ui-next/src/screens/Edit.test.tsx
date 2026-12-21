@@ -16,6 +16,7 @@ const core = vi.hoisted(() => ({
   getManifest: vi.fn(),
   applyManifest: vi.fn(),
   diffManifest: vi.fn(),
+  diffSecret: vi.fn(),
   validateManifest: vi.fn(),
   deleteResource: vi.fn(),
   getSecret: vi.fn(),
@@ -152,9 +153,10 @@ beforeEach(() => {
     applied: true,
   });
   core.diffManifest.mockReset().mockResolvedValue({ documents: [] });
+  core.diffSecret.mockReset().mockResolvedValue({ documents: [] });
   core.validateManifest.mockReset().mockResolvedValue({ valid: true, errors: [] });
   core.deleteResource.mockReset().mockResolvedValue({ ok: true });
-  core.getSecret.mockReset().mockResolvedValue({ data: { password: "s3cret" } });
+  core.getSecret.mockReset().mockResolvedValue({ data: { password: "czNjcmV0" }, annotations: {}, yaml: SECRET });
   core.listCrds.mockReset().mockResolvedValue({ crds: [] });
   core.openApiSchema.mockReset().mockResolvedValue(SCHEMA);
   ask.mockReset();
@@ -307,24 +309,69 @@ describe("EditResource", () => {
     expect(core.getManifest).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a Secret's values out of the editor until they are revealed through the gated read", async () => {
-    // `k8s.getManifest` returns a Secret in the clear; the detail pane
-    // redacts it and the editor has to, or one tab over undoes the gate.
-    core.getManifest.mockResolvedValue({ yaml: SECRET });
+  it("opens a Secret with its values, editable, read through k8s.getSecret (#1085)", async () => {
+    // What the host sends on the ungated read: every value blanked. The
+    // editor must not show that, least of all with Apply live beside it.
+    core.getManifest.mockResolvedValue({ yaml: 'kind: Secret\ndata:\n  password: ""\n' });
     render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
-    await waitFor(() => expect(latestEditor()?.value).toBeDefined());
-    const shown = latestEditor().value as string;
-    expect(shown).not.toContain("czNjcmV0");
-    expect(shown).toContain("REDACTED");
-    expect(latestEditor().readOnly).toBe(true);
-    expect(screen.getByTestId("secret-redacted")).toBeDefined();
-    expect(core.getSecret).not.toHaveBeenCalled();
-
-    await userEvent.click(screen.getByRole("button", { name: "Reveal values" }));
-    await waitFor(() => expect(core.getSecret).toHaveBeenCalledWith("prod-eu", "checkout", "db"));
-    await waitFor(() => expect(latestEditor().value).toBe(SECRET));
-    expect(latestEditor().readOnly).toBe(false);
+    await waitFor(() => expect(latestEditor()?.value).toBe(SECRET));
+    expect(core.getSecret).toHaveBeenCalledWith("prod-eu", "checkout", "db");
+    expect(latestEditor().readOnly).not.toBe(true);
+    expect(screen.queryByRole("button", { name: "Reveal values" })).toBeNull();
     expect(screen.queryByTestId("secret-redacted")).toBeNull();
+  });
+
+  it("diffs a Secret through the gated k8s.diffSecret while the panel is open, so a changed value shows (#1085)", async () => {
+    // `k8s.diffManifest` blanks a Secret on both sides, so a changed value
+    // came back as an unchanged blank line. It still runs in the background
+    // for the "changed elsewhere" check; the audited read runs only while the
+    // reader is looking at the diff.
+    core.diffManifest.mockResolvedValue({
+      documents: [{ kind: "Secret", name: "db", exists: true, changed: false, currentResourceVersion: "1", rows: [{ tag: "same", left: '  password: ""', right: '  password: ""' }] }],
+    });
+    core.diffSecret.mockResolvedValue({
+      documents: [{ kind: "Secret", name: "db", exists: true, changed: true, currentResourceVersion: "1", rows: [{ tag: "replace", left: "  password: czNjcmV0", right: "  password: bmV3LXMzY3JldA==" }] }],
+    });
+    render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(SECRET));
+    act(() => latestEditor().onChange(SECRET.replace("czNjcmV0", "bmV3LXMzY3JldA==")));
+    await waitFor(() => expect(core.diffManifest).toHaveBeenCalled(), { timeout: 3000 });
+    expect(core.diffSecret).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Diff" }));
+    const panel = await screen.findByRole("complementary", { name: "Diff" });
+    await waitFor(() => expect(panel.textContent).toContain("bmV3LXMzY3JldA=="), { timeout: 3000 });
+    expect(core.diffSecret).toHaveBeenCalledWith("prod-eu", "checkout", "db", expect.stringContaining("bmV3LXMzY3JldA=="));
+  });
+
+  it("says it is comparing while a Secret's gated diff is on its way, not the blanked 'unchanged' (#1085)", async () => {
+    // The background diff blanks the values, so a changed value reads as an
+    // unchanged line. Shown under the open panel until the gated diff came
+    // back, it told the reader nothing would change.
+    core.diffManifest.mockResolvedValue({
+      documents: [{ kind: "Secret", name: "db", exists: true, changed: false, currentResourceVersion: "1", rows: [{ tag: "same", left: '  password: ""', right: '  password: ""' }] }],
+    });
+    core.diffSecret.mockImplementation(() => new Promise(() => {}));
+    render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(SECRET));
+    act(() => latestEditor().onChange(SECRET.replace("czNjcmV0", "bmV3LXMzY3JldA==")));
+    await waitFor(() => expect(core.diffManifest).toHaveBeenCalled(), { timeout: 3000 });
+    await waitFor(() => expect(screen.queryByText("Not compared")).toBeNull());
+
+    await userEvent.click(screen.getByRole("button", { name: "Diff" }));
+    const panel = await screen.findByRole("complementary", { name: "Diff" });
+    expect(panel.textContent).not.toContain('password: ""');
+    expect(within(panel).getByText("Comparing with the cluster")).toBeDefined();
+    await waitFor(() => expect(core.diffSecret).toHaveBeenCalled(), { timeout: 3000 });
+    expect(panel.textContent).not.toContain('password: ""');
+  });
+
+  it("says a Secret could not be read, rather than opening a blanked manifest to edit", async () => {
+    core.getManifest.mockResolvedValue({ yaml: 'kind: Secret\ndata:\n  password: ""\n' });
+    core.getSecret.mockResolvedValue({ error: "secrets \"db\" is forbidden" });
+    render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
+    await waitFor(() => expect(document.body.textContent).toContain("forbidden"));
+    expect(latestEditor()?.value ?? "").not.toContain("password");
   });
 
   it("resolves a custom kind's group before reading its manifest", async () => {

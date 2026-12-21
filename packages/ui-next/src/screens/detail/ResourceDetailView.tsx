@@ -10,6 +10,7 @@ import { FailureState } from "../../lib/errorCopy";
 import { CUSTOM_RESOURCE_ACTIONS } from "../../lib/kinds/custom";
 import { CopyNameButton } from "./CopyNameButton";
 import { DetailActions } from "./DetailActions";
+import { SecretDownloadMenu } from "./SecretBody";
 import { factsBelow, useMetricTiles } from "./metricTiles";
 import { MetricStrip, OpenTabButton, PeekFacts } from "./ResourceFrame";
 import { SectionMemory } from "./Section";
@@ -205,24 +206,28 @@ export function ResourceDetailView({ context, kind, group, namespace, name, peek
       // object's own `spec`, and half of these actions are writes against
       // something the pane could not even read.
       toolbar={
-        <DetailActions
-          context={context}
-          kind={kind}
-          group={group}
-          namespace={namespace}
-          name={name}
-          // A kind outside `K8S_KIND` has no descriptor at all, which is
-          // precisely the custom-resource case — so it inherits the very
-          // action set `customDescriptor` gives one, Delete withheld and all.
-          actions={descriptor?.actions ?? CUSTOM_RESOURCE_ACTIONS}
-          flagged={header.flagged ?? false}
-          suspended={object.spec?.suspend === true}
-          unschedulable={object.spec?.unschedulable === true}
-          // Those two are read off this pane's object, so a write made from the
-          // bar has to bring a new one: without it a node cordoned from here
-          // went on being offered Cordon.
-          onChanged={subject.refresh}
-        />
+        <>
+          {/* A TLS Secret's file formats (#1128): nothing for any other kind. */}
+          {object.kind === "Secret" && <SecretDownloadMenu object={object} context={context} />}
+          <DetailActions
+            context={context}
+            kind={kind}
+            group={group}
+            namespace={namespace}
+            name={name}
+            // A kind outside `K8S_KIND` has no descriptor at all, which is
+            // precisely the custom-resource case — so it inherits the very
+            // action set `customDescriptor` gives one, Delete withheld and all.
+            actions={descriptor?.actions ?? CUSTOM_RESOURCE_ACTIONS}
+            flagged={header.flagged ?? false}
+            suspended={object.spec?.suspend === true}
+            unschedulable={object.spec?.unschedulable === true}
+            // Those two are read off this pane's object, so a write made from the
+            // bar has to bring a new one: without it a node cordoned from here
+            // went on being offered Cordon.
+            onChanged={subject.refresh}
+          />
+        </>
       }
     >
       {/* Every titled block inside opens shut on a first visit and stays as

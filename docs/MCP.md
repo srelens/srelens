@@ -146,7 +146,7 @@ limits do.
   it, or having no srelens window open at all count as **deny**. Confirmation
   requests from concurrent calls queue rather than colliding.
 - **The assistant's own agents are told apart from other clients.** When the
-  assistant launches Claude, Codex or Cursor for a turn, it hands that CLI a
+  assistant launches Claude, Codex, Cursor or Copilot for a turn, it hands that CLI a
   token minted for the turn — not the token from Settings — and revokes it
   when the turn ends, or as soon as you revoke or rotate the Settings token. A confirmation raised under that token is recorded in
   that conversation's transcript. One raised with the Settings token, by any
@@ -161,7 +161,7 @@ limits do.
   | Flag | Authorizes |
   | --- | --- |
   | `--mcp-allow-destructive` | anything that changes state — delete, drain, scale, apply, helm install, installing local tooling |
-  | `--mcp-allow-sensitive-reads` | reads that return secret material — `k8s.getSecret`, or the SSH node diagnostics, whose host logs and process arguments can carry credentials (the full set is under "sensitive read" in [mcp-catalog.md](mcp-catalog.md)) |
+  | `--mcp-allow-sensitive-reads` | reads that return secret material — `k8s.getSecret` and `k8s.diffSecret`, or the SSH node diagnostics, whose host logs and process arguments can carry credentials (the full set is under "sensitive read" in [mcp-catalog.md](mcp-catalog.md)) |
 
   So an agent allowed to read a Secret still cannot drain a node, and an
   agent allowed to drain nodes cannot read your Secrets. Both flags apply to
@@ -343,11 +343,19 @@ has both combinations, on purpose:
   reaches the response. `k8s.getManifest` runs the same redactor for the
   same reason.
 - `k8s.getSecret` is sensitive **and** confirm-gated, because unlike a diff
-  it returns actual secret values. That combination is its own class,
+  it returns the Secret whole: its values, its annotations and its manifest,
+  nothing redacted. That combination is its own class,
   **sensitive read**, gated behind `--mcp-allow-sensitive-reads` rather than
   `--mcp-allow-destructive` — reading a Secret is not a mutation, so it
   would be wrong to lump it in with tools that drain nodes or delete
   resources.
+- `k8s.diffSecret` is the same dry-run diff as `k8s.diffManifest`, for one
+  Secret with its values left in on both sides. It reveals what
+  `k8s.getSecret` does, so it is a **sensitive read** too, behind the same
+  flag and confirm. It takes the Secret's `namespace` and `name` as
+  arguments, so the confirm and the audit record name it, and refuses YAML
+  that is not exactly that one Secret. The desktop's Edit screen calls it only while its diff
+  panel is open on a Secret.
 
 If you only remember one thing from this section: don't infer whether a
 tool needs confirmation from whether the catalog marked it `sensitive` — go
