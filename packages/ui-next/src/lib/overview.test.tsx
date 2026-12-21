@@ -23,6 +23,7 @@ const core = vi.hoisted(() => ({
   listDeployments: vi.fn(),
   listStatefulSets: vi.fn(),
   listDaemonSets: vi.fn(),
+  listEvents: vi.fn(),
   clusterFacts: vi.fn(),
 }));
 vi.mock("@srelens/core", async (orig) => ({
@@ -88,6 +89,7 @@ function anOverview(pods: PodSummary[], over: Partial<PodOverview> = {}): PodOve
     total: pods.length,
     byNode: [...byNode].map(([node, count]) => ({ node, pods: count })),
     unsettled: pods.filter((p) => p.phase !== "Running" || p.waitingReason),
+    readyRestarts: [],
     truncated: false,
     ...over,
   };
@@ -144,6 +146,7 @@ function allQuiet() {
   core.listDeployments.mockResolvedValue({ deployments: [] });
   core.listStatefulSets.mockResolvedValue({ statefulsets: [] });
   core.listDaemonSets.mockResolvedValue({ daemonsets: [] });
+  core.listEvents.mockResolvedValue({ events: [] });
   core.clusterFacts.mockResolvedValue(NO_FACTS);
 }
 

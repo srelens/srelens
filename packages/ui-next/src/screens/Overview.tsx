@@ -66,6 +66,7 @@ import {
   type OverviewFacts,
   type OverviewNodes,
   type OverviewPods,
+  type OverviewProblems,
   type OverviewWorkloads,
 } from "../lib/overview";
 import { useInfo } from "../lib/probe";
@@ -214,7 +215,7 @@ function ClusterOverview({ title, context }: { title: string; context: ClusterCo
             margin the rail beside it does not have. */}
         <div className="scroll flex min-h-0 flex-1 flex-col">
           <Stale overview={overview} />
-          <Capacity overview={overview} />
+          <Capacity context={name} overview={overview} />
           {/* Declared by installed apps (#540); nothing at all when none declares one. */}
           <DashboardCards context={context} />
           <Nodes context={name} nodes={overview.nodes} />
@@ -503,7 +504,7 @@ interface Tile {
 }
 
 /**
- * The five figures across the top: Nodes, Pods, Namespaces, CPU, Memory.
+ * The six figures across the top: Problems, Nodes, Pods, Namespaces, CPU, Memory.
  *
  * **The caption carries the tone, never the figure.** `Stat` spends its tone
  * on the delta alone for the same reason: a row of five coloured numbers shows
@@ -513,7 +514,9 @@ interface Tile {
  * Every section reads its own loader, so a refused namespace list empties one
  * tile and leaves the other four with their numbers.
  */
-function Capacity({ overview }: { overview: OverviewData }) {
+function Capacity({ context, overview }: { context: string; overview: OverviewData }) {
+  const problems = problemsTile(overview.problems);
+  const OpenGlyph = Icons.openTab;
   const nodes = nodesTile(overview.nodes);
   const pods = podsTile(overview.pods);
   const namespaces = overview.namespaces.count;
@@ -529,7 +532,26 @@ function Capacity({ overview }: { overview: OverviewData }) {
           NO GAP. `.stat + .stat` draws a hairline between the tiles, which is
           the design's divider; a gap would put daylight either side of it and
           turn one strip into five cells. */}
-      <div data-slot="capacity" className="grid grid-cols-5">
+      <div data-slot="capacity" className="grid grid-cols-6">
+        {/* The one tile that opens something: the count is only worth having
+            next to the list behind it. The button's `after` covers the tile. */}
+        <Stat
+          label="Problems"
+          className="relative"
+          value={
+            <button
+              type="button"
+              className="inline-flex cursor-pointer items-center gap-1.5 text-left after:absolute after:inset-0"
+              aria-label={`Problems: ${[problems.value, problems.caption].filter(Boolean).join(", ")}. Open the list`}
+              onClick={() => openTab("/problems", { clusterName: context })}
+            >
+              {problems.value}
+              <OpenGlyph size={12} className="shrink-0 text-faint" aria-hidden="true" />
+            </button>
+          }
+          delta={problems.caption}
+          tone={problems.tone}
+        />
         <Stat label="Nodes" value={nodes.value} delta={nodes.caption} tone={nodes.tone} />
         <Stat label="Pods" value={pods.value} delta={pods.caption} tone={pods.tone} />
         {/* The one tile the design gives no caption: a namespace count has no
@@ -540,6 +562,27 @@ function Capacity({ overview }: { overview: OverviewData }) {
       </div>
     </Section>
   );
+}
+
+/**
+ * How many rows the Problems screen has for this cluster, and how many are red.
+ *
+ * "none detected" is a claim about every source, so it needs every source: one
+ * that was refused or cut short is named instead, and turns the figure into a
+ * minimum (`3+`) or, with nothing found, into no reading at all.
+ */
+function problemsTile({ count, critical, unchecked, truncated }: OverviewProblems): Tile {
+  let gap = "";
+  if (truncated || unchecked.length > 1) gap = "not everything checked";
+  else if (unchecked.length === 1) gap = `${unchecked[0]} not checked`;
+  if (count === null) return { value: NO_READING, caption: gap || undefined, tone: gap ? "warn" : undefined };
+  if (count === 0) return { value: "0", caption: "none detected", tone: statusTone("success") };
+  const found = critical > 0 ? `${critical} critical` : "none critical";
+  return {
+    value: gap ? `${count}+` : String(count),
+    caption: gap ? `${found} · ${gap}` : found,
+    tone: statusTone(critical > 0 ? "danger" : "warning"),
+  };
 }
 
 /**
