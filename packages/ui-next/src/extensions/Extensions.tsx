@@ -27,6 +27,7 @@ import {
 } from "@srelens/core";
 
 import { ExtensionCatalog } from "./ExtensionCatalog";
+import { DowngradeWarning } from "./DowngradeWarning";
 import { ServerPolicy } from "./ServerPolicy";
 import { Alert, Button, Checkbox, EmptyState, LoadingState, PaneIntro, Tabs, TextArea, Toolbar } from "@srelens/ui-kit";
 import { FailureAlert, FailureState } from "../lib/errorCopy";
@@ -58,6 +59,8 @@ type ReviewOrigin =
   | { kind: "packageFile"; package: ExtensionPackageReview; file: Uint8Array }
   | { kind: "catalogPackage"; package: ExtensionPackageReview; id: string; sha256: string };
 const MANIFEST_ORIGIN: ReviewOrigin = { kind: "manifest" };
+/** The version of a manifest the host has accepted, which always has one. */
+const reviewedVersion = (manifest: unknown) => String((manifest as { version?: unknown } | undefined)?.version);
 /**
  * What a review may say about a signature: only what the host verified over these exact
  * bytes (#559). A signature is named as verified, with its publisher, once the host's check
@@ -82,7 +85,7 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
   useLayoutEffect(() => {
     if (!show) return;
     setTab(show.tab);
-    if (show.tab === "catalog") setCatalogOpened(true);
+    if (show.tab !== "installed") setCatalogOpened(true);
   }, [show]);
   const inventory = useExtensions();
   const [source, setSource] = useState("");
@@ -111,6 +114,10 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
     /** Undefined while the host is still checking the manifest. */
     errors?: ExtensionValidationError[];
     permissionDiff?: ExtensionPermissionDiff;
+    /** The version this one goes back from, when it is older (#563). */
+    downgradeFrom?: string;
+    /** Whether the reader accepted that, on this review. */
+    downgradeAccepted?: boolean;
     /** Why the check itself failed, as opposed to the problems it found. */
     checkError?: string;
     /**
@@ -202,10 +209,10 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
     try {
       // A package's signature is over its digest list, which names the manifest: the host
       // checks all three together, exactly as installing the package will.
-      const { errors, permissionDiff, signedBy } = await (origin.kind === "manifest"
+      const { errors, permissionDiff, signedBy, downgradeFrom } = await (origin.kind === "manifest"
         ? validateExtension(manifest, permissions, signature, undefined, keyId)
         : validateExtension(manifest, permissions, signature, origin.package.digests, keyId));
-      setReview((current) => (current?.request === request ? { ...current, errors, permissionDiff, signedBy } : current));
+      setReview((current) => (current?.request === request ? { ...current, errors, permissionDiff, signedBy, downgradeFrom } : current));
     } catch (e) {
       // The check did not run, which says nothing about the manifest: keep the review
       // open with the reason and a retry, and do not offer to install.
@@ -240,7 +247,10 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
   }
   /** The install that grants what was reviewed, for where the manifest came from. */
   function installation(current: NonNullable<typeof review>): ExtensionChange {
-    const reviewed = current.permissionDiff?.previousRevision == null ? {} : { reviewedRevision: current.permissionDiff.previousRevision };
+    const reviewed = {
+      ...(current.permissionDiff?.previousRevision == null ? {} : { reviewedRevision: current.permissionDiff.previousRevision }),
+      ...(current.downgradeFrom === undefined ? {} : { downgradeFrom: current.downgradeFrom }),
+    };
     const origin = current.origin;
     switch (origin.kind) {
       case "manifest":
@@ -264,6 +274,7 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
   const state = inventory.data!;
   /** Whether the administrator's policy makes every user keep this app (#578). */
   const required = (plugin: InstalledExtension) => state.policy?.requiredApps.includes(plugin.manifest.id) ?? false;
+  const updates = state.plugins.filter((plugin) => plugin.update).length;
   const signedOnly = state.policy?.allowUnsignedApps === false;
   /** Where executable apps run (#788). Only the web server reports a policy, and it never allows them; the desktop runs them per OS. */
   const executableAppsHint = state.policy
@@ -300,7 +311,8 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
       <Tabs variant="underline" label="App settings" tabs={[
         { id: "installed", label: "Apps" },
         { id: "catalog", label: "Catalog" },
-      ]} active={tab} onChange={(next) => { setTab(next); if (next === "catalog") setCatalogOpened(true); }} />
+        { id: "updates", label: updates ? `Updates (${updates})` : "Updates" },
+      ]} active={tab} onChange={(next) => { setTab(next); if (next !== "installed") setCatalogOpened(true); }} />
         {review && (
           <section className="extension-install extension-permission-review" aria-label="Review app permissions">
             <p>
@@ -392,21 +404,30 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
             ) : !review.permissionDiff ? (
               <FailureAlert tone="sev" title="Could not review access changes" error="The host did not return an access comparison. Review this manifest again." domain="local" onRetry={() => void reviewManifest(review.source, review.signature, review.origin, review.keyId)} />
             ) : (
-              <Button
-                disabled={busy}
-                onClick={() => void change(installation(review))}
-              >
-                {review.permissionDiff.previousRevision == null ? "Install and grant permissions" : "Update and grant permissions"}
-              </Button>
+              <>
+                {review.downgradeFrom !== undefined && (
+                  <DowngradeWarning version={reviewedVersion(review.manifest)} from={review.downgradeFrom}
+                    accepted={review.downgradeAccepted ?? false} disabled={busy}
+                    onAccept={(downgradeAccepted) => setReview((current) => current && { ...current, downgradeAccepted })} />
+                )}
+                <Button
+                  disabled={busy || (review.downgradeFrom !== undefined && !review.downgradeAccepted)}
+                  onClick={() => void change(installation(review))}
+                >
+                  {review.downgradeFrom !== undefined ? "Downgrade and grant permissions"
+                    : review.permissionDiff.previousRevision == null ? "Install and grant permissions" : "Update and grant permissions"}
+                </Button>
+              </>
             )}
             <Button variant="secondary" onClick={() => setReview(null)}>
               Cancel
             </Button>
           </section>
         )}
-      <div hidden={tab !== "catalog"}>
+      {/* One catalog behind both tabs: Updates is the part of it that is newer than what is installed. */}
+      <div hidden={tab === "installed"}>
         {catalogOpened && (
-      <ExtensionCatalog autoLoad installed={state.plugins} onReviewStart={beginReview} onReview={(result, release) => void reviewManifest(
+      <ExtensionCatalog autoLoad updatesOnly={tab === "updates"} onLoaded={inventory.reload} installed={state.plugins} onReviewStart={beginReview} onReview={(result, release) => void reviewManifest(
         result.manifest,
         result.signature ?? undefined,
         result.package ? { kind: "catalogPackage", package: result.package, ...release } : MANIFEST_ORIGIN,
@@ -474,6 +495,7 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
             <ExtensionLogo icon={plugin.icon} name={label(plugin)} size={24} />
             <strong className="toolbar-title mr-auto">{label(plugin)}</strong>
             <span>{plugin.manifest.version} · {!plugin.signatureProof ? (plugin.source === "catalog" ? "Unsigned · Catalog" : "Unsigned local") : plainText(extensionSigner(plugin))}</span>
+            {plugin.update && <span>{plugin.update.version} available{plugin.update.prerelease ? " · Preview" : ""}</span>}
             {required(plugin) && <span>Required by this server</span>}
             <label className="flex items-center gap-1.5">
               <Checkbox

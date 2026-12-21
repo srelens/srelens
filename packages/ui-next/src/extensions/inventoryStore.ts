@@ -140,7 +140,8 @@ function subscribe(listener: () => void) {
   };
 }
 const getSnapshot = () => snapshot;
-const reload = () => { void feed?.refresh(true); };
+/** Reads the list again; settles once that read has, unless another was already under way. */
+const reload = async () => { await feed?.refresh(true); };
 export function useExtensions() {
   return { ...useSyncExternalStore(subscribe, getSnapshot, getSnapshot), reload };
 }
