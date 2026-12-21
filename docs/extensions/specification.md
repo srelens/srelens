@@ -308,8 +308,9 @@ list, and the [developer harness](testing.md#developer-harness) prints one per l
   Its SHA-256 pins the exact bytes, so changing a published manifest means publishing
   a new version.
 - The app version, the extension API version and the srelens version are unrelated.
-  Update and downgrade handling is planned in
-  [#563](https://github.com/srelens/srelens/issues/563).
+  A newer catalog release is offered as an update, and an older version than the host has
+  verified needs its own confirmation
+  ([distribution.md](distribution.md#updates-and-older-versions)).
 
 ## API changelog
 
