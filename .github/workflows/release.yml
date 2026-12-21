@@ -653,7 +653,7 @@ jobs:
         run: sh packaging/macos/prepare-launcher.sh "$SRELENS_BUNDLE_TARGET"
 
       - name: Build app & publish release
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Updater signing — produces the .sig files latest.json needs so the
