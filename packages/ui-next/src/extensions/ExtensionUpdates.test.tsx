@@ -98,6 +98,8 @@ it("says there are no updates only of the apps the catalog lists", async () => {
   render(<ExtensionManager />);
   await openUpdates();
   expect(await screen.findByText("No updates")).toBeTruthy();
+  // One this host is too old for is not listed, so it must not read as none published.
+  expect(screen.getByText("Only versions this srelens can install are offered.")).toBeTruthy();
   expect(screen.getByText("Not in the catalog, so not checked: Mine.")).toBeTruthy();
 });
 

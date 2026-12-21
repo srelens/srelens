@@ -1636,7 +1636,8 @@ mod tests {
     }
 
     /// Runs one `extensions.configure` call against a host whose validation report and app
-    /// list are the ones given, approving it: the prompt shown and the arguments run.
+    /// list are the ones given (`null` fails), approving it: the answer, the prompt shown
+    /// and the arguments run.
     async fn configure_after(report: Value, listed: Value, arguments: Value) -> (Value, String, Option<Value>) {
         use srelens_capability::Annotations;
         use std::sync::Mutex;
@@ -1652,7 +1653,12 @@ mod tests {
         for (tool, answer) in [("extensions.validate", report), ("extensions.list", listed)] {
             reg.register(Capability::read_only(tool, "answer", move |_| {
                 let answer = answer.clone();
-                async move { Ok(answer) }
+                async move {
+                    if answer.is_null() {
+                        return Err(srelens_capability::CapabilityError::Handler("unreadable".into()));
+                    }
+                    Ok(answer)
+                }
             }));
         }
         let executed = Arc::new(Mutex::new(None));
@@ -1702,6 +1708,17 @@ mod tests {
         let (_, prompt, ran) = configure_after(json!({}), listed, rollback(3)).await;
         assert!(!prompt.contains("older than"), "{prompt}");
         assert!(ran.unwrap().get("downgradeFrom").is_none());
+    }
+
+    /// A rollback whose downgrade cannot be looked up is not offered for consent (#563):
+    /// the prompt could not say what it risks.
+    #[tokio::test]
+    async fn an_agents_rollback_is_refused_when_the_apps_cannot_be_listed() {
+        let rollback = json!({"action":"rollback","id":"org.example.app","revision":2,"grants":[]});
+        let (response, prompt, ran) = configure_after(json!({}), Value::Null, rollback).await;
+        assert!(response.to_string().contains("Could not review the rollback"), "{response}");
+        assert_eq!(prompt, "");
+        assert!(ran.is_none());
     }
 
     /// The consent preview validates the signature and the key it names (#559), so it
