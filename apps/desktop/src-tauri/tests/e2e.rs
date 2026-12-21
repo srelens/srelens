@@ -1120,6 +1120,29 @@ async fn run_suite() {
         "podOverview's unsettled set must match pods that are not simply Running in a plain list: {pod_overview_out}"
     );
 
+    // The restarts the Overview's problem count reads (#151): one entry per
+    // settled pod that has restarted, off the printed table alone.
+    let mut expected_restarts: Vec<i64> = all_pods
+        .iter()
+        .filter(|p| {
+            p["phase"] == "Running" && !ready_cell_is_short(p["ready"].as_str().unwrap_or_default())
+        })
+        .map(|p| p["restarts"].as_i64().unwrap())
+        .filter(|restarts| *restarts > 0)
+        .collect();
+    let mut actual_restarts: Vec<i64> = pod_overview_out["readyRestarts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|restarts| restarts.as_i64().unwrap())
+        .collect();
+    expected_restarts.sort_unstable();
+    actual_restarts.sort_unstable();
+    assert_eq!(
+        actual_restarts, expected_restarts,
+        "podOverview's readyRestarts must match the settled pods that restarted in a plain list: {pod_overview_out}"
+    );
+
     // #17: attach an ephemeral debug container to a fixture pod. It can't be
     // removed once added, but the whole namespace is torn down after the suite.
     let debug_pod = out["pods"].as_array().unwrap()[0]["name"]
