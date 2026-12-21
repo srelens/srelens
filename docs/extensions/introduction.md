@@ -53,7 +53,9 @@ as 1.0 ([specification.md](specification.md#versioning)). Where they run:
   selected cluster's RBAC.
 - Open a network connection. An app granted `network.http` asks the host to send a
   fixed request to one of the hosts a person approved
-  ([Network requests](manifest.md#network-requests)); it reaches nothing else.
+  ([Network requests](manifest.md#network-requests)). An executable app granted
+  `k8s.connectPod` asks the host to connect its program to one port of the pods in its
+  scope ([Pod connections](manifest.md#pod-connections)). It reaches nothing else.
 - Write to the cluster, except through the host's own confirmed actions.
 
 Freelens and OpenLens packages are not supported.
