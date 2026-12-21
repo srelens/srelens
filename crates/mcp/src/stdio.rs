@@ -102,6 +102,38 @@ async fn install_preview(server: &McpServer, args: &Value) -> Result<Value, Stri
     Ok(preview)
 }
 
+/// What a rollback goes back from, as `extensions.list` reports it beside the kept version
+/// (#563); `None` when it is not older, or no such version is kept, which the rollback
+/// itself then refuses.
+async fn rollback_downgrade(server: &McpServer, args: &Value) -> Result<Option<String>, String> {
+    let listed = server
+        .call_tool("extensions.list", json!({}))
+        .await
+        .map_err(|error| error.to_string())?;
+    let find = |items: &Value, matches: &dyn Fn(&Value) -> bool| {
+        items.as_array().and_then(|items| items.iter().find(|item| matches(item)).cloned())
+    };
+    Ok(find(&listed["plugins"], &|app| app["manifest"]["id"] == args["id"])
+        .and_then(|app| find(&app["history"], &|kept| kept["revision"] == args["revision"]))
+        .and_then(|kept| kept["downgradeFrom"].as_str().map(str::to_owned)))
+}
+
+/// Makes `args` consent to going back from `from`, the host's finding and never the
+/// caller's, and returns what the prompt says about it: nothing when it is no downgrade.
+fn name_downgrade(args: &mut Value, from: Option<&str>) -> String {
+    if let Some(object) = args.as_object_mut() {
+        object.remove("downgradeFrom");
+    }
+    let Some(from) = from else {
+        return String::new();
+    };
+    args["downgradeFrom"] = json!(from);
+    format!(
+        " This version is older than {}, which this app is or has been on here, and may bring back security problems fixed since.",
+        from.escape_default()
+    )
+}
+
 fn rejected_tool_call(
     server: &McpServer,
     id: Value,
@@ -383,10 +415,20 @@ pub async fn handle_request_as(
                         .collect::<Vec<_>>().join(", ")).unwrap_or_default();
                     let unchanged = diff["unchanged"].as_array().map_or(0, Vec::len);
                     request.confirm_text = Some(format!(
-                        "Install app with access changes? Added: {}. Removed: {}. {unchanged} unchanged access item{}.",
+                        "Install app with access changes? Added: {}. Removed: {}. {unchanged} unchanged access item{}.{}",
                         describe("added"), describe("removed"),
-                        if unchanged == 1 { "" } else { "s" }
+                        if unchanged == 1 { "" } else { "s" },
+                        name_downgrade(&mut args, preview["downgradeFrom"].as_str())
                     ));
+                } else if name == "extensions.configure" && args["action"] == "rollback" {
+                    let from = match rollback_downgrade(server, &args).await {
+                        Ok(from) => from,
+                        Err(error) => return Some(rejected_tool_call(server, id?, transport, name, &args, sensitive, format!("Could not review the rollback: {error}"))),
+                    };
+                    let downgrade = name_downgrade(&mut args, from.as_deref());
+                    if !downgrade.is_empty() {
+                        request.confirm_text = Some(format!("Roll the app back?{downgrade}"));
+                    }
                 }
                 if let crate::policy::Decision::Denied(reason) =
                     server.confirm_policy().confirm(&request).await
@@ -1591,6 +1633,75 @@ mod tests {
         assert!(prompt.contains("1 unchanged access item"), "{prompt}");
         assert!(!prompt.contains("Grant k8s.listCustomResource"), "{prompt}");
         assert_eq!(executed.lock().unwrap().as_ref().unwrap()["reviewedRevision"], 7);
+    }
+
+    /// Runs one `extensions.configure` call against a host whose validation report and app
+    /// list are the ones given, approving it: the prompt shown and the arguments run.
+    async fn configure_after(report: Value, listed: Value, arguments: Value) -> (Value, String, Option<Value>) {
+        use srelens_capability::Annotations;
+        use std::sync::Mutex;
+        struct Yes(Arc<Mutex<Option<crate::policy::ConsentRequest>>>);
+        #[async_trait::async_trait]
+        impl crate::policy::ConfirmPolicy for Yes {
+            async fn confirm(&self, request: &crate::policy::ConsentRequest) -> crate::policy::Decision {
+                *self.0.lock().unwrap() = Some(request.clone());
+                crate::policy::Decision::Approved
+            }
+        }
+        let mut reg = Registry::new();
+        for (tool, answer) in [("extensions.validate", report), ("extensions.list", listed)] {
+            reg.register(Capability::read_only(tool, "answer", move |_| {
+                let answer = answer.clone();
+                async move { Ok(answer) }
+            }));
+        }
+        let executed = Arc::new(Mutex::new(None));
+        let capture = executed.clone();
+        let mut configure = Capability::read_only("extensions.configure", "configure", move |args| {
+            let capture = capture.clone();
+            async move { *capture.lock().unwrap() = Some(args); Ok(json!({"done":true})) }
+        });
+        configure.annotations = Annotations::MUTATING;
+        reg.register(configure);
+        let seen = Arc::new(Mutex::new(None));
+        let server = McpServer::new(Arc::new(reg)).with_policy(Arc::new(Yes(seen.clone())));
+        let response = handle_request(&server, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"extensions.configure","arguments":arguments}}), Transport::Stdio).await.unwrap();
+        let prompt = seen.lock().unwrap().take().map(|request| request.prompt()).unwrap_or_default();
+        let ran = executed.lock().unwrap().take();
+        (response, prompt, ran)
+    }
+
+    /// An agent's word is not consent to a downgrade (#563): the prompt names what the host
+    /// found, and only that is passed on.
+    #[tokio::test]
+    async fn an_agents_downgrade_is_named_in_the_prompt_whatever_the_agent_says() {
+        let access = json!({"previousRevision":7,"added":[],"removed":[],"unchanged":[]});
+        let install = json!({"action":"install","manifest":"{}","grants":[],"downgradeFrom":"9.9.9"});
+        let (_, prompt, ran) = configure_after(
+            json!({"errors":[],"permissionDiff":access,"downgradeFrom":"0.3.0"}), json!({}), install.clone()).await;
+        assert!(prompt.contains("older than 0.3.0"), "{prompt}");
+        assert!(prompt.contains("security"), "{prompt}");
+        assert_eq!(ran.unwrap()["downgradeFrom"], "0.3.0");
+        let (_, prompt, ran) = configure_after(
+            json!({"errors":[],"permissionDiff":access}), json!({}), install).await;
+        assert!(!prompt.contains("older than"), "{prompt}");
+        assert!(ran.unwrap().get("downgradeFrom").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agents_rollback_to_an_older_version_is_named_in_the_prompt() {
+        let listed = json!({"plugins":[
+            {"manifest":{"id":"org.example.other"},"history":[{"revision":2,"downgradeFrom":"8.0.0"}]},
+            {"manifest":{"id":"org.example.app"},"history":[
+                {"revision":3,"manifest":{"version":"0.4.0"}},
+                {"revision":2,"manifest":{"version":"0.2.0"},"downgradeFrom":"0.3.0"}]}]});
+        let rollback = |revision: u64| json!({"action":"rollback","id":"org.example.app","revision":revision,"grants":[],"downgradeFrom":"9.9.9"});
+        let (_, prompt, ran) = configure_after(json!({}), listed.clone(), rollback(2)).await;
+        assert!(prompt.contains("older than 0.3.0"), "{prompt}");
+        assert_eq!(ran.unwrap()["downgradeFrom"], "0.3.0");
+        let (_, prompt, ran) = configure_after(json!({}), listed, rollback(3)).await;
+        assert!(!prompt.contains("older than"), "{prompt}");
+        assert!(ran.unwrap().get("downgradeFrom").is_none());
     }
 
     /// The consent preview validates the signature and the key it names (#559), so it

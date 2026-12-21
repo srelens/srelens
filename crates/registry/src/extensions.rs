@@ -53,6 +53,9 @@ pub(crate) mod jobs;
 #[cfg(test)]
 mod tools_tests;
 mod trust;
+mod updates;
+#[cfg(test)]
+mod updates_tests;
 #[cfg(test)]
 mod version_tests;
 use app_settings::{checked_settings, drop_secret_values, setting_scope};
@@ -273,6 +276,11 @@ pub struct Installed {
     /// and never written there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
+    /// The catalog's newer release of the app (#563), as `extensions.list` reports it from
+    /// the cached catalog. Recomputed for every list, ignored when read from disk and
+    /// never written there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update: Option<catalog::Update>,
 }
 /// What the broker answers when an app is used on a cluster it is not enabled for.
 const NOT_ENABLED_FOR_CLUSTER: &str = "App is not enabled for this cluster";
@@ -380,6 +388,14 @@ struct PreviousVersion {
     /// The package it was unpacked from, as [`Installed`] names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     package: Option<String>,
+    /// The version restoring this one would go back from (#563), when it is older.
+    /// Recomputed for every list, as [`Installed`]'s `update` is, and never saved.
+    #[serde(
+        default,
+        rename = "downgradeFrom",
+        skip_serializing_if = "Option::is_none"
+    )]
+    downgrade_from: Option<String>,
 }
 /// How many replaced versions each app keeps for rollback.
 const KEPT_VERSIONS: usize = 3;
@@ -393,6 +409,15 @@ pub struct Inventory {
     #[serde(default, rename = "allowUnsignedApps")]
     allow_unsigned_apps: bool,
     plugins: Vec<Installed>,
+    /// The highest version of each app this host has verified a publisher signature for
+    /// (#563), by app ID, kept when the app is removed. Written only when it holds one, so
+    /// an inventory with no signed app stays readable by earlier hosts.
+    #[serde(
+        default,
+        rename = "highestVersions",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    highest_versions: std::collections::BTreeMap<String, String>,
     /// Whether the host can store an app's secret now (#543), as
     /// `extensions.list` reports it. Recomputed for every answer, ignored when
     /// read from disk and never written there.
@@ -415,6 +440,7 @@ impl Default for Inventory {
             next_revision: 1,
             allow_unsigned_apps: false,
             plugins: vec![],
+            highest_versions: Default::default(),
             secret_store: None,
             policy: None,
         }
@@ -513,6 +539,10 @@ enum Configure {
         /// different version cannot be silently replaced after consent.
         #[serde(default, rename = "reviewedRevision")]
         reviewed_revision: Option<u64>,
+        /// The version this goes back from, as `extensions.validate` reports it: consent to
+        /// install an older version, which is refused without it (#563).
+        #[serde(default, rename = "downgradeFrom")]
+        downgrade_from: Option<String>,
     },
     /// Installs or updates from a package file (#562), sent as base64. The host reads and
     /// verifies the package again, whatever was reviewed; `grants` and `reviewedRevision`
@@ -526,6 +556,10 @@ enum Configure {
         grants: Vec<String>,
         #[serde(default, rename = "reviewedRevision")]
         reviewed_revision: Option<u64>,
+        /// The version this goes back from, as `extensions.validate` reports it: consent to
+        /// install an older version, which is refused without it (#563).
+        #[serde(default, rename = "downgradeFrom")]
+        downgrade_from: Option<String>,
     },
     /// Installs or updates a catalog release's package (#562), which the host downloads
     /// and verifies again. `sha256` names the release, as `extensions.catalogManifest`
@@ -539,6 +573,10 @@ enum Configure {
         grants: Vec<String>,
         #[serde(default, rename = "reviewedRevision")]
         reviewed_revision: Option<u64>,
+        /// The version this goes back from, as `extensions.validate` reports it: consent to
+        /// install an older version, which is refused without it (#563).
+        #[serde(default, rename = "downgradeFrom")]
+        downgrade_from: Option<String>,
     },
     #[serde(rename = "enable")]
     Enable { id: String, enabled: bool },
@@ -558,6 +596,9 @@ enum Configure {
         id: String,
         revision: u64,
         grants: Vec<String>,
+        /// As for `install`, with the version `extensions.list` reports beside the kept one.
+        #[serde(default, rename = "downgradeFrom")]
+        downgrade_from: Option<String>,
     },
     /// Lets the app's `network.http` requests use plain HTTP to this computer, or stops
     /// them (#568).
@@ -695,6 +736,10 @@ fn read_saved_under<S: InventoryStore + ?Sized>(
         drop_secret_values(plugin);
         // The logo is the host's to read from the package now, never the file's.
         plugin.icon = None;
+        plugin.update = None;
+        for version in &mut plugin.history {
+            version.downgrade_from = None;
+        }
         match reverify(plugin, trust) {
             Ok(signed_by) => {
                 plugin.quarantined = None;
@@ -869,6 +914,16 @@ fn saved_form(state: &Inventory) -> Result<Vec<u8>, String> {
             plugin.remove("policyBlocked");
             plugin.remove("icon");
             plugin.remove("signedBy");
+            plugin.remove("update");
+            for version in plugin
+                .get_mut("history")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                version.remove("downgradeFrom");
+            }
         }
     }
     serde_json::to_vec_pretty(&stored).map_err(|e| e.to_string())
@@ -1406,6 +1461,7 @@ struct Incoming {
     manifest: Manifest,
     grants: Vec<String>,
     reviewed_revision: Option<u64>,
+    downgrade_from: Option<String>,
     signature_proof: Option<SignatureProof>,
     /// Who signed it, as the install verified it (#559).
     signed_by: Option<trust::Signer>,
@@ -1423,6 +1479,7 @@ fn install(
         manifest,
         grants,
         reviewed_revision,
+        downgrade_from,
         signature_proof,
         signed_by,
         source: origin,
@@ -1441,6 +1498,11 @@ fn install(
     if current_revision != reviewed_revision {
         return Err("App changed since permission review; review this update again".into());
     }
+    updates::check(
+        updates::floor(state, &manifest.id).as_ref(),
+        &manifest,
+        downgrade_from.as_deref(),
+    )?;
     let revision = take_revision(state)?;
     let previous = state
         .plugins
@@ -1474,6 +1536,7 @@ fn install(
                     source: replaced_source,
                     installed_at: replaced_at,
                     package: replaced_package,
+                    downgrade_from: None,
                 },
             );
             history.truncate(KEPT_VERSIONS);
@@ -1505,6 +1568,7 @@ fn install(
         allow_loopback_http,
         package,
         icon: None,
+        update: None,
     });
     state
         .plugins
@@ -1561,6 +1625,7 @@ fn install_package(
     archive: &[u8],
     grants: Vec<String>,
     reviewed_revision: Option<u64>,
+    downgrade_from: Option<String>,
     policy: Option<&AppPolicy>,
 ) -> Result<(), String> {
     let root = apps.packages.as_deref().ok_or(NO_PACKAGES)?;
@@ -1601,6 +1666,7 @@ fn install_package(
             manifest,
             grants,
             reviewed_revision,
+            downgrade_from,
             signature_proof,
             signed_by: signed.map(|signed| signed.signer),
             source: origin,
@@ -1696,6 +1762,9 @@ fn configure(
     // The inventory as saved: the policy's verdicts are applied to the answer, never
     // saved, so lifting a policy restores each app as its user left it (#578).
     let mut state = store.read_saved()?;
+    // Before the change as well as after it: one that removes or replaces an app installed
+    // before versions were recorded would otherwise lose its version (#563).
+    updates::record(&mut state);
     // The apps installed now, so that those this change uninstalls can be told
     // apart afterwards (their AppContainer profiles, on Windows).
     #[cfg(windows)]
@@ -1746,6 +1815,7 @@ fn configure(
             signature,
             key_id,
             reviewed_revision,
+            downgrade_from,
         } => {
             let (manifest, signed) = check_install(
                 &source,
@@ -1777,6 +1847,7 @@ fn configure(
                     manifest,
                     grants,
                     reviewed_revision,
+                    downgrade_from,
                     signature_proof,
                     signed_by: signed.map(|signed| signed.signer),
                     source: origin,
@@ -1789,6 +1860,7 @@ fn configure(
             package,
             grants,
             reviewed_revision,
+            downgrade_from,
         } => install_package(
             apps,
             &mut state,
@@ -1796,11 +1868,13 @@ fn configure(
             &package,
             grants,
             reviewed_revision,
+            downgrade_from,
             policy.as_deref(),
         )?,
         Configure::InstallCatalogPackage {
             grants,
             reviewed_revision,
+            downgrade_from,
             ..
         } => {
             let archive = downloaded.ok_or("The catalog package was not downloaded")?;
@@ -1811,6 +1885,7 @@ fn configure(
                 &archive,
                 grants,
                 reviewed_revision,
+                downgrade_from,
                 policy.as_deref(),
             )?;
         }
@@ -1818,8 +1893,10 @@ fn configure(
             id,
             revision,
             grants,
+            downgrade_from,
         } => {
             let next = take_revision(&mut state)?;
+            let floor = updates::floor(&state, &id);
             let app = state
                 .plugins
                 .iter_mut()
@@ -1856,6 +1933,7 @@ fn configure(
                 })
                 .transpose()?;
             validate_app(&target.manifest, &grants, core)?;
+            updates::check(floor.as_ref(), &target.manifest, downgrade_from.as_deref())?;
             check_unsigned_policy(
                 &target.manifest,
                 target.signature_proof.is_some(),
@@ -1969,6 +2047,7 @@ fn configure(
         }
     }
     apply_unsigned_policy(&mut state);
+    updates::record(&mut state);
     write(&*store.at, &state)?;
     // Under the same lock as every install, so no version is removed while one unpacks.
     if let Some(root) = &apps.packages {
@@ -2057,6 +2136,10 @@ struct ValidationReport {
     /// Who signed it, when the signature verified: the publisher delegated its namespace.
     #[serde(rename = "signedBy", skip_serializing_if = "Option::is_none")]
     signed_by: Option<trust::Signer>,
+    /// The highest version of the app installed or verified on this host, when the manifest
+    /// is older: installing it is a downgrade, confirmed by sending this back (#563).
+    #[serde(rename = "downgradeFrom", skip_serializing_if = "Option::is_none")]
+    downgrade_from: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -2377,6 +2460,7 @@ fn register_apps(
         apps.packages.is_some(),
     );
     let packages = apps.packages.clone();
+    let list_catalog = apps.catalog.clone();
     let runtime = apps.clone();
     resource::register(reg, path.clone(), core.clone(), cache.clone());
     availability::register(reg, path.clone(), core.clone(), cache.clone());
@@ -2396,11 +2480,13 @@ fn register_apps(
             let p = p.clone();
             let s = s.clone();
             let packages = packages.clone();
+            let catalog = list_catalog.clone();
             async move {
                 tokio::task::spawn_blocking(move || {
                     let mut state = p.read()?;
                     secret_store::report(s.as_ref(), &mut state);
                     report_icons(packages.as_deref(), &mut state);
+                    updates::report(&catalog, &mut state);
                     Ok(state)
                 })
                 .await
@@ -2447,8 +2533,8 @@ fn register_apps(
                     .await.map_err(|e| CapabilityError::Handler(e.to_string()))?
                     .map_err(CapabilityError::Handler)?;
                 let signature = input.signature.as_deref().map(|signature| (signature, input.key_id.as_deref()));
-                let (errors, permission_diff, signed_by) = match check_install(&input.manifest, &input.grants, signature, input.digests.as_deref(), &authority, &trust, c) {
-                    Err(problems) => (problems.0, None, None),
+                let (errors, permission_diff, signed_by, downgrade_from) = match check_install(&input.manifest, &input.grants, signature, input.digests.as_deref(), &authority, &trust, c) {
+                    Err(problems) => (problems.0, None, None, None),
                     Ok((manifest, signed)) => {
                         // Reported where the app writes or runs code: its kind for an executable
                         // app, else its actions, else its exec bindings.
@@ -2464,10 +2550,11 @@ fn register_apps(
                         let previous = state.plugins.iter().find(|app| app.manifest.id == manifest.id)
                             .map(|app| (&app.manifest, app.grants.as_slice(), app.revision));
                         let diff = errors.is_empty().then(|| permission_diff(previous, &manifest, &input.grants));
-                        (errors, diff, signed.map(|signed| signed.signer))
+                        let downgrade_from = updates::downgrade_from(updates::floor(&state, &manifest.id).as_ref(), &manifest.version);
+                        (errors, diff, signed.map(|signed| signed.signer), downgrade_from)
                     },
                 };
-                Ok::<_, CapabilityError>(ValidationReport { errors, permission_diff, signed_by })
+                Ok::<_, CapabilityError>(ValidationReport { errors, permission_diff, signed_by, downgrade_from })
             }
         },
     ));
@@ -3124,6 +3211,7 @@ pub(crate) mod tests {
                 source: previous.source,
                 installed_at: previous.installed_at,
                 package: previous.package,
+                downgrade_from: None,
             });
         }
         state.plugins.push(app);
@@ -3147,6 +3235,7 @@ pub(crate) mod tests {
             manifest: include_str!("../tests/fixtures/argocd-manifest.json").into(),
             grants: vec!["k8s.listCustomResource".into()],
             reviewed_revision: None,
+            downgrade_from: None,
         }
     }
     pub(super) fn configure(path: &Path, input: Value) -> Result<Inventory, String> {
@@ -3265,7 +3354,7 @@ pub(crate) mod tests {
         let rollback = |grants: Value, revision: u64| {
             configure(
                 &path,
-                json!({"action":"rollback","id":"org.example.argocd","revision":revision,"grants":grants}),
+                json!({"action":"rollback","id":"org.example.argocd","revision":revision,"grants":grants,"downgradeFrom":"0.3.0"}),
             )
         };
         assert!(rollback(json!([]), first).is_err());
@@ -3331,6 +3420,7 @@ pub(crate) mod tests {
                 key_id: None,
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: None,
+                downgrade_from: None,
             },
         )
         .unwrap();
@@ -4135,6 +4225,7 @@ pub(crate) mod tests {
                 manifest: source.to_string(),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: None,
+                downgrade_from: None,
             }
         };
         let state = mutate(
@@ -4348,6 +4439,7 @@ pub(crate) mod tests {
                 manifest: manifest(),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision,
+                downgrade_from: None,
             },
         )
         .unwrap()
@@ -4383,6 +4475,7 @@ pub(crate) mod tests {
                 manifest: declared.to_string(),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: None,
+                downgrade_from: None,
             },
         )
         .unwrap()
@@ -4584,6 +4677,7 @@ pub(crate) mod tests {
                     manifest: source.to_string(),
                     grants: vec!["k8s.listCustomResource".into()],
                     reviewed_revision,
+                    downgrade_from: None,
                 }
             )
             .is_err());
@@ -4609,6 +4703,7 @@ pub(crate) mod tests {
                     manifest: source.to_string(),
                     grants: vec!["k8s.listCustomResource".into()],
                     reviewed_revision,
+                    downgrade_from: None,
                 }
             )
             .is_err());
@@ -4710,6 +4805,7 @@ pub(crate) mod tests {
                             manifest: source.to_string(),
                             grants: vec!["k8s.listCustomResource".into()],
                             reviewed_revision: None,
+                            downgrade_from: None,
                         },
                     )
                     .unwrap();
@@ -4853,6 +4949,7 @@ pub(crate) mod tests {
             manifest: manifest.into(),
             grants: vec!["k8s.listCustomResource".into()],
             reviewed_revision: None,
+            downgrade_from: None,
         };
         let refused = mutate(&path, core.clone(), unsigned(official))
             .err()
@@ -4904,6 +5001,7 @@ pub(crate) mod tests {
             manifest: source.into(),
             grants: vec!["k8s.listCustomResource".into()],
             reviewed_revision: None,
+            downgrade_from: None,
         }
     }
     /// Acceptance (#559): a test publisher's key signs an app in its namespace, and the app
@@ -5045,6 +5143,7 @@ pub(crate) mod tests {
             manifest: manifest().replacen("org.example.argocd", id, 1),
             grants: vec!["k8s.listCustomResource".into()],
             reviewed_revision: None,
+            downgrade_from: None,
         };
         for id in ["org.srelens.argocd", "org.example.argocd"] {
             let refused = super::configure(
@@ -5070,6 +5169,7 @@ pub(crate) mod tests {
                 manifest: manifest_at("0.2.0"),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: Some(1),
+                downgrade_from: None,
             },
         )
         .unwrap();
@@ -5081,6 +5181,7 @@ pub(crate) mod tests {
                 id: "org.example.argocd".into(),
                 revision: 1,
                 grants: vec!["k8s.listCustomResource".into()],
+                downgrade_from: None,
             },
         )
         .err()
@@ -5229,6 +5330,7 @@ pub(crate) mod tests {
             manifest: source,
             grants: vec!["k8s.listCustomResource".into()],
             reviewed_revision: None,
+            downgrade_from: None,
         };
         let refused = mutate(&path, fake_core(), unsigned).err().unwrap();
         assert!(
@@ -5248,6 +5350,7 @@ pub(crate) mod tests {
             manifest: manifest().replacen("org.example.argocd", "org.Srelens.argocd", 1),
             grants: vec!["k8s.listCustomResource".into()],
             reviewed_revision: None,
+            downgrade_from: None,
         };
         let refused = mutate(&path, fake_core(), unsigned).err().unwrap();
         assert!(
@@ -5337,6 +5440,7 @@ pub(crate) mod tests {
                 id: "org.srelens.argocd".into(),
                 revision: app.history[0].revision,
                 grants: vec!["k8s.listCustomResource".into()],
+                downgrade_from: None,
             },
         )
         .err()
