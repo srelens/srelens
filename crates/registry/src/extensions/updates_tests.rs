@@ -156,6 +156,35 @@ fn an_app_installed_before_versions_were_recorded_is_recorded_by_the_next_change
     refused(install(&path, SIGNED, "0.2.0"));
 }
 
+/// An inventory from before #563 whose app went back from signed 0.3.0 to 0.2.0: only the
+/// kept version says so.
+fn went_back_before_versions_were_recorded() -> (tempfile::TempDir, PathBuf, Value) {
+    let (dir, path) = inventory_file();
+    install(&path, SIGNED, "0.3.0").unwrap();
+    install_confirmed(&path, SIGNED, "0.2.0", "0.3.0").unwrap();
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stored.as_object_mut().unwrap().remove("highestVersions");
+    (dir, path, stored)
+}
+
+#[test]
+fn a_newer_signed_version_kept_from_before_versions_were_recorded_counts() {
+    let (_dir, path, stored) = went_back_before_versions_were_recorded();
+    std::fs::write(&path, stored.to_string()).unwrap();
+    let reason = refused(install(&path, SIGNED, "0.2.5"));
+    assert!(reason.contains("older than 0.3.0"), "{reason}");
+}
+
+#[test]
+fn a_kept_version_whose_signature_does_not_verify_does_not_count() {
+    let (_dir, path, mut stored) = went_back_before_versions_were_recorded();
+    let kept = &mut stored["plugins"][0]["history"][0];
+    assert_eq!(kept["manifest"]["version"], "0.3.0");
+    kept["manifest"]["version"] = json!("9.0.0");
+    std::fs::write(&path, stored.to_string()).unwrap();
+    install(&path, SIGNED, "0.2.5").unwrap();
+}
+
 /// Nobody vouched for an unsigned app's version, so it is not kept once the app is gone,
 /// and an inventory with no signed app stays readable by a host from before #563.
 #[test]

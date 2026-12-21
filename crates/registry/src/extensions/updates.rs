@@ -65,6 +65,32 @@ pub(super) fn record(state: &mut Inventory) {
     }
 }
 
+/// Raises each app's highest verified version to a kept one that is newer and whose own
+/// signature still verifies: an app that went back to an older version before versions were
+/// recorded holds the newer one only there. Verifies nothing already recorded.
+pub(super) fn record_kept(state: &mut Inventory, trust: &TrustRoot) {
+    for app in &state.plugins {
+        for kept in &app.history {
+            let Some(proof) = &kept.signature_proof else {
+                continue;
+            };
+            let Ok(version) = Version::parse(&kept.manifest.version) else {
+                continue;
+            };
+            let recorded = state.highest_versions.get(&app.manifest.id);
+            let newer = recorded
+                .and_then(|recorded| Version::parse(recorded).ok())
+                .is_none_or(|recorded| older(&recorded, &version));
+            if newer && verify_proof(proof, &kept.manifest, kept.package.as_deref(), trust).is_ok()
+            {
+                state
+                    .highest_versions
+                    .insert(app.manifest.id.clone(), version.to_string());
+            }
+        }
+    }
+}
+
 /// Marks, for `extensions.list`, each app the cached catalog has a newer version of that
 /// this host can install, and each kept version that would be a downgrade. Never fetches:
 /// opening or refreshing the catalog does.

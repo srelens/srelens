@@ -752,6 +752,7 @@ fn read_saved_under<S: InventoryStore + ?Sized>(
             }
         }
     }
+    updates::record_kept(&mut state, trust);
     apply_unsigned_policy(&mut state);
     Ok(state)
 }
