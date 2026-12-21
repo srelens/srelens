@@ -1305,9 +1305,9 @@ On each `host/connect` the host checks, in order:
    the binding says `service`);
 3. the scope, read now with the user's credentials: the object and its selector, or the
    granted namespaces;
-4. the pod, which must exist, be in scope and be running. A Service resolves to one ready
-   pod it selects that the scope admits, and the tunnel stays on that pod: it does not
-   move. A pod that does not exist and one outside the scope are refused with the same
+4. the pod, which must exist, be in scope and be running. A Service resolves to one
+   running pod it selects that the scope admits, ready or not, and the tunnel stays on that
+   pod: it does not move. A pod that does not exist and one outside the scope are refused with the same
    message;
 5. the cluster's own port-forward, which RBAC (`pods/portforward`) still decides.
 

@@ -677,7 +677,7 @@ Each is in [the schema](../../schemas/sidecar-protocol.v0.3.json).
 - **The params.** `capability` names one of the app's declared bindings. `name` is the
   object whose selector is the scope, when the binding has one. `pod` or `service` names
   what to connect to: the pod itself, or a Service, which srelens resolves to one of its
-  ready pods. Name exactly one of `pod` and `service`. `capability` is an identifier, and
+  running pods, ready or not. Name exactly one of `pod` and `service`. `capability` is an identifier, and
   `name`, `pod` and `service` are Kubernetes object names, held to the shapes
   [the other calls](#the-calls) are. Nothing else is accepted.
 - **The result** is `{"pod": "<the pod connected to>"}`: for a Service, the pod it resolved
