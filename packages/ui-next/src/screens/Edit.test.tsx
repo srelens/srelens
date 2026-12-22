@@ -914,6 +914,38 @@ describe("a manifest behind the lock screen", () => {
     await waitFor(() => expect(latestEditor()?.value).toBe(LIVE_101));
   });
 
+  /** Apply or Delete confirmed and still running, then a lock and an unlock. */
+  async function slow(button: "Apply" | "Delete", call: typeof core.applyManifest) {
+    const { mount, view } = await edited();
+    let answer!: (out: unknown) => void;
+    call.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await userEvent.click(screen.getByRole("button", { name: button }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: button }));
+    await waitFor(() => expect(call).toHaveBeenCalled());
+    view.unmount();
+    mount();
+    await waitFor(() => expect(applyButton()).toHaveProperty("disabled", false));
+    return answer;
+  }
+  const NEWER = EDITED.replace("key: changed", "key: changed again");
+
+  it.each([
+    ["Apply", core.applyManifest, { documents: [{ kind: "ConfigMap", name: "web" }] }],
+    ["Delete", core.deleteResource, { ok: true }],
+  ] as const)("keeps text typed after the unlock when an earlier %s finishes", async (button, call, out) => {
+    const answer = await slow(button, call);
+    act(() => latestEditor().onChange(NEWER));
+    await act(async () => answer(out));
+    expect(latestEditor().value).toBe(NEWER);
+  });
+
+  it("reads the manifest again when an apply finishes after the unlock", async () => {
+    const answer = await slow("Apply", core.applyManifest);
+    core.getManifest.mockResolvedValue({ yaml: LIVE_101 });
+    await act(async () => answer({ documents: [{ kind: "ConfigMap", name: "web" }] }));
+    await waitFor(() => expect(latestEditor().value).toBe(LIVE_101));
+  });
+
   it("shows the draft and a retry when the manifest cannot be read after unlocking", async () => {
     const { mount, view } = await edited();
     view.unmount();

@@ -469,6 +469,10 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
    */
   const isSecret = !custom && kind === "Secret";
 
+  // Counts the applies that landed. Kept with the tab, so that one still
+  // running through a lock and an unlock makes the editor mounted NOW read the
+  // manifest again, not the one that sent it.
+  const [applies, setApplies] = useTabState(route, "applies", () => 0);
   const manifest = useResource(
     async () => {
       if (isSecret) {
@@ -488,7 +492,7 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
       if (out.error) throw new Error(out.error);
       return out.yaml ?? "";
     },
-    [pinned, kind, namespace, name],
+    [pinned, kind, namespace, name, applies],
     // An empty manifest is still a manifest that loaded.
     () => false,
   );
@@ -504,6 +508,11 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
   const [draft, setDraft] = useTabState<{ yaml: string; rv: string | null } | null>(route, "draft", () => null);
   const yaml = draft?.yaml ?? live ?? "";
   const dirty = draft !== null && draft.yaml !== live;
+  /**
+   * Drop the draft a finished write was about, and no other: after a lock and
+   * an unlock the reader can type on while that write is still running.
+   */
+  const settleDraft = () => setDraft((now) => (now?.yaml === draft?.yaml ? null : now));
   const analysis = useAnalysis(pinned, yaml);
   const liveRv = useMemo(() => parseResourceVersion(manifest.data ?? ""), [manifest.data]);
   const loadedRv = draft ? draft.rv : liveRv;
@@ -523,12 +532,12 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
     onApplied: () => {
       // The live object is now what was typed; the draft has nothing left to
       // say and the next load is the new baseline for "changed elsewhere".
-      setDraft(null);
+      settleDraft();
       setConfirming(false);
       // The panel closes with the draft it was comparing; left open, the
       // button read "Hide changes" over no panel at all.
       setShowChanges(false);
-      manifest.reload();
+      setApplies((n) => n + 1);
     },
   });
 
@@ -602,7 +611,7 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
       setDeleteError(describeError(out.error).detail);
       return;
     }
-    setDraft(null);
+    settleDraft();
     setDeleting(false);
     setDeleted(true);
     notify.success(`Deleted ${kind} ${name}`);
