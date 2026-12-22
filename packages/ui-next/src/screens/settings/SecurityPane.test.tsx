@@ -8,13 +8,16 @@ const core = vi.hoisted(() => ({
   vaultBiometricStatus: vi.fn(),
   vaultBiometricEnable: vi.fn(),
   vaultBiometricDisable: vi.fn(),
+  flushSettingsWrites: vi.fn(),
+  broadcast: vi.fn(),
 }));
 vi.mock("@srelens/core", async (orig) => ({
   ...(await orig<typeof import("@srelens/core")>()),
   ...core,
 }));
 
-import { isApplePlatform, setNotifier, type VaultBiometricStatus } from "@srelens/core";
+import { isApplePlatform, setNotifier, settingsStorage, type VaultBiometricStatus } from "@srelens/core";
+import { getIdleLockMinutes, IDLE_LOCK_KEY } from "../../lib/idleLock";
 import { hint } from "../../lib/shortcuts";
 import { MIN_PASSPHRASE_LENGTH, SecurityPane } from "./SecurityPane";
 
@@ -51,6 +54,9 @@ describe("SecurityPane", () => {
     core.vaultBiometricStatus.mockResolvedValue(SENSOR_OFF);
     core.vaultBiometricEnable.mockResolvedValue(undefined);
     core.vaultBiometricDisable.mockResolvedValue(undefined);
+    core.flushSettingsWrites.mockResolvedValue(undefined);
+    core.broadcast.mockResolvedValue(undefined);
+    settingsStorage.removeItem(IDLE_LOCK_KEY);
   });
 
   it("locks the vault and tells the shell to cover the window", async () => {
@@ -336,14 +342,47 @@ describe("SecurityPane", () => {
     expect(screen.queryByText(/no biometric sensor/i)).toBeNull();
   });
 
-  it("says the idle lock is not built rather than leaving it to be looked for", async () => {
+  /** Locking at launch is unconditional, so a switch would offer an "off" that does not exist. */
+  it("draws no switch for the lock at launch", async () => {
     render(<SecurityPane onLocked={() => {}} />);
-    expect(
-      await screen.findByText(/does not lock (itself )?when idle|no idle lock/i),
-    ).toBeTruthy();
+    expect(await screen.findByText(/starts locked every time/i)).toBeTruthy();
     expect(screen.queryByRole("switch", { name: /lock on launch/i })).toBeNull();
-    expect(screen.queryByRole("combobox", { name: /lock when idle/i })).toBeNull();
-    expect(screen.queryByText(/15 minutes/i)).toBeNull();
+  });
+
+  it("offers the idle lock's five choices, at 15 minutes until one is picked", () => {
+    render(<SecurityPane onLocked={() => {}} />);
+    const select = screen.getByRole<HTMLSelectElement>("combobox", { name: /lock when idle/i });
+    expect([...select.options].map((o) => o.text)).toEqual([
+      "Never",
+      "5 minutes",
+      "15 minutes",
+      "30 minutes",
+      "60 minutes",
+    ]);
+    expect(select.selectedOptions[0].text).toBe("15 minutes");
+  });
+
+  it("saves the choice", async () => {
+    render(<SecurityPane onLocked={() => {}} />);
+    const select = screen.getByRole<HTMLSelectElement>("combobox", { name: /lock when idle/i });
+    await userEvent.setup().selectOptions(select, "Never");
+    expect(getIdleLockMinutes()).toBe(0);
+    expect(select.selectedOptions[0].text).toBe("Never");
+  });
+
+  it("says so when the choice could not be saved", async () => {
+    core.flushSettingsWrites.mockRejectedValue(new Error("settings.json is read-only"));
+    render(<SecurityPane onLocked={() => {}} />);
+    await userEvent
+      .setup()
+      .selectOptions(screen.getByRole("combobox", { name: /lock when idle/i }), "5 minutes");
+    expect(await screen.findByText(/idle lock could not be saved/i)).toBeTruthy();
+  });
+
+  it("says what a lock leaves running and what it drops", () => {
+    render(<SecurityPane onLocked={() => {}} />);
+    expect(screen.getByText(/port-forwards, shells and helm operations keep running/i)).toBeTruthy();
+    expect(screen.getByText(/unsaved manifest/i)).toBeTruthy();
   });
 
   /**
