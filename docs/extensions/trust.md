@@ -306,7 +306,9 @@ A host from before step 3 is unaffected throughout: it reads `catalog.json`.
 - **Downgrades ([#563](https://github.com/srelens/srelens/issues/563)).** A replayed older
   catalog is refused, so the catalog cannot be rolled back to re-offer old releases as
   current. Installing an older signed release by other means (a pasted manifest, a
-  rollback) is still possible, and is #563's per-app version floor.
+  rollback) needs its own confirmation, against the highest version the host has verified
+  for that app ([distribution.md](distribution.md#updates-and-older-versions)). Refusing a
+  revoked version outright is #561's.
 - **Other catalogs ([#564](https://github.com/srelens/srelens/issues/564)).**
   `TrustRoot::from_signed_root` accepts any self-signed root document, and
   `SharedCatalog::with_trust` and `Apps::with_trust` verify against it. A user-imported

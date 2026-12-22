@@ -287,7 +287,7 @@ async fn an_update_that_drops_a_secret_or_changes_its_type_deletes_it() {
     // Rolling back does not bring the secrets back: they were deleted.
     reg.invoke(
         "extensions.configure",
-        json!({"action":"rollback","id":ID,"revision":revision,"grants":grants()}),
+        json!({"action":"rollback","id":ID,"revision":revision,"grants":grants(),"downgradeFrom":"2.0.0"}),
     )
     .await
     .unwrap();
@@ -312,7 +312,7 @@ async fn a_rollback_to_a_version_without_the_secret_deletes_it() {
 
     reg.invoke(
         "extensions.configure",
-        json!({"action":"rollback","id":ID,"revision":revision,"grants":["k8s.listCustomResource"]}),
+        json!({"action":"rollback","id":ID,"revision":revision,"grants":["k8s.listCustomResource"],"downgradeFrom":"2.0.0"}),
     )
     .await
     .unwrap();
