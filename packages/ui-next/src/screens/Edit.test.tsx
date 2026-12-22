@@ -67,6 +67,7 @@ import { EditResource, TEMPLATES } from "./Edit";
 import type { ClusterContext } from "@srelens/core";
 import { resetContexts, setContexts } from "../lib/clusters";
 import { defaultState } from "../lib/tabs";
+import { TabScope } from "../lib/tabScope";
 import * as store from "../lib/tabsStore";
 
 // The same jsdom gaps every screen with a Radix dialog or picker stubs.
@@ -838,5 +839,132 @@ describe("EditResource on a protected cluster (#101)", () => {
       expect(core.applyManifest).toHaveBeenCalledWith("prod-eu", TEMPLATES.Deployment("default"), false),
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});
+
+/**
+ * The lock screen replaces the tabs, so locking unmounts the editor and
+ * unlocking mounts it again (#367).
+ */
+describe("a manifest behind the lock screen", () => {
+  const LIVE_101 = LIVE.replace('"100"', '"101"');
+
+  function open(route: string) {
+    store.setState(defaultState([]));
+    store.openTab(route);
+    const { tabs, activeId } = store.currentWorkspace();
+    const tab = tabs.find((t) => t.id === activeId)!;
+    return () => {
+      editors.length = 0;
+      return render(
+        <TabScope.Provider value={tab.id}>
+          <EditResource route={tab.route} />
+        </TabScope.Provider>,
+      );
+    };
+  }
+
+  /** The editor with an unsaved change in it. */
+  async function edited() {
+    const mount = open(ROUTE);
+    const view = mount();
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+    act(() => latestEditor().onChange(EDITED));
+    return { mount, view };
+  }
+  const applyButton = () => screen.getByRole("button", { name: "Apply" });
+
+  it("comes back as it was typed", async () => {
+    const { mount, view } = await edited();
+    view.unmount();
+    mount();
+    await waitFor(() => expect(applyButton()).toHaveProperty("disabled", false));
+    expect(latestEditor().value).toBe(EDITED);
+  });
+
+  it("still says the object changed while it was locked", async () => {
+    const { mount, view } = await edited();
+    view.unmount();
+    core.getManifest.mockResolvedValue({ yaml: LIVE_101 });
+    core.diffManifest.mockResolvedValue({
+      documents: [{ kind: "ConfigMap", name: "web", currentResourceVersion: "101", current: "", proposed: "" }],
+    });
+    mount();
+    expect(await screen.findByText("Changed elsewhere", {}, { timeout: 3000 })).toBeTruthy();
+  });
+
+  it("starts from the live manifest again after Revert", async () => {
+    const { mount, view } = await edited();
+    await userEvent.click(screen.getByRole("button", { name: "Revert" }));
+    view.unmount();
+    mount();
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+  });
+
+  it("does not bring back a draft whose apply finished behind the lock", async () => {
+    const { mount, view } = await edited();
+    let answer!: (out: unknown) => void;
+    core.applyManifest.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await userEvent.click(applyButton());
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Apply" }));
+    view.unmount();
+    await act(async () => answer({ documents: [{ kind: "ConfigMap", name: "web" }] }));
+    core.getManifest.mockResolvedValue({ yaml: LIVE_101 });
+    mount();
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE_101));
+  });
+
+  it("shows the draft and a retry when the manifest cannot be read after unlocking", async () => {
+    const { mount, view } = await edited();
+    view.unmount();
+    core.getManifest.mockResolvedValueOnce({ error: "connection refused" });
+    mount();
+    expect(await screen.findByText(/Could not load ConfigMap web/)).toBeTruthy();
+    expect(latestEditor()?.value).toBe(EDITED);
+    expect(applyButton()).toHaveProperty("disabled", true);
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(applyButton()).toHaveProperty("disabled", false));
+    expect(latestEditor().value).toBe(EDITED);
+  });
+
+  it("drops the draft of a resource deleted from the editor", async () => {
+    const { mount, view } = await edited();
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await screen.findByText("ConfigMap web was deleted");
+    view.unmount();
+    core.getManifest.mockResolvedValue({ error: "not found" });
+    mount();
+    expect(await screen.findByText(/Could not load ConfigMap web/)).toBeTruthy();
+    expect(editors).toHaveLength(0);
+  });
+
+  it("brings a new resource back with its template and namespace", async () => {
+    const mount = open("/new/prod-eu");
+    const view = mount();
+    await pick("Template", "Service");
+    await pick("Namespace", "payments");
+    act(() => latestEditor().onChange("kind: Service # mine"));
+    view.unmount();
+    mount();
+    expect(latestEditor().value).toBe("kind: Service # mine");
+    expect(screen.getByRole("combobox", { name: "Template" }).textContent).toContain("Service");
+    expect(screen.getByRole("combobox", { name: "Namespace" }).textContent).toContain("payments");
+  });
+
+  it("keeps the cluster a bare /new was opened on", async () => {
+    const mount = open("/new");
+    const view = mount();
+    act(() => latestEditor().onChange("kind: Service # mine"));
+    view.unmount();
+    const before = { ...active };
+    Object.assign(active, { name: "prod-us", stableId: "prod-us", key: "prod-us" });
+    try {
+      mount();
+      await userEvent.click(screen.getByRole("button", { name: "Dry run" }));
+      expect(core.validateManifest).toHaveBeenLastCalledWith("prod-eu", "kind: Service # mine");
+    } finally {
+      Object.assign(active, before);
+    }
   });
 });

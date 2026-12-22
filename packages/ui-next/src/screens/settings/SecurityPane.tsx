@@ -259,12 +259,14 @@ export function SecurityPane({ onLocked }: SecurityPaneProps) {
         </p>
         {/* The half of the sentence §23 leaves out: what a lock does not touch,
             and what it does. The cover unmounts the tabs, so anything typed
-            and not applied goes with them. */}
+            and not applied goes with them, except what a tab keeps
+            (`lib/tabState`). */}
         <p className="mt-2 text-[0.75rem] leading-relaxed text-muted">
           Locking seals the vault; it does not close what is already open. Port-forwards, shells and
           Helm operations keep running. A bearer token the MCP server has already handed out, and
-          cluster connections already made, keep working until srelens restarts. Text you have not
-          applied, such as an unsaved manifest, is dropped, and a streaming app operation is stopped.
+          cluster connections already made, keep working until srelens restarts. A manifest you are
+          editing is still there when you unlock. Other text you have not applied, such as Helm
+          values, is dropped, and a streaming app operation is stopped.
         </p>
         {/* flex-wrap rather than a fixed row: the second label is the longer of
             the two and grows in translation, and a flex child with nothing to
