@@ -1840,6 +1840,33 @@ describe("Window lock cover", () => {
     }
   });
 
+  it.each(["the lock chord", "the idle lock"])("brings a half-made manifest back after %s", async (how) => {
+    // jsdom has no layout, and the picker scrolls its list.
+    window.HTMLElement.prototype.scrollIntoView ??= () => {};
+    await booted();
+    act(() => store.openTab("/new/prod", { clusterName: "prod" }));
+    const template = () => screen.getByRole("combobox", { name: "Template" });
+    await userEvent.click(template());
+    await userEvent.click(await screen.findByRole("option", { name: "Service" }));
+    await waitFor(() => expect(template().textContent).toContain("Service"));
+
+    vaultStatus.mockResolvedValue(VAULT_SEALED);
+    if (how === "the idle lock") {
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+      fireEvent.wheel(window);
+      now.mockRestore();
+    } else {
+      fireEvent.keyDown(window, { key: "L", metaKey: true, shiftKey: true });
+    }
+    expect(await screen.findByText("Workspace locked")).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Template", hidden: true })).toBeNull();
+
+    await userEvent.type(screen.getByLabelText("Master passphrase"), "hunter2");
+    vaultStatus.mockResolvedValue(VAULT_OPEN);
+    await userEvent.click(screen.getByRole("button", { name: "Unlock workspace" }));
+    await waitFor(() => expect(template().textContent).toContain("Service"));
+  });
+
   it("leaves the lock chord to the browser in web mode, where there is no vault", async () => {
     isTauri.mockReturnValue(false);
     await booted();

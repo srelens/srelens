@@ -389,7 +389,7 @@ describe("SecurityPane", () => {
   it("says what a lock leaves running and what it drops", () => {
     render(<SecurityPane onLocked={() => {}} />);
     expect(screen.getByText(/port-forwards, shells and helm operations keep running/i)).toBeTruthy();
-    expect(screen.getByText(/unsaved manifest/i)).toBeTruthy();
+    expect(screen.getByText(/manifest you are editing is still there/i)).toBeTruthy();
   });
 
   /**
