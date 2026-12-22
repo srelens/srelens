@@ -230,6 +230,22 @@ describe("Access", () => {
     await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", SUBJECTS[2], ["ops"]));
   });
 
+  it("drops the added groups when another user is chosen", async () => {
+    const bob = { kind: "User", name: "bob", namespace: null };
+    core.rbacSubjects.mockResolvedValue({ subjects: [...SUBJECTS, bob], unread: [] });
+    render(<Access route="/access" />);
+    await user.click(await screen.findByRole("radio", { name: "Users" }));
+    await pick(/^ana/);
+    await user.click(await screen.findByRole("combobox", { name: "Groups this user is in" }));
+    await user.click(await screen.findByRole("option", { name: /^ops/ }));
+    await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", SUBJECTS[2], ["ops"]));
+    await user.keyboard("{Escape}");
+    await pick(/^bob/);
+    // Ana's groups are not Bob's: kept, they would show Bob access he does not have.
+    await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", bob, []));
+    expect(core.subjectAccess).not.toHaveBeenCalledWith("prod", bob, ["ops"]);
+  });
+
   it("drops the chosen subject when the kind changes", async () => {
     render(<Access route="/access" />);
     await pick(/^ci\/builder/);

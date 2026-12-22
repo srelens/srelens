@@ -116,7 +116,11 @@ function AccessExplorer({ title, context }: { title: string; context: ClusterCon
           <Combobox
             ariaLabel="Subject"
             value={subject ? subjectLabel(subject) : ""}
-            onValueChange={(label) => setSubject(ofKind.find((s) => subjectLabel(s) === label) ?? null)}
+            onValueChange={(label) => {
+              setSubject(ofKind.find((s) => subjectLabel(s) === label) ?? null);
+              // The groups were said of the subject before, not of this one.
+              setGroups([]);
+            }}
             options={ofKind.map((s) => ({ value: subjectLabel(s) }))}
             // A refused list leaves the count unknown, so none is given.
             placeholder={refused ? `Choose a ${kind}` : `Choose from ${plural(ofKind.length, kind)}`}
