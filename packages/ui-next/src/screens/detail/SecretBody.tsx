@@ -20,6 +20,7 @@ import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Popover, 
 import { FailureAlert } from "../../lib/errorCopy";
 import { Icons } from "../../lib/icons";
 import { useProtectedConfirm } from "../../lib/protectedConfirm";
+import { useLockState } from "../../lib/tabState";
 import { saveOrDownload } from "../../lib/saveOrDownload";
 import { Section } from "./Section";
 import { AnnotationLines, StringList } from "./sections";
@@ -128,12 +129,15 @@ const CERTIFICATE_COLUMNS: Column<CertificateRow>[] = [
  * merely out of reach, and the label beside it says why.
  */
 function SecretEntry({
+  id,
   name,
   value,
   state,
   save,
   cluster,
 }: {
+  /** The Secret and the key, as one string: what a kept draft belongs to. */
+  id: string;
   name: string;
   value: string;
   state: SecretDataState;
@@ -141,13 +145,22 @@ function SecretEntry({
   /** The cluster a save writes to; a protected one asks for its name first (#101). */
   cluster: string;
 }) {
-  const [revealed, setRevealed] = useState(false);
   // The draft while editing; `null` when not. Edited in place, over the
-  // revealed value, and only there: Hide drops the draft with the value.
-  const [draft, setDraft] = useState<string | null>(null);
+  // revealed value, and only there: Hide drops the draft with the value, and so
+  // does closing the pane. A lock does not. `from` is the value it was started
+  // over, because the values are read again after the unlock. `saving` is set
+  // while exactly this text is being saved.
+  const [draft, setDraft] = useLockState<{ text: string; from: string; saving?: boolean } | null>(`secret ${id}`, () => null);
+  const [revealed, setRevealed] = useState(draft !== null);
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState("");
   const available = hasValues(state);
+  // A save still running when the workspace locked cannot close the editor
+  // that comes back. The values read after it can: the cluster holds this text.
+  if (available && !busy && draft?.saving && draft.text === decodeText(value)) {
+    setDraft(null);
+    setRevealed(false);
+  }
   const shown = available && revealed;
   const editing = shown && draft !== null;
   // A value that is not text cannot go back through `stringData` unchanged.
@@ -164,10 +177,13 @@ function SecretEntry({
     if (draft === null || !save || !typed.ready) return;
     setBusy(true);
     setSaveError("");
-    const error = await save(name, draft);
+    setDraft({ ...draft, saving: true });
+    const error = await save(name, draft.text);
     setBusy(false);
-    if (error) setSaveError(error);
-    else stopEditing();
+    if (error) {
+      setSaveError(error);
+      setDraft({ ...draft, saving: false });
+    } else stopEditing();
   }
 
   return (
@@ -178,7 +194,7 @@ function SecretEntry({
           {!available && <span className="text-[0.75rem] text-muted">{withheldReason(state)}</span>}
           {shown && !editing && <CopyButton iconOnly label={`Copy ${name}`} text={() => decodeBase64(value)} />}
           {editable && !editing && (
-            <Button type="button" variant="ghost" size="xs" aria-label={`Edit ${name}`} onClick={() => setDraft(decodeText(value))}>
+            <Button type="button" variant="ghost" size="xs" aria-label={`Edit ${name}`} onClick={() => setDraft({ text: decodeText(value), from: value })}>
               Edit
             </Button>
           )}
@@ -200,11 +216,16 @@ function SecretEntry({
         <div className="flex flex-col gap-2">
           <TextArea
             aria-label={`Value for ${name}`}
-            value={draft}
-            onValueChange={setDraft}
-            rows={Math.min(12, Math.max(2, draft.split("\n").length))}
+            value={draft.text}
+            onValueChange={(text) => setDraft({ text, from: draft.from })}
+            rows={Math.min(12, Math.max(2, draft.text.split("\n").length))}
             disabled={busy}
           />
+          {value !== draft.from && draft.text !== decodeText(value) && !busy && (
+            <p className="text-[0.75rem] text-warn">
+              This value changed in the cluster since you started editing. Saving replaces it.
+            </p>
+          )}
           {typed.field}
           {saveError && <FailureAlert title={`Could not save ${name}`} error={saveError} />}
           <div className="flex items-center gap-2">
@@ -261,7 +282,18 @@ function decodeText(base64: string, fatal = false): string {
  * refusal intact — so this section is drawn in full either way, and only the
  * per-key value is withheld.
  */
-function SecretDataSection({ state, save, cluster }: { state: SecretDataState; save?: SaveValue; cluster: string }) {
+function SecretDataSection({
+  id,
+  state,
+  save,
+  cluster,
+}: {
+  /** Which Secret this is. */
+  id: string;
+  state: SecretDataState;
+  save?: SaveValue;
+  cluster: string;
+}) {
   const keys = Object.keys(state.data);
   return (
     // Remembered as `Data`, not as `Data (3 keys)`: the heading counts what
@@ -273,7 +305,15 @@ function SecretDataSection({ state, save, cluster }: { state: SecretDataState; s
       ) : (
         <div className="flex flex-col gap-4">
           {keys.map((key) => (
-            <SecretEntry key={key} name={key} value={str(state.data[key])} state={state} save={save} cluster={cluster} />
+            <SecretEntry
+              key={`${id} ${key}`}
+              id={`${id} ${key}`}
+              name={key}
+              value={str(state.data[key])}
+              state={state}
+              save={save}
+              cluster={cluster}
+            />
           ))}
         </div>
       )}
@@ -775,6 +815,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
   const namespace = str(meta.namespace);
   const name = str(meta.name);
   const state = useSecretData(context, namespace, name, redacted);
+  const id = JSON.stringify([context, namespace, name]);
   // In-place edit of one revealed value (#1128). Not on a static preview (no
   // cluster to write to) nor an immutable Secret (the apiserver refuses).
   // A saved value is read again for every surface, the TLS facts included.
@@ -783,7 +824,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       ? async (key, plaintext) => {
           const out = await updateConfigData(context, "Secret", namespace, name, { [key]: plaintext });
           if (out.error) return out.error;
-          readAgain(JSON.stringify([context, namespace, name]));
+          readAgain(id);
           return undefined;
         }
       : undefined;
@@ -801,7 +842,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       <>
         {refusal}
         <TlsSection state={state} />
-        <SecretDataSection state={state} save={save} cluster={context} />
+        <SecretDataSection id={id} state={state} save={save} cluster={context} />
       </>
     );
   }
@@ -810,7 +851,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       <>
         {refusal}
         <DockerSection state={state} type={type} />
-        <SecretDataSection state={state} save={save} cluster={context} />
+        <SecretDataSection id={id} state={state} save={save} cluster={context} />
       </>
     );
   }
@@ -820,7 +861,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       {/* `getObject` blanks the VALUES and keeps the KEYS, so the count is a
           fact on every path — including a refused one. */}
       <GeneralSection object={object} keyCount={Object.keys(state.data).length} />
-      <SecretDataSection state={state} save={save} cluster={context} />
+      <SecretDataSection id={id} state={state} save={save} cluster={context} />
     </>
   );
 }

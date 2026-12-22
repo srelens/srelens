@@ -17,9 +17,9 @@ are in srelens/srelens.
 
 The new desktop design now locks after 15 minutes without a key, click or scroll in any
 srelens window. **Settings → Security → Lock when idle** changes the time or turns it off.
-Port-forwards, shells and Helm operations keep running behind the lock, and a manifest you
-are editing is still there when you unlock. Other text you have not applied, such as Helm
-values, is dropped. *Lock now* does the same (srelens/srelens#367).
+Port-forwards, shells and Helm operations keep running behind the lock, and manifests,
+Helm values and Secret values you are editing are still there when you unlock. Other text you
+have not applied, such as a pasted kubeconfig, is dropped. *Lock now* does the same (srelens/srelens#367).
 
 ### App updates and older versions
 

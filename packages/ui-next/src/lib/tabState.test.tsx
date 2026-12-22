@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ClusterContext } from "@srelens/core";
 import { defaultState } from "./tabs";
 import { TabScope } from "./tabScope";
-import { useTabState } from "./tabState";
+import { useLockState, useTabState } from "./tabState";
+import { lockWorkspace, resetLock } from "../shell/LockGate";
 import * as store from "./tabsStore";
 
 const ROUTE = "/new/prod";
@@ -94,5 +95,67 @@ describe("useTabState", () => {
     expect(result.current[0]).toBe("typed");
     unmount();
     expect(mount(null).result.current[0]).toBe("first");
+  });
+});
+
+describe("useLockState", () => {
+  function carry(name = "text", first = "first") {
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <TabScope.Provider value={tab}>{children}</TabScope.Provider>
+    );
+    return renderHook(() => useLockState(name, () => first), { wrapper });
+  }
+  let tab: string | null;
+  beforeEach(() => {
+    resetLock();
+    tab = activeId();
+  });
+  afterEach(resetLock);
+
+  /** The lock screen replaces the tabs; unlocking mounts them again. */
+  function lock(view: { unmount(): void }) {
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+  }
+
+  it("gives back what a lock took off the screen", () => {
+    const view = carry();
+    act(() => view.result.current[1]("typed"));
+    lock(view);
+    expect(carry().result.current[0]).toBe("typed");
+  });
+
+  it("forgets when the screen goes for any other reason", () => {
+    const view = carry();
+    act(() => view.result.current[1]("typed"));
+    view.unmount();
+    expect(carry().result.current[0]).toBe("first");
+  });
+
+  it("gives it back once", () => {
+    const view = carry();
+    act(() => view.result.current[1]("typed"));
+    lock(view);
+    carry().unmount();
+    expect(carry().result.current[0]).toBe("first");
+  });
+
+  it("does not bring back a tab that closed behind the lock", () => {
+    const view = carry();
+    act(() => view.result.current[1]("typed"));
+    const open = store.getState();
+    lock(view);
+    store.closeTab(tab!);
+    store.setState(open);
+    expect(carry().result.current[0]).toBe("first");
+  });
+
+  it("is plain state outside a tab", () => {
+    tab = null;
+    const view = carry();
+    act(() => view.result.current[1]("typed"));
+    lock(view);
+    expect(carry().result.current[0]).toBe("first");
   });
 });
