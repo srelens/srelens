@@ -24,6 +24,7 @@ import { Forwards } from "../screens/Forwards";
 import { Logs, logsRoute } from "../screens/Logs";
 import { ResourceDetailScreen, Resources } from "../screens/Resources";
 import { Settings } from "../screens/Settings";
+import { Access } from "../screens/Access";
 import { Topology } from "../screens/Topology";
 import { Terminals } from "../screens/Terminals";
 import { Helm } from "../screens/Helm";
@@ -380,6 +381,11 @@ suite("screenFor", () => {
     // Appearance pane's design toggle, the Security pane's `Lock now` and the
     // MCP token all unreachable in the design that owns them.
     expect(screenFor("/settings")).toBe(Settings);
+  });
+
+  it("resolves the access explorer, and names its cluster (#157)", () => {
+    expect(describe("/access", "prod")).toMatchObject({ title: "Access explorer", sub: "prod", kind: "access" });
+    expect(screenFor("/access")).toBe(Access);
   });
 
   it("resolves the topology screen", () => {

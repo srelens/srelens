@@ -1911,6 +1911,45 @@ async fn run_suite() {
         .iter()
         .any(|b| b["name"] == ROLEBINDING && b["kind"] == "RoleBinding"));
 
+    // --- subjectAccess: the payloads `packages/core/src/lib/subjectAccess.ts`
+    // sends. Only a cluster can prove the groups it puts a ServiceAccount in:
+    // `system:discovery` reaches it through `system:authenticated`.
+    let out = h
+        .ok("k8s.rbacSubjects", json!({ "context": ctx }))
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    assert!(out["subjects"].as_array().unwrap().contains(
+        &json!({ "kind": "ServiceAccount", "name": SA, "namespace": NS })
+    ));
+
+    let out = h
+        .ok(
+            "k8s.subjectAccess",
+            json!({
+                "context": ctx, "kind": "ServiceAccount", "name": SA, "namespace": NS, "groups": []
+            }),
+        )
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    let grants = out["grants"].as_array().unwrap();
+    let position = grants
+        .iter()
+        .position(|g| g["name"] == ROLEBINDING && g["namespace"] == NS)
+        .expect("the fixture's RoleBinding applies");
+    assert_eq!(grants[position]["roleState"], "found");
+    assert!(grants.iter().any(|g| g["name"] == "system:discovery"));
+    assert!(
+        out["permissions"].as_array().unwrap().iter().any(|p| {
+            p["namespace"] == NS
+                && p["verbs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["grants"].as_array().unwrap().contains(&json!(position)))
+        }),
+        "the bound Role's rules are in the answer: {out}"
+    );
+
     let out = h
         .ok(
             "k8s.podsForPvc",

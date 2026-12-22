@@ -107,6 +107,7 @@ export * from "./lib/updateNotes";
 export * from "./lib/watch";
 export * from "./lib/webClusters";
 export * from "./lib/webKubeconfigs";
+export * from "./lib/subjectAccess";
 export * from "./lib/topology";
 export * from "./lib/workloads";
 

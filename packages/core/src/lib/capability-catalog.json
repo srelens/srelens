@@ -1060,6 +1060,15 @@
     "confirm": null
   },
   {
+    "id": "k8s.rbacSubjects",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.requestCordonNode",
     "readOnly": false,
     "destructive": false,
@@ -1139,6 +1148,15 @@
     "sensitive": false,
     "impact": "medium",
     "confirm": "Write the action's status condition[ on {resource}][ in cluster {cluster}]? The controller acts on it."
+  },
+  {
+    "id": "k8s.subjectAccess",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
   },
   {
     "id": "k8s.synthesizeClusterKubeconfig",
