@@ -1599,6 +1599,21 @@ describe("Helm — a dialog open across a cluster switch", () => {
     ).toBeTruthy();
   });
 
+  it("does not take the other cluster's revision for the release's own", async () => {
+    openBoth();
+    await ready();
+    await userEvent.click(
+      within(rowFor("checkout", "checkout")).getByRole("button", { name: "Upgrade checkout" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    core.listHelmReleases.mockResolvedValue({
+      releases: RELEASES.map((r) => (r.name === "checkout" && r.namespace === "checkout" ? { ...r, revision: 7 } : r)),
+    });
+    switchTo("stage");
+    await waitFor(() => expect(cell(rowFor("checkout", "checkout"), "Rev")).toBe("7"));
+    expect(within(dialog).queryByText(/is at revision/i)).toBeNull();
+  });
+
   it("keeps quiet about the cluster while the rail has not moved", async () => {
     openBoth();
     await ready();

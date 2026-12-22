@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { K8sObject, PodMetric, PodSummary } from "@srelens/core";
 
@@ -830,6 +830,49 @@ describe("an edited value behind the lock screen", () => {
     expect(await screen.findByText(/changed in the cluster/i)).toBeTruthy();
     expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited`);
     expect(documentContains("fixture-rotated")).toBe(false);
+  });
+
+  /** Save pressed, and the cluster yet to answer. */
+  async function saving() {
+    const view = await edited();
+    let answer!: (out: { ok: boolean }) => void;
+    updateConfigData.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    const land = async () => {
+      getSecret.mockResolvedValue({ data: { token: btoa(`${FIXTURE_VALUE}-edited`) } });
+      await act(async () => answer({ ok: true }));
+    };
+    return { view, land };
+  }
+
+  it("does not come back once its save finished behind the lock", async () => {
+    const { view, land } = await saving();
+    lock(view);
+    await land();
+    mount();
+    await revealable();
+    expect(box()).toBeNull();
+    expect(documentContains(FIXTURE_VALUE)).toBe(false);
+  });
+
+  it("closes when its save finishes after the unlock", async () => {
+    const { view, land } = await saving();
+    lock(view);
+    mount();
+    await waitFor(() => expect(box()).not.toBeNull());
+    await land();
+    await waitFor(() => expect(box()).toBeNull());
+  });
+
+  it("keeps what was typed after the unlock when the earlier save finishes", async () => {
+    const { view, land } = await saving();
+    lock(view);
+    mount();
+    await waitFor(() => expect(box()).not.toBeNull());
+    await userEvent.type(box()!, "-more");
+    await land();
+    expect(await screen.findByText(/changed in the cluster/i)).toBeTruthy();
+    expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited-more`);
   });
 
   it("does not turn up on another Secret with the same key", async () => {

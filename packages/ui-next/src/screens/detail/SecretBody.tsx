@@ -154,6 +154,12 @@ function SecretEntry({
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState("");
   const available = hasValues(state);
+  // A save still running when the workspace locked cannot close the editor
+  // that comes back. The values read after it can: the cluster holds this text.
+  if (available && !busy && draft && value !== draft.from && draft.text === decodeText(value)) {
+    setDraft(null);
+    setRevealed(false);
+  }
   const shown = available && revealed;
   const editing = shown && draft !== null;
   // A value that is not text cannot go back through `stringData` unchanged.

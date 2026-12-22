@@ -897,7 +897,13 @@ function HelmReleases({
           valuesUnavailable={pending.valuesUnavailable}
           history={pending.history}
           revision={pending.revision}
-          latestRevision={releases.find((r) => r.name === pending.release && r.namespace === pending.namespace)?.revision}
+          // Only while the list is the dialog's own cluster's: another one can
+          // hold a release of the same name.
+          latestRevision={
+            pending.context === name
+              ? releases.find((r) => r.name === pending.release && r.namespace === pending.namespace)?.revision
+              : undefined
+          }
           extraKubeconfigs={files}
           onClose={() => setPending(null)}
         />
