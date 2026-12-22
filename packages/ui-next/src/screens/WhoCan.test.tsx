@@ -43,6 +43,7 @@ const KINDS = [
   kind("apps", "Deployment", "deployments"),
   kind("", "Node", "nodes", false),
   kind("", "Pod", "pods"),
+  kind("rbac.authorization.k8s.io", "ClusterRole", "clusterroles", false),
 ];
 
 function answer(over: Partial<WhoCan> = {}): WhoCan {
@@ -128,6 +129,16 @@ describe("WhoCan", () => {
     await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
       expect.objectContaining({ resource: "nodes", namespace: "" })));
     expect(screen.queryByRole("combobox", { name: "Namespace" })).toBeNull();
+  });
+
+  it("offers a namespace for binding a ClusterRole, which can be allowed in one", async () => {
+    await ask(/^bind$/, /^clusterroles\.rbac/);
+    await choose("Namespace", /^ci$/);
+    await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
+      expect.objectContaining({ verb: "bind", resource: "clusterroles", namespace: "ci" })));
+    await choose("Verb", /^get$/);
+    await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
+      expect.objectContaining({ verb: "get", namespace: "" })));
   });
 
   it("gives each subject a row per binding, counted once, with links to the binding and role", async () => {

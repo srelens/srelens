@@ -564,6 +564,14 @@ fn is_cluster_scoped(input: &WhoCanIn, served: &DiscoveryIndex) -> bool {
     if input.verb == "impersonate" {
         return plural != "serviceaccounts";
     }
+    // A RoleBinding may refer to a ClusterRole, and `bind` is then asked in the
+    // RoleBinding's namespace. `*` takes in `bind`.
+    if matches!(input.verb.as_str(), "bind" | "*")
+        && input.group == "rbac.authorization.k8s.io"
+        && plural == "clusterroles"
+    {
+        return false;
+    }
     served
         .all_resources()
         .iter()
@@ -1399,6 +1407,12 @@ mod tests {
         for (group, kind, plural, namespaced) in [
             ("", "Node", "nodes", false),
             ("", "Pod", "pods", true),
+            (
+                "rbac.authorization.k8s.io",
+                "ClusterRole",
+                "clusterroles",
+                false,
+            ),
             // The same plural in two groups, with two scopes.
             ("metrics.k8s.io", "PodMetrics", "pods", false),
         ] {
@@ -1421,6 +1435,14 @@ mod tests {
         assert!(!scoped("get", "", "pods"));
         assert!(!scoped("create", "", "pods/exec"));
         assert!(scoped("get", "metrics.k8s.io", "pods"));
+        // A RoleBinding to a ClusterRole asks for `bind` in its own namespace.
+        assert!(!scoped("bind", "rbac.authorization.k8s.io", "clusterroles"));
+        assert!(!scoped("*", "rbac.authorization.k8s.io", "clusterroles"));
+        assert!(scoped(
+            "escalate",
+            "rbac.authorization.k8s.io",
+            "clusterroles"
+        ));
         // Nobody serves these; the API server asks about them with no namespace.
         assert!(scoped("impersonate", "", "users"));
         assert!(!scoped("impersonate", "", "serviceaccounts"));

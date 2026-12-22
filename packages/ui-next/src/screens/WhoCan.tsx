@@ -75,7 +75,9 @@ export function WhoCan({ cluster, children }: { cluster: string; children: React
   const namespaces = useResource(async () => (await listNamespaces(cluster)).namespaces ?? [], [cluster]);
   const resources = useMemo(() => resourcesOf(kinds.data ?? []), [kinds.data]);
   const resource = resources.get(chosen);
-  const narrows = !!namespaces.data?.length && !resource?.clusterScoped;
+  // A RoleBinding may refer to a ClusterRole, so `bind` can be allowed in one namespace.
+  const inNamespace = !resource?.clusterScoped || (verb === "bind" && chosen === "clusterroles.rbac.authorization.k8s.io");
+  const narrows = !!namespaces.data?.length && inNamespace;
   const action: AccessAction | null =
     verb && resource
       ? { verb, group: resource.group, resource: resource.resource, namespace: narrows ? namespace : "" }
