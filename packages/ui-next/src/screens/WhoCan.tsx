@@ -198,12 +198,20 @@ function Allowed({ cluster, answer, onRetry }: { cluster: string; answer: WhoCan
 }
 
 /**
- * One of Kubernetes' own components, through the binding Kubernetes made for
- * it. Both names count: someone else added to such a binding is not one.
+ * One of Kubernetes' own components, holding the role Kubernetes made for it.
+ *
+ * Narrow on purpose: these rows come last, so a wrong yes hides a finding and
+ * a wrong no only lists a component early. Someone added to such a binding, a
+ * binding remade with another role, and every group (`system:unauthenticated`
+ * is anyone at all) stay with the rest.
  */
 const isBuiltIn = ({ subject, grant }: Row) =>
-  grant.name.startsWith("system:")
-  && (subject.kind === "ServiceAccount" ? subject.namespace === "kube-system" : subject.name.startsWith("system:"));
+  grant.roleName === grant.name
+  && (subject.kind === "ServiceAccount"
+    ? subject.namespace === "kube-system" && grant.name === `system:controller:${subject.name}`
+    : subject.kind === "User" && COMPONENT_USERS.includes(subject.name) && grant.name.startsWith("system:"));
+
+const COMPONENT_USERS = ["system:kube-controller-manager", "system:kube-scheduler", "system:kube-proxy"];
 
 const subjectKey = (s: SubjectRef) => JSON.stringify([s.kind, s.namespace, s.name]);
 

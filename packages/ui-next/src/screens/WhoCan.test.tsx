@@ -150,13 +150,27 @@ describe("WhoCan", () => {
       answer: answer({
         grants: [
           {
-            ...wide, name: "system:controller:job", roleName: "system:controller:job",
+            ...wide, name: "system:controller:job-controller", roleName: "system:controller:job-controller",
             matched: [
               { kind: "ServiceAccount", name: "job-controller", namespace: "kube-system" },
               // Added by hand to a built-in binding: exactly who an audit is for.
               { kind: "User", name: "mallory", namespace: null },
             ],
           },
+          // Everyone at all, however Kubernetes spells it.
+          {
+            ...wide, name: "system:open", roleName: "system:open",
+            matched: [
+              { kind: "User", name: "system:anonymous", namespace: null },
+              { kind: "Group", name: "system:unauthenticated", namespace: null },
+            ],
+          },
+          // Kubernetes' own binding, remade to grant another role.
+          {
+            ...wide, name: "system:controller:node-controller", roleName: "cluster-admin",
+            matched: [{ kind: "ServiceAccount", name: "node-controller", namespace: "kube-system" }],
+          },
+          { ...wide, name: "system:kube-scheduler", roleName: "system:kube-scheduler", matched: [{ kind: "User", name: "system:kube-scheduler", namespace: null }] },
           // Not Kubernetes' own, for all that it lives beside them.
           { ...wide, name: "backup", roleName: "backup", matched: [{ kind: "ServiceAccount", name: "backup", namespace: "kube-system" }] },
         ],
@@ -165,7 +179,10 @@ describe("WhoCan", () => {
     await ask(/^delete$/, /^pods$/);
     await screen.findByText("Kubernetes' own components");
     const text = document.querySelector("tbody")!.textContent!;
-    const order = ["mallory", "kube-system/backup", "Kubernetes' own components", "kube-system/job-controller"];
+    const order = [
+      "mallory", "system:anonymous", "system:unauthenticated", "kube-system/node-controller", "kube-system/backup",
+      "Kubernetes' own components", "kube-system/job-controller", "system:kube-scheduler",
+    ];
     expect([...order].sort((a, b) => text.indexOf(a) - text.indexOf(b))).toEqual(order);
   });
 
