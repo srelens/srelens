@@ -49,6 +49,7 @@ import {
 import { Icons } from "../lib/icons";
 import { describe } from "../lib/routes";
 import { useNamespaces, useFallbackNamespace, useSetNamespaces } from "../lib/workspace";
+import { useLockState } from "../lib/tabState";
 import { HelmOpDialog } from "./helm/HelmOpDialog";
 import { ReleasePane, type PaneRelease } from "./helm/ReleasePane";
 import {
@@ -300,7 +301,8 @@ function HelmReleases({
 
   const [list, setList] = useState<ListLoad>({ status: "loading" });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [pending, setPending] = useState<Pending | null>(null);
+  // Kept through a lock with the fields of the dialog it opens.
+  const [pending, setPending] = useLockState<Pending | null>("helm.pending", () => null);
   const { filter, regex, setFilter, setRegex } = useResourceTabView<ReleaseRow>(route, []);
 
   /**
@@ -895,6 +897,7 @@ function HelmReleases({
           valuesUnavailable={pending.valuesUnavailable}
           history={pending.history}
           revision={pending.revision}
+          latestRevision={releases.find((r) => r.name === pending.release && r.namespace === pending.namespace)?.revision}
           extraKubeconfigs={files}
           onClose={() => setPending(null)}
         />

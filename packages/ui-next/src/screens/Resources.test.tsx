@@ -149,7 +149,6 @@ import { ResourceDetailScreen, Resources } from "./Resources";
 import { ConsoleProvider, useConsole } from "../console";
 import { setClusterAssistant } from "../lib/assistant";
 import * as store from "../lib/tabsStore";
-import { TabScope } from "../lib/tabScope";
 import { defaultState } from "../lib/tabs";
 import { detailRoute } from "../lib/detailRoute";
 import { resetContexts, setContexts, setKubeconfigFiles } from "../lib/clusters";
@@ -162,6 +161,8 @@ import {
   PEEK_WIDTH_KEY,
   loadPeekWidth,
 } from "../lib/peekWidth";
+import { TabScope } from "../lib/tabScope";
+import { lockWorkspace, resetLock } from "../shell/LockGate";
 import { resetListCache } from "../lib/resourceList";
 import { resetView, setNamespaces } from "../lib/workspace";
 
@@ -1627,6 +1628,28 @@ describe("the detail pane's two hosts", () => {
     // A single click peeks; it never navigates. Opening a tab from it would
     // make scanning a list a pile of tabs the reader never asked for.
     expect(store.currentWorkspace().tabs.map((t) => t.route)).toEqual(before);
+  });
+
+  it("opens the peek again after a lock, which replaces the tabs (#367)", async () => {
+    store.openTab("/k/pods");
+    const mount = () =>
+      render(
+        <ConsoleProvider>
+          <TabScope.Provider value={store.currentWorkspace().activeId}>
+            <Resources route="/k/pods" />
+          </TabScope.Provider>
+        </ConsoleProvider>,
+      );
+    resetLock();
+    const view = mount();
+    await waitFor(() => expect(rowNames()).toEqual(["web-1", "api-7"]));
+    fireEvent.click(row("web-1"));
+    await paneReadyFor("web-1");
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+    mount();
+    await paneReadyFor("web-1");
   });
 
   it("dismisses the peek on request", async () => {

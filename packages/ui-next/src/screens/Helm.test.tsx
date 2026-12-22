@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
@@ -60,6 +60,8 @@ import { setClusterAssistant } from "../lib/assistant";
 import { resetContexts, setContexts, setKubeconfigFiles } from "../lib/clusters";
 import { __resetHelmOpsForTests, startHelmOperation } from "../lib/helmOps";
 import { defaultState } from "../lib/tabs";
+import { TabScope } from "../lib/tabScope";
+import { lockWorkspace, resetLock } from "../shell/LockGate";
 import * as store from "../lib/tabsStore";
 import { resetView, setNamespaces } from "../lib/workspace";
 
@@ -1678,5 +1680,44 @@ describe("Helm — a dialog open across a cluster switch", () => {
     );
     await screen.findByRole("dialog");
     expect(core.getHelmRelease.mock.calls.map((c) => c[0] as string)).toContain("prod-eu");
+  });
+});
+
+/** The lock screen replaces the tabs, so a lock unmounts the screen (#367). */
+describe("Helm — behind the lock screen", () => {
+  beforeEach(resetLock);
+  afterEach(resetLock);
+
+  it("brings an open upgrade back, and says when the release moved on", async () => {
+    store.openTab(ROUTE);
+    const mount = () =>
+      render(
+        <ConsoleProvider>
+          <TabScope.Provider value={store.currentWorkspace().activeId}>
+            <Helm route={ROUTE} />
+          </TabScope.Provider>
+        </ConsoleProvider>,
+      );
+    const view = mount();
+    await ready();
+    await userEvent.click(within(rowFor("payments")).getByRole("button", { name: "Upgrade payments" }));
+    await screen.findByRole("dialog");
+    await userEvent.type(hintedField("Chart version"), "-rc1");
+    const reads = core.getHelmRelease.mock.calls.length;
+
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+    core.listHelmReleases.mockResolvedValue({
+      releases: RELEASES.map((r) => (r.name === "payments" ? { ...r, revision: 63 } : r)),
+    });
+    mount();
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Upgrade payments")).toBeTruthy();
+    expect((hintedField("Chart version") as HTMLInputElement).value).toBe("2.4.1-rc1");
+    expect(document.querySelector(".cm-content")?.textContent).toContain("replicas: 4");
+    expect(core.getHelmRelease.mock.calls.length).toBe(reads);
+    expect(await within(dialog).findByText(/is at revision 63 now/i)).toBeTruthy();
   });
 });

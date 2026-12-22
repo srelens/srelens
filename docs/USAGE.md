@@ -698,9 +698,10 @@ as the others.
 In the new design, **Settings → Security** also has **Lock when idle**: Never, or
 after 5, 15, 30 or 60 minutes without a key, click or scroll in any srelens window
 (15 unless you change it). The lock asks for your passphrase again. Port-forwards,
-shells and Helm operations keep running behind it, and a manifest you are editing is
-still there when you unlock. It is kept in memory only, so quitting srelens or closing
-the tab loses it. Other text you have not applied, such as Helm values, is dropped.
+shells and Helm operations keep running behind it, and manifests, Helm values and Secret
+values you are editing are still there when you unlock. They are kept in memory only, so
+quitting srelens or closing the tab loses them. Other text you have not applied, such as a
+pasted kubeconfig, is dropped.
 
 Desktop preferences are stored in a schema-versioned `settings.json` under the
 OS application-config directory (`app.srelens.desktop`). That location is tied

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { K8sObject, PodMetric, PodSummary } from "@srelens/core";
@@ -38,6 +38,10 @@ vi.mock("../../lib/protection", async (importOriginal) => ({
 
 import { GenericBody } from "./GenericBody";
 import { detailFacts } from "./detailData";
+import { defaultState } from "../../lib/tabs";
+import { TabScope } from "../../lib/tabScope";
+import * as store from "../../lib/tabsStore";
+import { lockWorkspace, resetLock } from "../../shell/LockGate";
 import { SecretAnnotationsSection, SecretDetailsBody, SecretDownloadMenu } from "./SecretBody";
 
 // Obviously-fake fixture text — never anything that reads as a real
@@ -773,5 +777,91 @@ describe("downloading a TLS Secret's certificate (#1128)", () => {
     render(<SecretDetailsBody object={tls()} context="ctx" />);
     await screen.findByText("PKCS#8");
     expect(screen.queryByRole("button", { name: /^Download/ })).toBeNull();
+  });
+});
+
+/** The lock screen replaces the tabs, so a lock unmounts the pane (#367). */
+describe("an edited value behind the lock screen", () => {
+  let tab: string;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetLock();
+    getSecret.mockResolvedValue({ data: { token: FIXTURE_B64 } });
+    updateConfigData.mockResolvedValue({ ok: true });
+    store.setState(defaultState([]));
+    store.openTab("/k/secrets");
+    tab = store.currentWorkspace().activeId;
+  });
+  afterEach(resetLock);
+
+  const mount = (name = "s-1", context = "ctx") =>
+    render(
+      <TabScope.Provider value={tab}>
+        <SecretDetailsBody object={secret({ token: "" }, {}, { name, namespace: "default" })} context={context} />
+      </TabScope.Provider>,
+    );
+  const box = () => screen.queryByRole("textbox", { name: "Value for token" }) as HTMLTextAreaElement | null;
+  async function edited(context = "ctx") {
+    const view = mount("s-1", context);
+    await userEvent.click(await revealable());
+    await userEvent.click(screen.getByRole("button", { name: "Edit token" }));
+    await userEvent.type(box()!, "-edited");
+    return view;
+  }
+  function lock(view: { unmount(): void }) {
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+  }
+
+  it("is still being edited after the unlock", async () => {
+    lock(await edited());
+    mount();
+    await waitFor(() => expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited`));
+    expect(screen.queryByText(/changed in the cluster/i)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(updateConfigData).toHaveBeenCalledWith("ctx", "Secret", "default", "s-1", { token: `${FIXTURE_VALUE}-edited` });
+  });
+
+  it("says so when the value changed in the cluster meanwhile", async () => {
+    lock(await edited());
+    getSecret.mockResolvedValue({ data: { token: btoa("fixture-rotated") } });
+    mount();
+    expect(await screen.findByText(/changed in the cluster/i)).toBeTruthy();
+    expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited`);
+    expect(documentContains("fixture-rotated")).toBe(false);
+  });
+
+  it("does not turn up on another Secret with the same key", async () => {
+    lock(await edited());
+    mount("s-2");
+    await revealable();
+    expect(box()).toBeNull();
+    expect(documentContains(FIXTURE_VALUE)).toBe(false);
+  });
+
+  it("masks a value that was only revealed", async () => {
+    const view = mount();
+    await userEvent.click(await revealable());
+    lock(view);
+    mount();
+    await revealable();
+    expect(documentContains(FIXTURE_VALUE)).toBe(false);
+  });
+
+  it("is dropped when the pane is closed instead", async () => {
+    (await edited()).unmount();
+    mount();
+    await revealable();
+    expect(box()).toBeNull();
+  });
+
+  it("asks for a protected cluster's name again", async () => {
+    const view = await edited("prod");
+    await userEvent.type(screen.getByRole("textbox", { name: "Type prod to confirm" }), "prod");
+    lock(view);
+    mount("s-1", "prod");
+    await waitFor(() => expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited`));
+    expect(screen.getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
   });
 });

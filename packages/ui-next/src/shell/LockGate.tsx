@@ -47,8 +47,8 @@ import { FailureAlert, friendly } from "../lib/errorCopy";
  *
  * **What this costs, said plainly.** Unmounting the children throws away DOM
  * state the tab bodies hold: a terminal's rendered scrollback, a table's scroll
- * position, an unsent form. (The manifest editor keeps its draft with its tab:
- * `lib/tabState`.) Everything srelens treats as session state lives in
+ * position, an unsent form. (The manifest editor, the Helm dialog and a Secret's
+ * value being edited are put aside instead: `lib/tabState`.) Everything srelens treats as session state lives in
  * module-level stores instead (`tabsStore`, the forwards store, the sessions
  * store) and comes back when the cover lifts, and the backend keeps forwarding
  * and keeps its PTYs alive throughout. That trade is deliberate: the spec's

@@ -1,4 +1,14 @@
-import { useCallback, useId, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
+import { isWorkspaceSealed } from "../shell/LockGate";
 import { useTabScope } from "./tabScope";
 import { getState, subscribe } from "./tabsStore";
 
@@ -32,13 +42,19 @@ function listen(listener: () => void): () => void {
   };
 }
 
-/** Open in any workspace, or put away with a cluster that is not in focus. */
+/**
+ * The route a tab is on, whether it is open in any workspace or put away with
+ * a cluster that is not in focus. `undefined` once it is closed.
+ */
+function routeOf(tab: string): string | undefined {
+  return getState()
+    .workspaces.flatMap((w) => [w.tabs, ...Object.values(w.shelved ?? {}).map((strip) => strip.tabs)])
+    .flat()
+    .find((t) => t.id === tab)?.route;
+}
+
 function isOpen(tab: string, route: string): boolean {
-  return getState().workspaces.some((w) =>
-    [w.tabs, ...Object.values(w.shelved ?? {}).map((strip) => strip.tabs)].some((tabs) =>
-      tabs.some((t) => t.id === tab && t.route === route),
-    ),
-  );
+  return routeOf(tab) === route;
 }
 
 function forgetClosed(): void {
@@ -81,4 +97,33 @@ export function useTabState<T>(
     [key, tab, route, read],
   );
   return [value, set];
+}
+
+/**
+ * `useState` that a lock does not lose, and that everything else does (#367).
+ *
+ * For what closing should throw away: a dialog's fields, the value being
+ * edited in a pane. {@link useTabState} would hand those back the next time
+ * the dialog opened. Here the value is put aside only when the lock screen is
+ * what took the component away, and the next mount in the same tab takes it.
+ *
+ * Leave a confirmation in `useState`: a question answered before the lock is
+ * asked again after it.
+ */
+export function useLockState<T>(name: string, initial: () => T): [T, Dispatch<SetStateAction<T>>] {
+  const tab = useTabScope();
+  const key = JSON.stringify([tab, name]);
+  const [value, setValue] = useState<T>(() =>
+    tab !== null && kept.has(key) ? (kept.get(key)!.value as T) : initial(),
+  );
+  const latest = useRef(value);
+  latest.current = value;
+  useLayoutEffect(() => {
+    kept.delete(key);
+    return () => {
+      const route = tab === null ? undefined : routeOf(tab);
+      if (route !== undefined && isWorkspaceSealed()) keep(key, { tab, route, value: latest.current });
+    };
+  }, [key, tab]);
+  return [value, setValue];
 }
