@@ -148,15 +148,16 @@ function SecretEntry({
   // The draft while editing; `null` when not. Edited in place, over the
   // revealed value, and only there: Hide drops the draft with the value, and so
   // does closing the pane. A lock does not. `from` is the value it was started
-  // over, because the values are read again after the unlock.
-  const [draft, setDraft] = useLockState<{ text: string; from: string } | null>(`secret ${id}`, () => null);
+  // over, because the values are read again after the unlock. `saving` is set
+  // while exactly this text is being saved.
+  const [draft, setDraft] = useLockState<{ text: string; from: string; saving?: boolean } | null>(`secret ${id}`, () => null);
   const [revealed, setRevealed] = useState(draft !== null);
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState("");
   const available = hasValues(state);
   // A save still running when the workspace locked cannot close the editor
   // that comes back. The values read after it can: the cluster holds this text.
-  if (available && !busy && draft && value !== draft.from && draft.text === decodeText(value)) {
+  if (available && !busy && draft?.saving && draft.text === decodeText(value)) {
     setDraft(null);
     setRevealed(false);
   }
@@ -176,10 +177,13 @@ function SecretEntry({
     if (draft === null || !save || !typed.ready) return;
     setBusy(true);
     setSaveError("");
+    setDraft({ ...draft, saving: true });
     const error = await save(name, draft.text);
     setBusy(false);
-    if (error) setSaveError(error);
-    else stopEditing();
+    if (error) {
+      setSaveError(error);
+      setDraft({ ...draft, saving: false });
+    } else stopEditing();
   }
 
   return (
@@ -213,11 +217,11 @@ function SecretEntry({
           <TextArea
             aria-label={`Value for ${name}`}
             value={draft.text}
-            onValueChange={(text) => setDraft({ ...draft, text })}
+            onValueChange={(text) => setDraft({ text, from: draft.from })}
             rows={Math.min(12, Math.max(2, draft.text.split("\n").length))}
             disabled={busy}
           />
-          {value !== draft.from && !busy && (
+          {value !== draft.from && draft.text !== decodeText(value) && !busy && (
             <p className="text-[0.75rem] text-warn">
               This value changed in the cluster since you started editing. Saving replaces it.
             </p>

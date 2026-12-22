@@ -875,6 +875,19 @@ describe("an edited value behind the lock screen", () => {
     expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited-more`);
   });
 
+  it("stays open when typing happens to reach the cluster's value", async () => {
+    lock(await edited());
+    getSecret.mockResolvedValue({ data: { token: btoa(`${FIXTURE_VALUE}-edite`) } });
+    mount();
+    expect(await screen.findByText(/changed in the cluster/i)).toBeTruthy();
+    await userEvent.type(box()!, "{Backspace}");
+    expect(box()?.value).toBe(`${FIXTURE_VALUE}-edite`);
+    // Saving would replace it with itself.
+    expect(screen.queryByText(/changed in the cluster/i)).toBeNull();
+    await userEvent.type(box()!, "!");
+    expect(box()?.value).toBe(`${FIXTURE_VALUE}-edite!`);
+  });
+
   it("does not turn up on another Secret with the same key", async () => {
     lock(await edited());
     mount("s-2");

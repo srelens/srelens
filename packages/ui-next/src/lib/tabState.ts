@@ -29,6 +29,8 @@ interface Kept {
   tab: string | null;
   route: string;
   value: unknown;
+  /** Put aside by a lock, for the next mount to take: {@link useLockState}. */
+  aside?: true;
 }
 
 const kept = new Map<string, Kept>();
@@ -122,8 +124,25 @@ export function useLockState<T>(name: string, initial: () => T): [T, Dispatch<Se
     kept.delete(key);
     return () => {
       const route = tab === null ? undefined : routeOf(tab);
-      if (route !== undefined && isWorkspaceSealed()) keep(key, { tab, route, value: latest.current });
+      if (route !== undefined && isWorkspaceSealed()) keep(key, { tab, route, value: latest.current, aside: true });
     };
   }, [key, tab]);
   return [value, setValue];
+}
+
+/**
+ * For a pane that loads before it draws the parts that use {@link useLockState}
+ * (#367). Until those mount, nothing takes what the lock put aside, so a pane
+ * closed or moved to another `subject` first drops it here. Otherwise a
+ * discarded edit would come back the next time that subject was opened.
+ */
+export function useLockStateOwner(subject: string): void {
+  const tab = useTabScope();
+  useLayoutEffect(
+    () => () => {
+      if (tab === null || isWorkspaceSealed()) return;
+      for (const [key, entry] of kept) if (entry.aside && entry.tab === tab) kept.delete(key);
+    },
+    [tab, subject],
+  );
 }

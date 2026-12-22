@@ -36,6 +36,7 @@ import { JobDetailsBody } from "./JobBody";
 import { NodeDetailsBody } from "./NodeBody";
 import { PodContainersBody, PodContainersTable, PodDetailsBody, podFacts } from "./PodBody";
 import { AnnotationsSection, LabelsSection } from "./sections";
+import { useLockStateOwner } from "../../lib/tabState";
 import { SecretAnnotationsSection, SecretDetailsBody, useSecretReadAgain } from "./SecretBody";
 import { ServiceDetailsBody } from "./ServiceBody";
 import { useDeployRevisions, WorkloadDetailsBody, workloadFacts, type RevisionsState } from "./WorkloadBody";
@@ -361,6 +362,7 @@ export function useDetailSubject({
   group?: string;
 }): DetailSubject {
   const { object, crd, status, error, refresh, reload } = useObject(context, kind, namespace, name, group);
+  useLockStateOwner(JSON.stringify([context, kind, group, namespace, name]));
 
   // A custom resource reads none of the built-in tables below — not even one
   // keyed on its name, since `Deployment` in `acme.io` is not a Deployment.
