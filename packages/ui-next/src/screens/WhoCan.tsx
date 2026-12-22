@@ -46,8 +46,11 @@ const SUBRESOURCES: Record<string, string[]> = {
 
 type Resource = Pick<AccessAction, "group" | "resource"> & { clusterScoped: boolean };
 
-/** As kubectl spells it: `pods`, `deployments/scale.apps`. */
-const resourceName = (r: Resource) => (r.group ? `${r.resource}.${r.group}` : r.resource);
+/** As kubectl spells it: `pods/exec`, `deployments.apps/scale`. */
+function resourceName({ group, resource }: Resource): string {
+  const [plural, ...sub] = resource.split("/");
+  return [group ? `${plural}.${group}` : plural, ...sub].join("/");
+}
 
 function resourcesOf(kinds: ApiKind[]): Map<string, Resource> {
   const served = kinds.flatMap((k): Resource[] =>
@@ -74,7 +77,9 @@ export function WhoCan({ cluster, children }: { cluster: string; children: React
   const resource = resources.get(chosen);
   const narrows = !!namespaces.data?.length && !resource?.clusterScoped;
   const action: AccessAction | null =
-    verb && resource ? { verb, ...resource, namespace: narrows ? namespace : "" } : null;
+    verb && resource
+      ? { verb, group: resource.group, resource: resource.resource, namespace: narrows ? namespace : "" }
+      : null;
 
   return (
     <>

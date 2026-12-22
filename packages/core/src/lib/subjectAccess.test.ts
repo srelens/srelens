@@ -43,11 +43,11 @@ describe("whoCan", () => {
     const pods = { verb: "create", group: "", resource: "pods/exec", namespace: "ci" };
     // The spelling `WhoCanIn` reads; its Rust test holds the other end.
     expect((await whoCan("c", pods, invoke)).answer).toBe(answer);
-    expect(invoke).toHaveBeenCalledWith("k8s.whoCan", { context: "c", ...pods, clusterScoped: false });
+    expect(invoke).toHaveBeenCalledWith("k8s.whoCan", { context: "c", ...pods });
 
-    await whoCan("c", { verb: "get", group: "", resource: "nodes", clusterScoped: true }, invoke);
+    await whoCan("c", { verb: "get", group: "", resource: "nodes" }, invoke);
     expect(invoke).toHaveBeenLastCalledWith("k8s.whoCan", {
-      context: "c", verb: "get", group: "", resource: "nodes", namespace: "", clusterScoped: true,
+      context: "c", verb: "get", group: "", resource: "nodes", namespace: "",
     });
   });
 

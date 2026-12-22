@@ -101,22 +101,22 @@ describe("WhoCan", () => {
     expect(core.whoCan).not.toHaveBeenCalled();
     await choose("Resource", /^pods$/);
     await waitFor(() => expect(core.whoCan).toHaveBeenCalledExactlyOnceWith("prod", {
-      verb: "delete", group: "", resource: "pods", namespace: "", clusterScoped: false,
+      verb: "delete", group: "", resource: "pods", namespace: "",
     }));
   });
 
   it("names a resource with its API group, and offers the subresources worth auditing", async () => {
     await ask(/^create$/, /^pods\/exec$/);
     await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod", {
-      verb: "create", group: "", resource: "pods/exec", namespace: "", clusterScoped: false,
+      verb: "create", group: "", resource: "pods/exec", namespace: "",
     }));
     await choose("Resource", /^deployments\.apps$/);
     await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
       expect.objectContaining({ group: "apps", resource: "deployments" })));
     // This cluster serves no StatefulSets, so it offers no scale of one.
     await user.click(screen.getByRole("combobox", { name: "Resource" }));
-    expect(await screen.findByRole("option", { name: "deployments/scale.apps" })).toBeDefined();
-    expect(screen.queryByRole("option", { name: "statefulsets/scale.apps" })).toBeNull();
+    expect(await screen.findByRole("option", { name: "deployments.apps/scale" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "statefulsets.apps/scale" })).toBeNull();
   });
 
   it("asks about one namespace, and about none for a resource that has none", async () => {
@@ -126,7 +126,7 @@ describe("WhoCan", () => {
       expect.objectContaining({ resource: "pods", namespace: "prod" })));
     await choose("Resource", /^nodes$/);
     await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
-      expect.objectContaining({ resource: "nodes", namespace: "", clusterScoped: true })));
+      expect.objectContaining({ resource: "nodes", namespace: "" })));
     expect(screen.queryByRole("combobox", { name: "Namespace" })).toBeNull();
   });
 

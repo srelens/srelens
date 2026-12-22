@@ -40,7 +40,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use srelens_capability::{Annotations, Capability, CapabilityError};
 
-use crate::client_cache::ClientCache;
+use crate::client_cache::{ClientCache, DiscoveryIndex};
 use crate::connect::request_timeout;
 
 #[derive(
@@ -499,9 +499,6 @@ pub struct WhoCanIn {
     /// Where it would be done. Empty asks about every namespace.
     #[serde(default)]
     pub namespace: String,
-    /// The resource has no namespace (`nodes`), so no RoleBinding grants it.
-    #[serde(default, rename = "clusterScoped")]
-    pub cluster_scoped: bool,
 }
 
 /// A binding that allows the action; its `matched` is everyone it names.
@@ -543,7 +540,7 @@ impl WhoCanIn {
     }
 
     /// Whether a binding in this scope can grant the action at all.
-    fn is_asked_in(&self, namespace: Option<&str>) -> bool {
+    fn is_asked_in(&self, namespace: Option<&str>, cluster_scoped: bool) -> bool {
         let Some(namespace) = namespace else {
             return true;
         };
@@ -554,15 +551,29 @@ impl WhoCanIn {
                 self.verb.as_str(),
                 "create" | "list" | "watch" | "deletecollection"
             );
-        (!self.cluster_scoped || itself)
-            && (self.namespace.is_empty() || self.namespace == namespace)
+        (!cluster_scoped || itself) && (self.namespace.is_empty() || self.namespace == namespace)
     }
 }
 
-fn who_can(input: &WhoCanIn, rbac: &Rbac) -> WhoCanOut {
+/// Whether the resource has no namespace, so that no RoleBinding grants it.
+/// One the cluster does not name counts as namespaced: that lists a binding
+/// too many rather than leaving one out.
+fn is_cluster_scoped(input: &WhoCanIn, served: &DiscoveryIndex) -> bool {
+    let plural = input.resource.split('/').next().unwrap_or_default();
+    // Users, groups and the rest are not served, only ServiceAccounts are.
+    if input.verb == "impersonate" {
+        return plural != "serviceaccounts";
+    }
+    served
+        .all_resources()
+        .iter()
+        .any(|r| r.ar.group == input.group && r.ar.plural == plural && !r.namespaced)
+}
+
+fn who_can(input: &WhoCanIn, cluster_scoped: bool, rbac: &Rbac) -> WhoCanOut {
     let grants = bindings_of(rbac, |_| true)
         .into_iter()
-        .filter(|(grant, _)| input.is_asked_in(grant.namespace.as_deref()))
+        .filter(|(grant, _)| input.is_asked_in(grant.namespace.as_deref(), cluster_scoped))
         .filter_map(|(grant, rules)| {
             let names: Vec<&[String]> = rules
                 .iter()
@@ -606,7 +617,13 @@ pub fn who_can_capability(cache: Arc<ClientCache>) -> Capability {
                     ));
                 }
                 let client = cache.get(&input.context).await.map_err(CapabilityError::Handler)?;
-                Ok(who_can(&input, &read_rbac(client).await))
+                let (served, rbac) = tokio::join!(cache.get_discovery(&input.context), read_rbac(client));
+                let scoped = served.as_ref().is_ok_and(|served| is_cluster_scoped(&input, served));
+                let mut out = who_can(&input, scoped, &rbac);
+                if let Err(reason) = served {
+                    out.unread.push(UnreadKind { kind: "APIResource".into(), reason });
+                }
+                Ok(out)
             }
         },
     )
@@ -669,6 +686,7 @@ fn or_unread<K>(list: Result<Vec<K>, String>, kind: &str, unread: &mut Vec<Unrea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_cache::DiscoveredResource;
     use kube::core::ObjectMeta;
     use serde_json::json;
 
@@ -1197,7 +1215,6 @@ mod tests {
             group: group.into(),
             resource: resource.into(),
             namespace: String::new(),
-            cluster_scoped: false,
         }
     }
 
@@ -1248,20 +1265,20 @@ mod tests {
     fn who_can_reads_the_payload_the_core_wrapper_sends() {
         let input: WhoCanIn = serde_json::from_value(json!({
             "context": "c", "verb": "get", "group": "apps", "resource": "deployments",
-            "namespace": "ci", "clusterScoped": true,
+            "namespace": "ci",
         }))
         .unwrap();
         assert_eq!(
             (input.group.as_str(), input.namespace.as_str()),
             ("apps", "ci")
         );
-        assert!(input.cluster_scoped);
     }
 
     #[test]
     fn who_can_names_everyone_in_each_binding_that_allows_the_action() {
         let out = who_can(
             &action("delete", "", "pods"),
+            false,
             &rbac(
                 vec![
                     rb(
@@ -1318,7 +1335,7 @@ mod tests {
             ("j-suffix", rule(&["create"], &[""], &["*/xec"])),
         ]);
         assert_eq!(
-            allowed(&who_can(&action("create", "", "pods/exec"), &data)),
+            allowed(&who_can(&action("create", "", "pods/exec"), false, &data)),
             [
                 "a-exact",
                 "b-any-resource",
@@ -1329,12 +1346,12 @@ mod tests {
         );
         // A rule for a subresource says nothing about the resource itself.
         assert_eq!(
-            allowed(&who_can(&action("create", "", "pods"), &data)),
+            allowed(&who_can(&action("create", "", "pods"), false, &data)),
             ["b-any-resource", "f-parent"]
         );
         // Asked for every verb, only a rule that says so answers.
         assert_eq!(
-            allowed(&who_can(&action("*", "", "pods/exec"), &data)),
+            allowed(&who_can(&action("*", "", "pods/exec"), false, &data)),
             ["e-any-verb"]
         );
     }
@@ -1352,11 +1369,11 @@ mod tests {
         );
         let mut input = action("get", "", "pods");
         assert_eq!(
-            allowed(&who_can(&input, &data)),
+            allowed(&who_can(&input, false, &data)),
             ["wide", "in-ci", "in-prod"]
         );
         input.namespace = "prod".into();
-        assert_eq!(allowed(&who_can(&input, &data)), ["wide", "in-prod"]);
+        assert_eq!(allowed(&who_can(&input, false, &data)), ["wide", "in-prod"]);
     }
 
     #[test]
@@ -1368,16 +1385,47 @@ mod tests {
             vec![],
             vec![cluster_role("r", vec![any])],
         );
-        let ask = |verb: &str, resource: &str| {
-            let mut input = action(verb, "", resource);
-            input.cluster_scoped = true;
-            who_can(&input, &data)
-        };
+        let ask = |verb: &str, resource: &str| who_can(&action(verb, "", resource), true, &data);
         assert_eq!(allowed(&ask("get", "nodes")), ["wide"]);
         // A request for one Namespace is made in that namespace; a list is not.
         assert_eq!(allowed(&ask("delete", "namespaces")), ["wide", "scoped"]);
         assert_eq!(allowed(&ask("list", "namespaces")), ["wide"]);
         assert_eq!(allowed(&ask("create", "namespaces")), ["wide"]);
+    }
+
+    #[test]
+    fn the_scope_of_a_resource_is_the_clusters_answer() {
+        let mut index = DiscoveryIndex::new();
+        for (group, kind, plural, namespaced) in [
+            ("", "Node", "nodes", false),
+            ("", "Pod", "pods", true),
+            // The same plural in two groups, with two scopes.
+            ("metrics.k8s.io", "PodMetrics", "pods", false),
+        ] {
+            index.insert(DiscoveredResource {
+                ar: kube::core::ApiResource {
+                    group: group.into(),
+                    version: "v1".into(),
+                    api_version: String::new(),
+                    kind: kind.into(),
+                    plural: plural.into(),
+                },
+                namespaced,
+            });
+        }
+        let scoped = |verb: &str, group: &str, resource: &str| {
+            is_cluster_scoped(&action(verb, group, resource), &index)
+        };
+        assert!(scoped("get", "", "nodes"));
+        assert!(scoped("get", "", "nodes/proxy"));
+        assert!(!scoped("get", "", "pods"));
+        assert!(!scoped("create", "", "pods/exec"));
+        assert!(scoped("get", "metrics.k8s.io", "pods"));
+        // Nobody serves these; the API server asks about them with no namespace.
+        assert!(scoped("impersonate", "", "users"));
+        assert!(!scoped("impersonate", "", "serviceaccounts"));
+        // Not known, so a RoleBinding is listed rather than left out.
+        assert!(!scoped("get", "example.com", "widgets"));
     }
 
     #[test]
@@ -1408,14 +1456,14 @@ mod tests {
             ],
         );
         assert_eq!(
-            who_lines(&who_can(&action("get", "", "secrets"), &data)),
+            who_lines(&who_can(&action("get", "", "secrets"), false, &data)),
             [
                 "1-named@<cluster>: builder [\"a\", \"b\", \"c\"]",
                 "2-both@<cluster>: builder []"
             ]
         );
         // The name is not known when an object is created, so such a rule allows none.
-        assert!(who_can(&action("create", "", "secrets"), &data)
+        assert!(who_can(&action("create", "", "secrets"), false, &data)
             .grants
             .is_empty());
     }
@@ -1425,7 +1473,7 @@ mod tests {
         let mut data = rbac(vec![], vec![], vec![], vec![]);
         data.roles = Err("roles is forbidden".into());
         assert_eq!(
-            who_can(&action("get", "", "pods"), &data).unread,
+            who_can(&action("get", "", "pods"), false, &data).unread,
             [UnreadKind {
                 kind: "Role".into(),
                 reason: "roles is forbidden".into()

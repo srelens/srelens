@@ -87,8 +87,6 @@ export interface AccessAction {
   resource: string;
   /** Where it would be done. Leave it out to ask about every namespace. */
   namespace?: string;
-  /** The resource has no namespace, so no RoleBinding grants it. */
-  clusterScoped?: boolean;
 }
 
 export interface WhoCan {
@@ -113,7 +111,6 @@ export async function whoCan(
       group: action.group,
       resource: action.resource,
       namespace: action.namespace ?? "",
-      clusterScoped: action.clusterScoped ?? false,
     });
     return { answer };
   } catch (e) {

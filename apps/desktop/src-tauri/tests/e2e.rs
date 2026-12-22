@@ -1956,7 +1956,7 @@ async fn run_suite() {
             "k8s.whoCan",
             json!({
                 "context": ctx, "verb": "list", "group": "", "resource": "pods",
-                "namespace": NS, "clusterScoped": false
+                "namespace": NS
             }),
         )
         .await;
