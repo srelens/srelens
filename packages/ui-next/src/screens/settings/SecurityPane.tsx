@@ -9,8 +9,9 @@ import {
   vaultLock,
   type VaultBiometricStatus,
 } from "@srelens/core";
-import { Alert, Button, Field, LoadingState, Panel, Switch, TextInput } from "@srelens/ui-kit";
+import { Alert, Button, Field, LoadingState, Panel, Select, Switch, TextInput } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
+import { IDLE_LOCK_CHOICES, setIdleLockMinutes, useIdleLockMinutes } from "../../lib/idleLock";
 import { hint } from "../../lib/shortcuts";
 
 /**
@@ -54,19 +55,15 @@ import { hint } from "../../lib/shortcuts";
  * sealed secret cannot be read again until the key is derived or unwrapped
  * again — and says plainly what it does NOT do. Nine strings claiming more than srelens knows have been
  * removed from this migration; one inside a Security pane, quoting the design,
- * is the worst place to add the tenth. Closing live clients on lock is a real
- * feature and belongs with #367.
+ * is the worst place to add the tenth. #367 decided that live clients stay: the
+ * screen locks, and the work behind it carries on.
  *
- * **No `Lock on launch` switch, no `Lock when idle` select** (#367). Neither
- * exists, and they are opposites in an important way. Locking on launch is not
- * a preference — it is unconditional: nothing carries the key in memory across
+ * **A `Lock when idle` select, and no `Lock on launch` switch** (#367). Locking
+ * on launch is not a preference — it is unconditional: nothing carries the key in memory across
  * a launch, so `VaultGate` (`apps/desktop/src/components/VaultGate.tsx`)
  * reports `locked` on every start and asks before the vault opens. A switch for it would imply
- * it could be turned off. An idle lock, by contrast, does not exist at all —
- * there is no timer anywhere in the desktop, the core or this package. The
- * pane states both facts in one line rather than drawing a control for either,
- * because a reader who came here expecting an idle timeout should be told it is
- * not built instead of hunting for it.
+ * it could be turned off, so the pane says it in one line instead. The idle
+ * choice lives in `lib/idleLock` and the timer in `shell/useIdleLock`.
  *
  * **The `⌘⇧L` kbd beside `Lock now` is read from `lib/shortcuts.ts`, not
  * typed here.** For most of this branch there was no hint at all: `BINDINGS`
@@ -139,6 +136,8 @@ export function SecurityPane({ onLocked }: SecurityPaneProps) {
   const [biometricError, setBiometricError] = useState<unknown>(null);
   const [locking, setLocking] = useState(false);
   const [lockError, setLockError] = useState<unknown>(null);
+  const idleMinutes = useIdleLockMinutes();
+  const [idleError, setIdleError] = useState<unknown>(null);
   const [changing, setChanging] = useState(false);
   const [changeBusy, setChangeBusy] = useState(false);
   const [changeError, setChangeError] = useState<unknown>(null);
@@ -170,6 +169,15 @@ export function SecurityPane({ onLocked }: SecurityPaneProps) {
     }
     setLocking(false);
     onLocked();
+  }
+
+  async function chooseIdle(minutes: number) {
+    setIdleError(null);
+    try {
+      await setIdleLockMinutes(minutes);
+    } catch (e) {
+      setIdleError(e);
+    }
   }
 
   async function toggleBiometric(on: boolean) {
@@ -249,12 +257,14 @@ export function SecurityPane({ onLocked }: SecurityPaneProps) {
           {BIOMETRIC_LABEL} if you allowed it below, or the recovery copy if you kept one in this
           machine&apos;s keychain at setup.
         </p>
-        {/* The half of the sentence §23 leaves out. #367 is where closing live
-            clients on lock belongs; until then this says which of them stay. */}
+        {/* The half of the sentence §23 leaves out: what a lock does not touch,
+            and what it does. The cover unmounts the tabs, so anything typed
+            and not applied goes with them. */}
         <p className="mt-2 text-[0.75rem] leading-relaxed text-muted">
-          Locking seals the vault; it does not close what is already open. A bearer token the MCP
-          server has already handed out, and cluster connections already made, keep working until
-          srelens restarts.
+          Locking seals the vault; it does not close what is already open. Port-forwards, shells and
+          Helm operations keep running. A bearer token the MCP server has already handed out, and
+          cluster connections already made, keep working until srelens restarts. Text you have not
+          applied, such as an unsaved manifest, is dropped, and a streaming app operation is stopped.
         </p>
         {/* flex-wrap rather than a fixed row: the second label is the longer of
             the two and grows in translation, and a flex child with nothing to
@@ -394,13 +404,33 @@ export function SecurityPane({ onLocked }: SecurityPaneProps) {
             className="mt-3"
           />
         )}
-        {/* #367: neither of §23's other two controls is drawn. See the note at
-            the top of this file for why the two absences are different. */}
+        <Field
+          label="Lock when idle"
+          hint="Any key, click or scroll in any srelens window resets the timer."
+          className="mt-3"
+        >
+          <Select
+            aria-label="Lock when idle"
+            value={String(idleMinutes)}
+            onValueChange={(value) => void chooseIdle(Number(value))}
+            options={IDLE_LOCK_CHOICES.map((minutes) => ({
+              value: String(minutes),
+              label: minutes === 0 ? "Never" : `${minutes} minutes`,
+            }))}
+          />
+        </Field>
+        {idleError !== null && (
+          <FailureAlert
+            tone="sev"
+            title="The idle lock could not be saved"
+            error={idleError}
+            className="mt-3"
+          />
+        )}
+        {/* No `Lock on launch` switch: see the note at the top of this file. */}
         <p className="mt-3 text-[0.75rem] leading-relaxed text-muted">
           srelens starts locked every time: nothing carries the key in memory across a launch, so
-          every start asks for it — your passphrase, or {BIOMETRIC_LABEL} where that is allowed. It
-          does not lock itself when idle, though: there is no idle timer, and a workspace left
-          unlocked stays unlocked until you lock it.
+          every start asks for it — your passphrase, or {BIOMETRIC_LABEL} where that is allowed.
         </p>
       </Panel>
     </div>

@@ -59,6 +59,9 @@ export async function appVersion(): Promise<string> {
   return (import.meta.env.VITE_APP_VERSION as string | undefined) ?? "web";
 }
 
+/** A page has no other windows to tell. */
+export async function broadcast(_channel: string): Promise<void> {}
+
 export function on(channel: string, handler: (payload: unknown) => void): () => void {
   let dispose = () => {};
   let disposed = false;

@@ -13,6 +13,13 @@ release: its Features and Fixes lists. This file holds what a subject cannot say
 what to do when upgrading and which features are previews. Issue and pull request numbers
 are in srelens/srelens.
 
+### The workspace locks itself when idle
+
+The new desktop design now locks after 15 minutes without a key, click or scroll in any
+srelens window. **Settings → Security → Lock when idle** changes the time or turns it off.
+Port-forwards, shells and Helm operations keep running behind the lock. Text you have not
+applied, such as an unsaved manifest, is dropped, as it is by *Lock now* (srelens/srelens#367).
+
 ### App updates and older versions
 
 **Settings → Apps → Updates** lists the installed apps the catalog has a newer version of.
