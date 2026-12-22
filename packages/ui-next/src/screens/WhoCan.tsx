@@ -180,7 +180,7 @@ function Allowed({ cluster, answer, onRetry }: { cluster: string; answer: WhoCan
         label="Filter subjects"
         placeholder="Filter by subject, namespace, binding or role"
       >
-        <span className="text-xs text-muted">{plural(subjects, "subject")}</span>
+        {unread.length === 0 && <span className="text-xs text-muted">{plural(subjects, "subject")}</span>}
       </FilterBar>
       <div className="scroll min-h-0 flex-1">
         <Table

@@ -179,6 +179,8 @@ describe("WhoCan", () => {
     await choose("Verb", /^get$/);
     expect(await screen.findByText("Could not list ClusterRoles, so this answer is incomplete")).toBeDefined();
     expect(screen.getByText("No one found in what could be read")).toBeDefined();
+    // How many there are is not known, and 0 would say it is.
+    expect(screen.queryByText("0 subjects")).toBeNull();
   });
 
   it("shows a failed answer, and asks again on request", async () => {
