@@ -240,6 +240,11 @@ describe("Access", () => {
     await user.click(await screen.findByRole("option", { name: /^ops/ }));
     await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", SUBJECTS[2], ["ops"]));
     await user.keyboard("{Escape}");
+    // Choosing Ana again changes nothing, so her groups stay.
+    const asked = core.subjectAccess.mock.calls.length;
+    await pick(/^ana/);
+    expect(core.subjectAccess).toHaveBeenCalledTimes(asked);
+    expect(screen.getByRole("combobox", { name: "Groups this user is in" }).textContent).toContain("ops");
     await pick(/^bob/);
     // Ana's groups are not Bob's: kept, they would show Bob access he does not have.
     await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", bob, []));

@@ -129,6 +129,7 @@ function SubjectExplorer({ cluster, children }: { cluster: string; children: Rea
             ariaLabel="Subject"
             value={subject ? subjectLabel(subject) : ""}
             onValueChange={(label) => {
+              if (subject && label === subjectLabel(subject)) return;
               setSubject(ofKind.find((s) => subjectLabel(s) === label) ?? null);
               // The groups were said of the subject before, not of this one.
               setGroups([]);
