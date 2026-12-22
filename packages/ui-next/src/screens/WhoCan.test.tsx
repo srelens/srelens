@@ -144,6 +144,31 @@ describe("WhoCan", () => {
     expect(tabs.openTab.mock.calls[1][0]).toContain("deployer");
   });
 
+  it("puts Kubernetes' own components after everyone else", async () => {
+    const wide = { kind: "ClusterRoleBinding" as const, namespace: null, roleKind: "ClusterRole", roleState: "found" as const, resourceNames: [] };
+    core.whoCan.mockResolvedValue({
+      answer: answer({
+        grants: [
+          {
+            ...wide, name: "system:controller:job", roleName: "system:controller:job",
+            matched: [
+              { kind: "ServiceAccount", name: "job-controller", namespace: "kube-system" },
+              // Added by hand to a built-in binding: exactly who an audit is for.
+              { kind: "User", name: "mallory", namespace: null },
+            ],
+          },
+          // Not Kubernetes' own, for all that it lives beside them.
+          { ...wide, name: "backup", roleName: "backup", matched: [{ kind: "ServiceAccount", name: "backup", namespace: "kube-system" }] },
+        ],
+      }),
+    });
+    await ask(/^delete$/, /^pods$/);
+    await screen.findByText("Kubernetes' own components");
+    const text = document.querySelector("tbody")!.textContent!;
+    const order = ["mallory", "kube-system/backup", "Kubernetes' own components", "kube-system/job-controller"];
+    expect([...order].sort((a, b) => text.indexOf(a) - text.indexOf(b))).toEqual(order);
+  });
+
   it("says that no one is allowed only when everything was read", async () => {
     core.whoCan.mockResolvedValue({ answer: answer({ grants: [] }) });
     await ask(/^delete$/, /^pods$/);

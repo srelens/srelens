@@ -152,7 +152,11 @@ function Allowed({ cluster, answer, onRetry }: { cluster: string; answer: WhoCan
   const { grants, unread } = answer;
   const [filter, setFilter] = useState("");
   const rows = useMemo(
-    () => grants.flatMap((grant) => grant.matched.map((subject): Row => ({ subject, grant }))),
+    () => grants
+      .flatMap((grant) => grant.matched.map((subject): Row => ({ subject, grant })))
+      // Every cluster has a screenful of its own controllers, which would
+      // otherwise stand before the accounts someone added.
+      .sort((a, b) => Number(isBuiltIn(a)) - Number(isBuiltIn(b))),
     [grants],
   );
   const subjects = useMemo(() => new Set(rows.map((r) => subjectKey(r.subject))).size, [rows]);
@@ -183,12 +187,23 @@ function Allowed({ cluster, answer, onRetry }: { cluster: string; answer: WhoCan
           columns={columns}
           data={shown}
           getRowKey={(r) => JSON.stringify([subjectKey(r.subject), r.grant.kind, r.grant.namespace, r.grant.name])}
+          rowGroup={(r) => (isBuiltIn(r)
+            ? { key: "built-in", label: "Kubernetes' own components" }
+            : { key: "added", label: "Subjects" })}
           emptyText={rows.length > 0 ? "No matching subjects" : nobody}
         />
       </div>
     </>
   );
 }
+
+/**
+ * One of Kubernetes' own components, through the binding Kubernetes made for
+ * it. Both names count: someone else added to such a binding is not one.
+ */
+const isBuiltIn = ({ subject, grant }: Row) =>
+  grant.name.startsWith("system:")
+  && (subject.kind === "ServiceAccount" ? subject.namespace === "kube-system" : subject.name.startsWith("system:"));
 
 const subjectKey = (s: SubjectRef) => JSON.stringify([s.kind, s.namespace, s.name]);
 
