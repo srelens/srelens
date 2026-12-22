@@ -9,6 +9,11 @@ vi.mock("@srelens/core", async (orig) => ({
   ...(await orig<typeof import("@srelens/core")>()),
   isTauri: () => true,
   broadcast,
+  subscribe: async (channel: string, handler: () => void) => {
+    const handlers = bus.get(channel) ?? new Set();
+    bus.set(channel, handlers.add(handler));
+    return () => handlers.delete(handler);
+  },
   on: (channel: string, handler: () => void) => {
     const handlers = bus.get(channel) ?? new Set();
     bus.set(channel, handlers.add(handler));
@@ -17,7 +22,7 @@ vi.mock("@srelens/core", async (orig) => ({
 }));
 
 import { settingsStorage } from "@srelens/core";
-import { IDLE_LOCK_KEY } from "../lib/idleLock";
+import { IDLE_LOCK_CHANGED, IDLE_LOCK_KEY } from "../lib/idleLock";
 import { __setKnownVaultMode, lockWorkspace, resetLock } from "./LockGate";
 import { useIdleLock, WORKSPACE_ACTIVITY } from "./useIdleLock";
 
@@ -82,6 +87,41 @@ describe("useIdleLock", () => {
     fireEvent.keyDown(document.body);
     expect(lock).toHaveBeenCalledTimes(1);
     expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it.each(["pointerDown", "mouseDown", "click", "keyDown"] as const)(
+    "keeps an overdue %s from the workspace, also while the lock is being answered",
+    (event) => {
+      lock.mockReturnValue(new Promise(() => {}));
+      const workspace = vi.fn();
+      const type = event.toLowerCase();
+      window.addEventListener(type, workspace);
+      start();
+      vi.setSystemTime(Date.now() + 120 * MINUTE);
+      // `fireEvent` answers false for an event whose default was prevented.
+      expect(fireEvent[event](document.body)).toBe(false);
+      expect(fireEvent[event](document.body)).toBe(false);
+      expect(workspace).not.toHaveBeenCalled();
+      window.removeEventListener(type, workspace);
+    },
+  );
+
+  it("gives the workspace back when the lock is refused, so the reader is not shut out", async () => {
+    lock.mockRejectedValue(new Error("the vault did not answer"));
+    const workspace = vi.fn();
+    window.addEventListener("keydown", workspace);
+    start();
+    await pass(16 * MINUTE);
+    fireEvent.keyDown(document.body);
+    expect(workspace).toHaveBeenCalledTimes(1);
+    window.removeEventListener("keydown", workspace);
+  });
+
+  it("listens for a changed setting before there is an open vault to lock", async () => {
+    __setKnownVaultMode(null);
+    start();
+    await pass(0);
+    expect(bus.get(IDLE_LOCK_CHANGED)?.size).toBe(1);
   });
 
   it("stays open while another window is in use", async () => {

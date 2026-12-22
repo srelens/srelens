@@ -1,10 +1,11 @@
+import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const core = vi.hoisted(() => ({
   broadcast: vi.fn(),
   flushSettingsWrites: vi.fn(),
   refreshSetting: vi.fn(),
-  on: vi.fn(),
+  subscribe: vi.fn(),
 }));
 vi.mock("@srelens/core", async (orig) => ({
   ...(await orig<typeof import("@srelens/core")>()),
@@ -18,6 +19,7 @@ import {
   IDLE_LOCK_CHANGED,
   IDLE_LOCK_KEY,
   setIdleLockMinutes,
+  useIdleLockMinutes,
 } from "./idleLock";
 
 beforeEach(() => {
@@ -70,13 +72,31 @@ describe("the idle lock setting", () => {
     await expect(setIdleLockMinutes(30)).rejects.toThrow("read-only");
   });
 
-  it("reads the setting again when another window changes it", () => {
+  it("reads the setting again when another window changes it, and shows it", async () => {
     const off = vi.fn();
-    core.on.mockReturnValue(off);
-    expect(followIdleLock()).toBe(off);
-    const [channel, changed] = core.on.mock.calls[0];
+    core.subscribe.mockResolvedValue(off);
+    const { result } = renderHook(() => useIdleLockMinutes());
+    const release = followIdleLock();
+    await act(async () => {});
+    core.refreshSetting.mockImplementation(async () => settingsStorage.setItem(IDLE_LOCK_KEY, "5"));
+    const [channel, changed] = core.subscribe.mock.calls[0];
     expect(channel).toBe(IDLE_LOCK_CHANGED);
-    changed();
+    await act(async () => changed());
     expect(core.refreshSetting).toHaveBeenCalledWith(IDLE_LOCK_KEY);
+    expect(result.current).toBe(5);
+    release();
+    await Promise.resolve();
+    expect(off).toHaveBeenCalled();
+  });
+
+  // The window loaded its settings before it could hear about a change.
+  it("reads the setting once more as soon as it can hear about changes", async () => {
+    let landed = (_off: () => void) => {};
+    core.subscribe.mockReturnValue(new Promise((r) => (landed = r)));
+    followIdleLock();
+    await Promise.resolve();
+    expect(core.refreshSetting).not.toHaveBeenCalled();
+    landed(() => {});
+    await vi.waitFor(() => expect(core.refreshSetting).toHaveBeenCalledWith(IDLE_LOCK_KEY));
   });
 });

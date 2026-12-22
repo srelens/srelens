@@ -11,7 +11,7 @@ import {
 } from "@srelens/core";
 import { Alert, Button, Field, LoadingState, Panel, Select, Switch, TextInput } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
-import { getIdleLockMinutes, IDLE_LOCK_CHOICES, setIdleLockMinutes } from "../../lib/idleLock";
+import { IDLE_LOCK_CHOICES, setIdleLockMinutes, useIdleLockMinutes } from "../../lib/idleLock";
 import { hint } from "../../lib/shortcuts";
 
 /**
@@ -136,7 +136,7 @@ export function SecurityPane({ onLocked }: SecurityPaneProps) {
   const [biometricError, setBiometricError] = useState<unknown>(null);
   const [locking, setLocking] = useState(false);
   const [lockError, setLockError] = useState<unknown>(null);
-  const [idleMinutes, setIdleMinutes] = useState(() => getIdleLockMinutes());
+  const idleMinutes = useIdleLockMinutes();
   const [idleError, setIdleError] = useState<unknown>(null);
   const [changing, setChanging] = useState(false);
   const [changeBusy, setChangeBusy] = useState(false);
@@ -172,7 +172,6 @@ export function SecurityPane({ onLocked }: SecurityPaneProps) {
   }
 
   async function chooseIdle(minutes: number) {
-    setIdleMinutes(minutes);
     setIdleError(null);
     try {
       await setIdleLockMinutes(minutes);

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const core = vi.hoisted(() => ({
@@ -17,7 +17,7 @@ vi.mock("@srelens/core", async (orig) => ({
 }));
 
 import { isApplePlatform, setNotifier, settingsStorage, type VaultBiometricStatus } from "@srelens/core";
-import { getIdleLockMinutes, IDLE_LOCK_KEY } from "../../lib/idleLock";
+import { getIdleLockMinutes, IDLE_LOCK_KEY, setIdleLockMinutes } from "../../lib/idleLock";
 import { hint } from "../../lib/shortcuts";
 import { MIN_PASSPHRASE_LENGTH, SecurityPane } from "./SecurityPane";
 
@@ -368,6 +368,13 @@ describe("SecurityPane", () => {
     await userEvent.setup().selectOptions(select, "Never");
     expect(getIdleLockMinutes()).toBe(0);
     expect(select.selectedOptions[0].text).toBe("Never");
+  });
+
+  it("shows a choice made somewhere else", async () => {
+    render(<SecurityPane onLocked={() => {}} />);
+    await act(() => setIdleLockMinutes(60));
+    const select = screen.getByRole<HTMLSelectElement>("combobox", { name: /lock when idle/i });
+    expect(select.selectedOptions[0].text).toBe("60 minutes");
   });
 
   it("says so when the choice could not be saved", async () => {
