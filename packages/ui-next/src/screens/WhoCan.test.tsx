@@ -1,0 +1,179 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { WhoCan } from "@srelens/core";
+
+const core = vi.hoisted(() => ({
+  rbacSubjects: vi.fn(), whoCan: vi.fn(), listApiKinds: vi.fn(), listNamespaces: vi.fn(),
+}));
+vi.mock("@srelens/core", async (orig) => ({
+  ...(await orig<typeof import("@srelens/core")>()),
+  ...core,
+}));
+vi.mock("../lib/clusters", async (orig) => ({
+  ...(await orig<typeof import("../lib/clusters")>()),
+  useActiveContext: () => ({ name: "prod", stableId: "prod", key: "prod" }),
+}));
+const tabs = vi.hoisted(() => ({ openTab: vi.fn() }));
+vi.mock("../lib/tabsStore", async (orig) => ({
+  ...(await orig<typeof import("../lib/tabsStore")>()),
+  openTab: tabs.openTab,
+  useTabs: () => ({ workspace: { pausedClusters: [] } }),
+}));
+
+import { Access } from "./Access";
+
+// The pickers are Radix poppers; these are the stubs jsdom lacks for them.
+if (!("ResizeObserver" in globalThis)) {
+  (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+const proto = window.HTMLElement.prototype as unknown as Record<string, unknown>;
+proto.scrollIntoView ??= () => {};
+proto.hasPointerCapture ??= () => false;
+proto.setPointerCapture ??= () => {};
+proto.releasePointerCapture ??= () => {};
+
+const kind = (group: string, name: string, plural: string, namespaced = true) =>
+  ({ group, version: "v1", kind: name, plural, namespaced });
+const KINDS = [
+  kind("apps", "Deployment", "deployments"),
+  kind("", "Node", "nodes", false),
+  kind("", "Pod", "pods"),
+];
+
+function answer(over: Partial<WhoCan> = {}): WhoCan {
+  return {
+    grants: [
+      {
+        kind: "ClusterRoleBinding", name: "admins", namespace: null,
+        roleKind: "ClusterRole", roleName: "cluster-admin", roleState: "found", resourceNames: [],
+        matched: [{ kind: "Group", name: "ops", namespace: null }],
+      },
+      {
+        kind: "RoleBinding", name: "deploy", namespace: "ci",
+        roleKind: "Role", roleName: "deployer", roleState: "found", resourceNames: ["web"],
+        matched: [
+          { kind: "ServiceAccount", name: "builder", namespace: "ci" },
+          { kind: "Group", name: "ops", namespace: null },
+        ],
+      },
+    ],
+    unread: [],
+    ...over,
+  };
+}
+
+beforeEach(() => {
+  tabs.openTab.mockReset();
+  core.rbacSubjects.mockReset().mockResolvedValue({ subjects: [], unread: [] });
+  core.listApiKinds.mockReset().mockResolvedValue(KINDS);
+  core.listNamespaces.mockReset().mockResolvedValue({ namespaces: ["ci", "prod"] });
+  core.whoCan.mockReset().mockResolvedValue({ answer: answer() });
+});
+
+const user = userEvent.setup();
+
+async function choose(picker: string, option: RegExp) {
+  await user.click(await screen.findByRole("combobox", { name: picker }));
+  await user.click(await screen.findByRole("option", { name: option }));
+}
+
+async function open() {
+  render(<Access route="/access" />);
+  await user.click(await screen.findByRole("radio", { name: "Who can do this?" }));
+}
+
+async function ask(verb: RegExp, resource: RegExp) {
+  await open();
+  await choose("Verb", verb);
+  await choose("Resource", resource);
+}
+
+describe("WhoCan", () => {
+  it("asks nothing until it has a verb and a resource", async () => {
+    await open();
+    expect(await screen.findByText("Choose a verb and a resource")).toBeDefined();
+    await choose("Verb", /^delete$/);
+    expect(core.whoCan).not.toHaveBeenCalled();
+    await choose("Resource", /^pods$/);
+    await waitFor(() => expect(core.whoCan).toHaveBeenCalledExactlyOnceWith("prod", {
+      verb: "delete", group: "", resource: "pods", namespace: "", clusterScoped: false,
+    }));
+  });
+
+  it("names a resource with its API group, and offers the subresources worth auditing", async () => {
+    await ask(/^create$/, /^pods\/exec$/);
+    await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod", {
+      verb: "create", group: "", resource: "pods/exec", namespace: "", clusterScoped: false,
+    }));
+    await choose("Resource", /^deployments\.apps$/);
+    await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
+      expect.objectContaining({ group: "apps", resource: "deployments" })));
+    // This cluster serves no StatefulSets, so it offers no scale of one.
+    await user.click(screen.getByRole("combobox", { name: "Resource" }));
+    expect(await screen.findByRole("option", { name: "deployments/scale.apps" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "statefulsets/scale.apps" })).toBeNull();
+  });
+
+  it("asks about one namespace, and about none for a resource that has none", async () => {
+    await ask(/^get$/, /^pods$/);
+    await choose("Namespace", /^prod$/);
+    await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
+      expect.objectContaining({ resource: "pods", namespace: "prod" })));
+    await choose("Resource", /^nodes$/);
+    await waitFor(() => expect(core.whoCan).toHaveBeenLastCalledWith("prod",
+      expect.objectContaining({ resource: "nodes", namespace: "", clusterScoped: true })));
+    expect(screen.queryByRole("combobox", { name: "Namespace" })).toBeNull();
+  });
+
+  it("gives each subject a row per binding, counted once, with links to the binding and role", async () => {
+    await ask(/^delete$/, /^pods$/);
+    const sa = (await screen.findByText("ci/builder")).closest("tr") as HTMLElement;
+    expect(within(sa).getByText("ServiceAccount")).toBeDefined();
+    expect(within(sa).getByText("ci")).toBeDefined();
+    expect(within(sa).getByText("only web")).toBeDefined();
+    expect(screen.getAllByText("ops")).toHaveLength(2);
+    expect(screen.getByText("2 subjects")).toBeDefined();
+    await user.click(within(sa).getByRole("button", { name: "Open RoleBinding deploy" }));
+    expect(tabs.openTab.mock.calls[0][0]).toContain("deploy");
+    await user.click(within(sa).getByRole("button", { name: "Open Role deployer" }));
+    expect(tabs.openTab.mock.calls[1][0]).toContain("deployer");
+  });
+
+  it("says that no one is allowed only when everything was read", async () => {
+    core.whoCan.mockResolvedValue({ answer: answer({ grants: [] }) });
+    await ask(/^delete$/, /^pods$/);
+    expect(await screen.findByText("RBAC allows this to no one")).toBeDefined();
+    core.whoCan.mockResolvedValue({
+      answer: answer({ grants: [], unread: [{ kind: "ClusterRole", reason: "forbidden" }] }),
+    });
+    await choose("Verb", /^get$/);
+    expect(await screen.findByText("Could not list ClusterRoles, so this answer is incomplete")).toBeDefined();
+    expect(screen.getByText("No one found in what could be read")).toBeDefined();
+  });
+
+  it("shows a failed answer, and asks again on request", async () => {
+    core.whoCan.mockResolvedValueOnce({ error: "boom" });
+    await ask(/^delete$/, /^pods$/);
+    expect(await screen.findByText("Who can do this could not be read")).toBeDefined();
+    await user.click(screen.getByRole("button", { name: /retry|try again/i }));
+    expect(await screen.findByText("ci/builder")).toBeDefined();
+  });
+
+  it("says when the resources could not be listed", async () => {
+    core.listApiKinds.mockRejectedValue(new Error("discovery timed out"));
+    await open();
+    expect(await screen.findByText("Resources could not be listed")).toBeDefined();
+  });
+
+  it("still answers for every namespace when namespaces cannot be listed", async () => {
+    core.listNamespaces.mockResolvedValue({ error: "forbidden" });
+    await ask(/^delete$/, /^pods$/);
+    expect(await screen.findByText("ci/builder")).toBeDefined();
+    expect(screen.queryByRole("combobox", { name: "Namespace" })).toBeNull();
+  });
+});

@@ -78,6 +78,49 @@ export async function subjectAccess(
   }
 }
 
+/** One verb on one resource, as an RBAC rule spells them. */
+export interface AccessAction {
+  verb: string;
+  /** Empty for the core group. */
+  group: string;
+  /** The plural, with a subresource after a slash: `pods`, `pods/exec`. */
+  resource: string;
+  /** Where it would be done. Leave it out to ask about every namespace. */
+  namespace?: string;
+  /** The resource has no namespace, so no RoleBinding grants it. */
+  clusterScoped?: boolean;
+}
+
+export interface WhoCan {
+  /** Bindings that allow the action. `matched` is everyone the binding names. */
+  grants: (AccessGrant & {
+    /** When not empty, only the objects with these names. */
+    resourceNames: string[];
+  })[];
+  unread: UnreadKind[];
+}
+
+/** Who RBAC allows one action, via `k8s.whoCan`. */
+export async function whoCan(
+  context: string,
+  action: AccessAction,
+  invoke: Invoker = invokeCapability,
+): Promise<{ answer?: WhoCan; error?: string }> {
+  try {
+    const answer = await invoke<WhoCan>("k8s.whoCan", {
+      context,
+      verb: action.verb,
+      group: action.group,
+      resource: action.resource,
+      namespace: action.namespace ?? "",
+      clusterScoped: action.clusterScoped ?? false,
+    });
+    return { answer };
+  } catch (e) {
+    return { error: String(e) };
+  }
+}
+
 /** Every ServiceAccount, and every User and Group a binding names, via `k8s.rbacSubjects`. */
 export async function rbacSubjects(
   context: string,

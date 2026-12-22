@@ -1213,6 +1213,15 @@
     "confirm": null
   },
   {
+    "id": "k8s.whoCan",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.whyNotReady",
     "readOnly": true,
     "destructive": false,

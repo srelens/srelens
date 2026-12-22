@@ -1,5 +1,6 @@
 //! `k8s.rbacSubjects` and `k8s.subjectAccess` — what RBAC grants one
-//! ServiceAccount, User or Group, joined where the objects are (#157).
+//! ServiceAccount, User or Group — and `k8s.whoCan`, the same question in
+//! reverse, joined where the objects are (#157).
 //!
 //! `k8s.bindingsForServiceAccount` cannot answer this: it reads RoleBindings
 //! only in the ServiceAccount's own namespace and sees only bindings that name
@@ -257,8 +258,9 @@ fn rules_of<'a>(
 /// Scope, group, resource, URL and object names: what makes a row its own.
 type PermissionKey = (Option<String>, String, String, Option<String>, Vec<String>);
 
-fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
-    let identity = identity(input);
+/// Every binding that names someone `keep` accepts, with its role's rules,
+/// cluster-wide ones first. `matched` holds only the subjects kept.
+fn bindings_of(rbac: &Rbac, keep: impl Fn(&SubjectRef) -> bool) -> Vec<(Grant, &[PolicyRule])> {
     let cluster_wide = rbac.cluster_role_bindings.iter().flatten().map(|b| {
         (
             "ClusterRoleBinding",
@@ -284,7 +286,7 @@ fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
                 .iter()
                 .flatten()
                 .filter_map(|s| subject_ref(s, namespace))
-                .filter(|s| identity.is(s))
+                .filter(|s| keep(s))
                 .collect();
             if matched.is_empty() {
                 return None;
@@ -303,6 +305,32 @@ fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
         })
         .collect();
     applies.sort_by(|(a, _), (b, _)| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+    applies
+}
+
+fn unread_of(rbac: &Rbac) -> Vec<UnreadKind> {
+    let mut unread = Vec::new();
+    let mut note = |kind: &str, error: Option<&String>| {
+        if let Some(reason) = error {
+            unread.push(UnreadKind {
+                kind: kind.into(),
+                reason: reason.clone(),
+            });
+        }
+    };
+    note(
+        "ClusterRoleBinding",
+        rbac.cluster_role_bindings.as_ref().err(),
+    );
+    note("RoleBinding", rbac.role_bindings.as_ref().err());
+    note("ClusterRole", rbac.cluster_roles.as_ref().err());
+    note("Role", rbac.roles.as_ref().err());
+    unread
+}
+
+fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
+    let identity = identity(input);
+    let applies = bindings_of(rbac, |s| identity.is(s));
 
     let mut rows: BTreeMap<PermissionKey, BTreeMap<String, BTreeSet<usize>>> = BTreeMap::new();
     for (index, (grant, rules)) in applies.iter().enumerate() {
@@ -343,23 +371,6 @@ fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
         }
     }
 
-    let mut unread = Vec::new();
-    let mut note = |kind: &str, error: Option<&String>| {
-        if let Some(reason) = error {
-            unread.push(UnreadKind {
-                kind: kind.into(),
-                reason: reason.clone(),
-            });
-        }
-    };
-    note(
-        "ClusterRoleBinding",
-        rbac.cluster_role_bindings.as_ref().err(),
-    );
-    note("RoleBinding", rbac.role_bindings.as_ref().err());
-    note("ClusterRole", rbac.cluster_roles.as_ref().err());
-    note("Role", rbac.roles.as_ref().err());
-
     SubjectAccessOut {
         grants: applies.into_iter().map(|(grant, _)| grant).collect(),
         permissions: rows
@@ -381,7 +392,7 @@ fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
                 },
             )
             .collect(),
-        unread,
+        unread: unread_of(rbac),
     }
 }
 
@@ -429,6 +440,21 @@ where
     }
 }
 
+async fn read_rbac(client: kube::Client) -> Rbac {
+    let (role_bindings, cluster_role_bindings, roles, cluster_roles) = tokio::join!(
+        list_all(client.clone()),
+        list_all(client.clone()),
+        list_all(client.clone()),
+        list_all(client),
+    );
+    Rbac {
+        role_bindings,
+        cluster_role_bindings,
+        roles,
+        cluster_roles,
+    }
+}
+
 /// `k8s.subjectAccess` — the effective RBAC permissions of one subject.
 pub fn subject_access_capability(cache: Arc<ClientCache>) -> Capability {
     Capability::typed::<SubjectAccessIn, SubjectAccessOut, _, _>(
@@ -440,14 +466,7 @@ pub fn subject_access_capability(cache: Arc<ClientCache>) -> Capability {
             async move {
                 check(&input)?;
                 let client = cache.get(&input.context).await.map_err(CapabilityError::Handler)?;
-                let (role_bindings, cluster_role_bindings, roles, cluster_roles) = tokio::join!(
-                    list_all(client.clone()),
-                    list_all(client.clone()),
-                    list_all(client.clone()),
-                    list_all(client),
-                );
-                let rbac = Rbac { role_bindings, cluster_role_bindings, roles, cluster_roles };
-                Ok(resolve(&input, &rbac))
+                Ok(resolve(&input, &read_rbac(client).await))
             }
         },
     )
@@ -465,6 +484,132 @@ fn check(input: &SubjectAccessIn) -> Result<(), CapabilityError> {
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WhoCanIn {
+    pub context: String,
+    /// `get`, `create`, `impersonate`, or `*` for those allowed every verb.
+    pub verb: String,
+    /// The resource's API group. Empty for the core group.
+    #[serde(default)]
+    pub group: String,
+    /// The plural, with a subresource after a slash: `pods`, `pods/exec`.
+    pub resource: String,
+    /// Where it would be done. Empty asks about every namespace.
+    #[serde(default)]
+    pub namespace: String,
+    /// The resource has no namespace (`nodes`), so no RoleBinding grants it.
+    #[serde(default, rename = "clusterScoped")]
+    pub cluster_scoped: bool,
+}
+
+/// A binding that allows the action; its `matched` is everyone it names.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct WhoCanGrant {
+    #[serde(flatten)]
+    pub grant: Grant,
+    /// When not empty, the action is allowed only on the objects with these names.
+    #[serde(rename = "resourceNames")]
+    pub resource_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct WhoCanOut {
+    pub grants: Vec<WhoCanGrant>,
+    pub unread: Vec<UnreadKind>,
+}
+
+impl WhoCanIn {
+    /// The authorizer's own match of a rule against a request.
+    fn is_allowed_by(&self, rule: &PolicyRule) -> bool {
+        let has = |list: &Option<Vec<String>>, wanted: &str| {
+            list.iter().flatten().any(|v| v == "*" || v == wanted)
+        };
+        let subresource = self.resource.split_once('/').map(|(_, sub)| sub);
+        let resource = has(&rule.resources, &self.resource)
+            || subresource.is_some_and(|sub| {
+                let everywhere = format!("*/{sub}");
+                rule.resources.iter().flatten().any(|r| *r == everywhere)
+            });
+        // A new object's name is not in the request, nor is there one for a
+        // whole collection, so a rule that needs a name never matches either.
+        let nameless =
+            self.verb == "deletecollection" || (self.verb == "create" && subresource.is_none());
+        resource
+            && rule.verbs.iter().any(|v| v == "*" || *v == self.verb)
+            && has(&rule.api_groups, &self.group)
+            && !(nameless && rule.resource_names.iter().flatten().next().is_some())
+    }
+
+    /// Whether a binding in this scope can grant the action at all.
+    fn is_asked_in(&self, namespace: Option<&str>) -> bool {
+        let Some(namespace) = namespace else {
+            return true;
+        };
+        // One Namespace is requested in itself, so a RoleBinding there can
+        // grant it; every other cluster-scoped request has no namespace.
+        let itself = self.resource.split('/').next() == Some("namespaces")
+            && !matches!(
+                self.verb.as_str(),
+                "create" | "list" | "watch" | "deletecollection"
+            );
+        (!self.cluster_scoped || itself)
+            && (self.namespace.is_empty() || self.namespace == namespace)
+    }
+}
+
+fn who_can(input: &WhoCanIn, rbac: &Rbac) -> WhoCanOut {
+    let grants = bindings_of(rbac, |_| true)
+        .into_iter()
+        .filter(|(grant, _)| input.is_asked_in(grant.namespace.as_deref()))
+        .filter_map(|(grant, rules)| {
+            let names: Vec<&[String]> = rules
+                .iter()
+                .filter(|rule| input.is_allowed_by(rule))
+                .map(|rule| rule.resource_names.as_deref().unwrap_or_default())
+                .collect();
+            if names.is_empty() {
+                return None;
+            }
+            // One rule without names covers every object, whatever the others say.
+            let resource_names = if names.iter().any(|n| n.is_empty()) {
+                vec![]
+            } else {
+                let all: BTreeSet<&String> = names.into_iter().flatten().collect();
+                all.into_iter().cloned().collect()
+            };
+            Some(WhoCanGrant {
+                grant,
+                resource_names,
+            })
+        })
+        .collect();
+    WhoCanOut {
+        grants,
+        unread: unread_of(rbac),
+    }
+}
+
+/// `k8s.whoCan` — the reverse of `k8s.subjectAccess`: who RBAC allows one action.
+pub fn who_can_capability(cache: Arc<ClientCache>) -> Capability {
+    Capability::typed::<WhoCanIn, WhoCanOut, _, _>(
+        "k8s.whoCan",
+        "list the ServiceAccounts, Users and Groups that RBAC allows a verb on a resource, and which bindings allow it",
+        Annotations::READ_ONLY,
+        move |input: WhoCanIn| {
+            let cache = cache.clone();
+            async move {
+                if input.verb.is_empty() || input.resource.is_empty() {
+                    return Err(CapabilityError::InvalidInput(
+                        "an action needs a verb and a resource".into(),
+                    ));
+                }
+                let client = cache.get(&input.context).await.map_err(CapabilityError::Handler)?;
+                Ok(who_can(&input, &read_rbac(client).await))
+            }
+        },
+    )
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1045,11 +1190,257 @@ mod tests {
         assert!(check(&who(SubjectKind::ServiceAccount, "builder", "")).is_err());
     }
 
+    fn action(verb: &str, group: &str, resource: &str) -> WhoCanIn {
+        WhoCanIn {
+            context: "c".into(),
+            verb: verb.into(),
+            group: group.into(),
+            resource: resource.into(),
+            namespace: String::new(),
+            cluster_scoped: false,
+        }
+    }
+
+    /// "binding@scope: subject, subject [names]", one line per binding.
+    fn who_lines(out: &WhoCanOut) -> Vec<String> {
+        out.grants
+            .iter()
+            .map(|g| {
+                let who: Vec<&str> = g.grant.matched.iter().map(|s| s.name.as_str()).collect();
+                format!(
+                    "{}@{}: {} {:?}",
+                    g.grant.name,
+                    g.grant.namespace.as_deref().unwrap_or("<cluster>"),
+                    who.join(", "),
+                    g.resource_names
+                )
+            })
+            .collect()
+    }
+
+    /// One ClusterRoleBinding per rule, each to a User named after it.
+    fn each_rule(rules: Vec<(&str, PolicyRule)>) -> Rbac {
+        rbac(
+            vec![],
+            rules
+                .iter()
+                .map(|(n, _)| {
+                    crb(
+                        n,
+                        &format!("ClusterRole/{n}"),
+                        vec![subject("User", n, None)],
+                    )
+                })
+                .collect(),
+            vec![],
+            rules
+                .into_iter()
+                .map(|(n, r)| cluster_role(n, vec![r]))
+                .collect(),
+        )
+    }
+
+    fn allowed(out: &WhoCanOut) -> Vec<&str> {
+        out.grants.iter().map(|g| g.grant.name.as_str()).collect()
+    }
+
+    #[test]
+    fn who_can_reads_the_payload_the_core_wrapper_sends() {
+        let input: WhoCanIn = serde_json::from_value(json!({
+            "context": "c", "verb": "get", "group": "apps", "resource": "deployments",
+            "namespace": "ci", "clusterScoped": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            (input.group.as_str(), input.namespace.as_str()),
+            ("apps", "ci")
+        );
+        assert!(input.cluster_scoped);
+    }
+
+    #[test]
+    fn who_can_names_everyone_in_each_binding_that_allows_the_action() {
+        let out = who_can(
+            &action("delete", "", "pods"),
+            &rbac(
+                vec![
+                    rb(
+                        "ci",
+                        "deploy",
+                        "Role/deployer",
+                        vec![builder_subject(), subject("User", "ana", None)],
+                    ),
+                    rb("ci", "look", "ClusterRole/view", vec![builder_subject()]),
+                    rb("ci", "dangling", "Role/gone", vec![builder_subject()]),
+                    // Allows it, to nobody.
+                    rb("ci", "empty", "Role/deployer", vec![]),
+                ],
+                vec![crb(
+                    "admins",
+                    "ClusterRole/admin",
+                    vec![subject("Group", "ops", None)],
+                )],
+                vec![role(
+                    "ci",
+                    "deployer",
+                    vec![rule(&["get", "delete"], &[""], &["pods"])],
+                )],
+                vec![
+                    cluster_role("view", vec![rule(&["get"], &[""], &["pods"])]),
+                    cluster_role("admin", vec![rule(&["*"], &["*"], &["*"])]),
+                ],
+            ),
+        );
+        assert_eq!(
+            who_lines(&out),
+            ["admins@<cluster>: ops []", "deploy@ci: builder, ana []"]
+        );
+        assert_eq!(out.grants[0].grant.role_state, RoleState::Found);
+        assert!(out.unread.is_empty());
+    }
+
+    #[test]
+    fn who_can_matches_a_rule_as_the_authorizer_does() {
+        let data = each_rule(vec![
+            ("a-exact", rule(&["create"], &[""], &["pods/exec"])),
+            ("b-any-resource", rule(&["create"], &[""], &["*"])),
+            ("c-any-exec", rule(&["create"], &[""], &["*/exec"])),
+            ("d-any-group", rule(&["create"], &["*"], &["pods/exec"])),
+            ("e-any-verb", rule(&["*"], &[""], &["pods/exec"])),
+            // None of these reaches a pod's exec.
+            ("f-parent", rule(&["create"], &[""], &["pods"])),
+            ("g-every-subresource", rule(&["create"], &[""], &["pods/*"])),
+            (
+                "h-other-group",
+                rule(&["create"], &["apps"], &["pods/exec"]),
+            ),
+            ("i-other-verb", rule(&["get"], &[""], &["pods/exec"])),
+            ("j-suffix", rule(&["create"], &[""], &["*/xec"])),
+        ]);
+        assert_eq!(
+            allowed(&who_can(&action("create", "", "pods/exec"), &data)),
+            [
+                "a-exact",
+                "b-any-resource",
+                "c-any-exec",
+                "d-any-group",
+                "e-any-verb"
+            ]
+        );
+        // A rule for a subresource says nothing about the resource itself.
+        assert_eq!(
+            allowed(&who_can(&action("create", "", "pods"), &data)),
+            ["b-any-resource", "f-parent"]
+        );
+        // Asked for every verb, only a rule that says so answers.
+        assert_eq!(
+            allowed(&who_can(&action("*", "", "pods/exec"), &data)),
+            ["e-any-verb"]
+        );
+    }
+
+    #[test]
+    fn who_can_in_one_namespace_keeps_the_cluster_wide_bindings() {
+        let data = rbac(
+            vec![
+                rb("ci", "in-ci", "ClusterRole/r", vec![builder_subject()]),
+                rb("prod", "in-prod", "ClusterRole/r", vec![builder_subject()]),
+            ],
+            vec![crb("wide", "ClusterRole/r", vec![builder_subject()])],
+            vec![],
+            vec![cluster_role("r", vec![rule(&["get"], &[""], &["pods"])])],
+        );
+        let mut input = action("get", "", "pods");
+        assert_eq!(
+            allowed(&who_can(&input, &data)),
+            ["wide", "in-ci", "in-prod"]
+        );
+        input.namespace = "prod".into();
+        assert_eq!(allowed(&who_can(&input, &data)), ["wide", "in-prod"]);
+    }
+
+    #[test]
+    fn a_role_binding_grants_no_cluster_scoped_resource_but_its_own_namespace() {
+        let any = rule(&["*"], &["*"], &["*"]);
+        let data = rbac(
+            vec![rb("ci", "scoped", "ClusterRole/r", vec![builder_subject()])],
+            vec![crb("wide", "ClusterRole/r", vec![builder_subject()])],
+            vec![],
+            vec![cluster_role("r", vec![any])],
+        );
+        let ask = |verb: &str, resource: &str| {
+            let mut input = action(verb, "", resource);
+            input.cluster_scoped = true;
+            who_can(&input, &data)
+        };
+        assert_eq!(allowed(&ask("get", "nodes")), ["wide"]);
+        // A request for one Namespace is made in that namespace; a list is not.
+        assert_eq!(allowed(&ask("delete", "namespaces")), ["wide", "scoped"]);
+        assert_eq!(allowed(&ask("list", "namespaces")), ["wide"]);
+        assert_eq!(allowed(&ask("create", "namespaces")), ["wide"]);
+    }
+
+    #[test]
+    fn who_can_says_when_only_named_objects_are_covered() {
+        let named = |verbs: &[&str], names: &[&str]| PolicyRule {
+            resource_names: Some(strings(names)),
+            ..rule(verbs, &[""], &["secrets"])
+        };
+        let data = rbac(
+            vec![],
+            vec![
+                crb("1-named", "ClusterRole/named", vec![builder_subject()]),
+                crb("2-both", "ClusterRole/both", vec![builder_subject()]),
+            ],
+            vec![],
+            vec![
+                cluster_role(
+                    "named",
+                    vec![
+                        named(&["get", "create"], &["b", "a"]),
+                        named(&["get"], &["c", "a"]),
+                    ],
+                ),
+                cluster_role(
+                    "both",
+                    vec![named(&["get"], &["a"]), rule(&["get"], &[""], &["secrets"])],
+                ),
+            ],
+        );
+        assert_eq!(
+            who_lines(&who_can(&action("get", "", "secrets"), &data)),
+            [
+                "1-named@<cluster>: builder [\"a\", \"b\", \"c\"]",
+                "2-both@<cluster>: builder []"
+            ]
+        );
+        // The name is not known when an object is created, so such a rule allows none.
+        assert!(who_can(&action("create", "", "secrets"), &data)
+            .grants
+            .is_empty());
+    }
+
+    #[test]
+    fn who_can_reports_a_refused_list() {
+        let mut data = rbac(vec![], vec![], vec![], vec![]);
+        data.roles = Err("roles is forbidden".into());
+        assert_eq!(
+            who_can(&action("get", "", "pods"), &data).unread,
+            [UnreadKind {
+                kind: "Role".into(),
+                reason: "roles is forbidden".into()
+            }]
+        );
+    }
+
     #[test]
     fn capabilities_are_read_only_with_their_ids() {
         let cache = ClientCache::new(std::path::PathBuf::from("/x"));
         let access = subject_access_capability(cache.clone());
-        let subjects = rbac_subjects_capability(cache);
+        let subjects = rbac_subjects_capability(cache.clone());
+        let who = who_can_capability(cache);
+        assert_eq!(who.id, "k8s.whoCan");
+        assert!(who.annotations.read_only);
         assert_eq!(access.id, "k8s.subjectAccess");
         assert_eq!(subjects.id, "k8s.rbacSubjects");
         assert!(access.annotations.read_only && subjects.annotations.read_only);
