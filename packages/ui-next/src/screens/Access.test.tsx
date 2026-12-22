@@ -140,7 +140,9 @@ describe("Access", () => {
     expect(secrets.getByTitle("get: granted by deploy")).toBeDefined();
     expect(secrets.getByTitle("delete: granted by deploy")).toBeDefined();
     expect(secrets.getByText("every verb")).toBeDefined();
-    expect(secrets.getByText(/only tls/)).toBeDefined();
+    // On the API group's own line: the table sizes its scroll area from a few
+    // rows, so a taller row makes the scrollbar jump.
+    expect(secrets.getByTitle(/ · only tls/).textContent).toMatch(/ · only tls/);
   });
 
   it("names the whole cluster as a scope, and lists a URL as one", async () => {
@@ -288,6 +290,24 @@ describe("Access", () => {
     expect(await screen.findByText("Could not list ServiceAccounts, so some subjects are missing")).toBeDefined();
     // A count would claim to know how many there are.
     expect(screen.getByRole("combobox", { name: "Subject" }).textContent).not.toMatch(/\d/);
+  });
+
+  it("tells a kind that could not be listed from one no binding names", async () => {
+    core.rbacSubjects.mockResolvedValue({ subjects: [], unread: [{ kind: "RoleBinding", reason: "forbidden" }] });
+    const { unmount } = render(<Access route="/access" />);
+    expect(await screen.findByText("No ServiceAccounts could be listed")).toBeDefined();
+    // Nothing to choose from, so nothing asks for a choice.
+    expect(screen.queryByRole("combobox", { name: "Subject" })).toBeNull();
+    unmount();
+
+    core.rbacSubjects.mockResolvedValue({
+      subjects: [SUBJECTS[0]],
+      // Users are read from bindings alone, so this refusal hides none.
+      unread: [{ kind: "ServiceAccount", reason: "forbidden" }],
+    });
+    render(<Access route="/access" />);
+    await user.click(await screen.findByRole("radio", { name: "Users" }));
+    expect(screen.getByText("No binding names a User")).toBeDefined();
   });
 
   it("shows a failed subject list as a failure, not as an empty picker", async () => {

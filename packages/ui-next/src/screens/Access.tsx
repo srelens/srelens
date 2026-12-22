@@ -93,6 +93,9 @@ function AccessExplorer({ title, context }: { title: string; context: ClusterCon
     [subjects],
   );
   const noun = KINDS.find((k) => k.id === kind)!.label;
+  // Users and Groups are read from bindings alone, so a refused ServiceAccount
+  // list hides none of them.
+  const refused = known.data?.unread.some((u) => u.kind !== "ServiceAccount" || kind === "ServiceAccount");
 
   return (
     <Screen title={title} eyebrow={<ContextLabel context={context} />} fill>
@@ -109,14 +112,14 @@ function AccessExplorer({ title, context }: { title: string; context: ClusterCon
           variant="segmented"
           mode="radio"
         />
-        {known.data && (
+        {ofKind.length > 0 && (
           <Combobox
             ariaLabel="Subject"
             value={subject ? subjectLabel(subject) : ""}
             onValueChange={(label) => setSubject(ofKind.find((s) => subjectLabel(s) === label) ?? null)}
             options={ofKind.map((s) => ({ value: subjectLabel(s) }))}
             // A refused list leaves the count unknown, so none is given.
-            placeholder={known.data?.unread.length ? `Choose a ${kind}` : `Choose from ${plural(ofKind.length, kind)}`}
+            placeholder={refused ? `Choose a ${kind}` : `Choose from ${plural(ofKind.length, kind)}`}
             searchPlaceholder={`Search ${noun}`}
           />
         )}
@@ -155,6 +158,18 @@ function AccessExplorer({ title, context }: { title: string; context: ClusterCon
           cluster={cluster}
           subject={subject}
           groups={groups}
+        />
+      ) : ofKind.length === 0 ? (
+        <EmptyState
+          title={
+            refused ? `No ${noun} could be listed`
+              : kind === "ServiceAccount" ? "This cluster has no ServiceAccounts"
+              : `No binding names a ${kind}`
+          }
+          hint={refused
+            ? "This context is not allowed to read them, or the read failed."
+            : kind === "ServiceAccount" ? undefined : `Kubernetes keeps no list of ${noun}, so only those in a binding appear here.`}
+          className="flex-1"
         />
       ) : (
         <EmptyState
@@ -282,6 +297,10 @@ function groupText(p: AccessPermission): string {
   return p.group || "core";
 }
 
+/** The API group, and the only objects covered when a rule names them. */
+const coveredText = (p: AccessPermission) =>
+  p.resourceNames.length > 0 ? `${groupText(p)} · only ${p.resourceNames.join(", ")}` : groupText(p);
+
 /** The bindings that allow `verb` on this row, itself or through `*`. */
 function allowedBy(p: AccessPermission, verb: string): number[] {
   const found = p.verbs.filter((v) => v.verb === verb || v.verb === "*").flatMap((v) => v.grants);
@@ -321,10 +340,8 @@ function permissionColumns(grants: AccessGrant[], cluster: string): Column<Acces
       render: (p) => (
         <span className="block min-w-36">
           <span className="block font-medium">{p.url ?? (p.resource === "*" ? "every resource" : p.resource)}</span>
-          <span className="block text-xs text-muted">{groupText(p)}</span>
-          {p.resourceNames.length > 0 && (
-            <span className="block text-xs text-muted">only {p.resourceNames.join(", ")}</span>
-          )}
+          {/* One line, however many names: `Table` virtualizes on one row height. */}
+          <span className="block max-w-72 truncate text-xs text-muted" title={coveredText(p)}>{coveredText(p)}</span>
         </span>
       ),
       getValue: (p) => [p.url ?? p.resource, groupText(p), ...p.resourceNames].join(" "),
