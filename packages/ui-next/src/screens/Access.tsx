@@ -5,13 +5,13 @@ import {
   subjectAccess,
   type AccessGrant,
   type AccessPermission,
-  type ClusterContext,
   type SubjectAccess,
   type SubjectKind,
   type SubjectRef,
   type UnreadKind,
 } from "@srelens/core";
 import {
+  Button,
   Combobox,
   EmptyState,
   FilterBar,
@@ -29,7 +29,7 @@ import { useActiveContext } from "../lib/clusters";
 import { ContextLabel } from "../lib/contextLabel";
 import { FailureAlert, FailureState } from "../lib/errorCopy";
 import { describe } from "../lib/routes";
-import { useTabs } from "../lib/tabsStore";
+import { openTab, useTabs } from "../lib/tabsStore";
 import { useResource } from "../lib/useResource";
 import { ObjectLink, scopeText, subjectLabel, unreadKinds } from "./accessParts";
 import { NoClusterScreen, PausedClusterScreen } from "./resourceShell";
@@ -61,7 +61,7 @@ const VERBS = ["get", "list", "watch", "create", "update", "patch", "delete"];
 /**
  * `/access` — what RBAC grants one ServiceAccount, User or Group, and which
  * binding grants it; or, the other way round, who may do one thing (#157).
- * `/access/<namespace>/<name>` opens it on that ServiceAccount.
+ * `/access/<namespace>/<name>` is that ServiceAccount's answer and no other.
  *
  * Read once per question rather than watched: it is four cluster-wide lists,
  * and an audit is a question asked and answered.
@@ -74,8 +74,41 @@ export function Access({ route }: { route: string }) {
   if (workspace.pausedClusters?.includes(context.stableId)) {
     return <PausedClusterScreen title={title} noun="RBAC subjects" context={context} />;
   }
-  // Keyed by cluster: a subject chosen on one means nothing on the next.
-  return <AccessExplorer key={context.stableId} title={title} context={context} asked={parseAccessRoute(route)} />;
+  const named = parseAccessRoute(route);
+  return (
+    <Screen title={title} eyebrow={<ContextLabel context={context} />} fill>
+      {/* Keyed by cluster: a subject chosen on one means nothing on the next. */}
+      {named
+        ? <NamedAccount key={context.stableId} cluster={context.name} subject={named} />
+        : <AccessExplorer key={context.stableId} cluster={context.name} />}
+    </Screen>
+  );
+}
+
+/**
+ * The account a route names. It has no pickers: the tab's title and what the
+ * assistant is told come from the route, and would go on naming this account.
+ */
+function NamedAccount({ cluster, subject }: { cluster: string; subject: SubjectRef }) {
+  return (
+    <>
+      <div className="rule-b flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <span className="min-w-0 truncate text-[0.8125rem]">{`${subject.kind} ${subjectLabel(subject)}`}</span>
+        <Button variant="outline" onClick={() => openTab("/access", { clusterName: cluster })}>Look up another account</Button>
+      </div>
+      <Scope kind={subject.kind} />
+      <SubjectAnswer cluster={cluster} subject={subject} groups={[]} />
+    </>
+  );
+}
+
+/** What the answer covers. */
+function Scope({ kind }: { kind: SubjectKind }) {
+  return (
+    <p className="rule-b shrink-0 px-3 py-2 text-[0.8125rem] text-muted">
+      What RBAC grants. A cloud IAM, a webhook or another authorizer can allow more.{CAVEAT[kind]}
+    </p>
+  );
 }
 
 const QUESTIONS = [
@@ -83,25 +116,20 @@ const QUESTIONS = [
   { id: "action", label: "Who can do this?" },
 ];
 
-/** `asked` is the subject the route names, chosen from the start. */
-function AccessExplorer({ title, context, asked }: { title: string; context: ClusterContext; asked: SubjectRef | null }) {
+function AccessExplorer({ cluster }: { cluster: string }) {
   const [question, setQuestion] = useState("subject");
   const questions = (
     <Tabs tabs={QUESTIONS} active={question} onChange={setQuestion} label="Question" variant="segmented" mode="radio" />
   );
-  return (
-    <Screen title={title} eyebrow={<ContextLabel context={context} />} fill>
-      {question === "action"
-        ? <WhoCan cluster={context.name}>{questions}</WhoCan>
-        : <SubjectExplorer cluster={context.name} asked={asked}>{questions}</SubjectExplorer>}
-    </Screen>
-  );
+  return question === "action"
+    ? <WhoCan cluster={cluster}>{questions}</WhoCan>
+    : <SubjectExplorer cluster={cluster}>{questions}</SubjectExplorer>;
 }
 
 /** `children` is the choice of question, which leads this one's controls. */
-function SubjectExplorer({ cluster, asked, children }: { cluster: string; asked: SubjectRef | null; children: ReactNode }) {
+function SubjectExplorer({ cluster, children }: { cluster: string; children: ReactNode }) {
   const [kind, setKind] = useState<SubjectKind>("ServiceAccount");
-  const [subject, setSubject] = useState<SubjectRef | null>(asked);
+  const [subject, setSubject] = useState<SubjectRef | null>(null);
   const [groups, setGroups] = useState<string[]>([]);
 
   const known = useResource(async () => {
@@ -117,7 +145,7 @@ function SubjectExplorer({ cluster, asked, children }: { cluster: string; asked:
   );
   const options = useMemo(() => {
     const listed = ofKind.map((s) => ({ value: subjectLabel(s) }));
-    // One that was typed in, or came from the route, may be in no list.
+    // One that was typed in may be in no list.
     const own = subject && subjectLabel(subject);
     return own && !listed.some((o) => o.value === own) ? [{ value: own }, ...listed] : listed;
   }, [ofKind, subject]);
@@ -173,9 +201,7 @@ function SubjectExplorer({ cluster, asked, children }: { cluster: string; asked:
           />
         )}
       </div>
-      <p className="rule-b shrink-0 px-3 py-2 text-[0.8125rem] text-muted">
-        What RBAC grants. A cloud IAM, a webhook or another authorizer can allow more.{CAVEAT[kind]}
-      </p>
+      <Scope kind={kind} />
       {!subject && known.data && known.data.unread.length > 0 && (
         <FailureAlert
           title={`Could not list ${unreadKinds(known.data.unread)}, so some subjects are missing`}

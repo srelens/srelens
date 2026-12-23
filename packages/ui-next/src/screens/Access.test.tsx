@@ -363,12 +363,18 @@ describe("Access", () => {
     await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", runner, []));
   });
 
-  it("opens on the ServiceAccount its route names, before the subjects are listed", async () => {
-    core.rbacSubjects.mockReturnValue(new Promise(() => {}));
+  // The tab's title and what the assistant is told both come from the route, so
+  // nothing here may move the page to another account.
+  it("stays on the ServiceAccount its route names, and offers the explorer for any other", async () => {
     render(<Access route="/access/ci/builder" />);
     await waitFor(() => expect(core.subjectAccess).toHaveBeenCalledExactlyOnceWith("prod", SUBJECTS[0], []));
     expect(await screen.findByText("deployments")).toBeDefined();
-    expect(screen.getByRole("combobox", { name: "Subject" }).textContent).toContain("ci/builder");
+    expect(screen.getByText("ServiceAccount ci/builder")).toBeDefined();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(core.rbacSubjects).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Look up another account" }));
+    expect(tabs.openTab).toHaveBeenCalledExactlyOnceWith("/access", { clusterName: "prod" });
   });
 
   it("names the namespaces that could not be read, when the others were", async () => {
