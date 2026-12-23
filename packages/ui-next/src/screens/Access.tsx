@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   plural,
   rbacSubjects,
@@ -12,7 +12,6 @@ import {
   type UnreadKind,
 } from "@srelens/core";
 import {
-  Button,
   Combobox,
   EmptyState,
   FilterBar,
@@ -27,12 +26,13 @@ import {
 } from "@srelens/ui-kit";
 import { useActiveContext } from "../lib/clusters";
 import { ContextLabel } from "../lib/contextLabel";
-import { detailRoute } from "../lib/detailRoute";
 import { FailureAlert, FailureState } from "../lib/errorCopy";
 import { describe } from "../lib/routes";
-import { openTab, useTabs } from "../lib/tabsStore";
+import { useTabs } from "../lib/tabsStore";
 import { useResource } from "../lib/useResource";
+import { ObjectLink, scopeText, subjectLabel, unreadKinds } from "./accessParts";
 import { NoClusterScreen, PausedClusterScreen } from "./resourceShell";
+import { WhoCan } from "./WhoCan";
 
 const KINDS: { id: SubjectKind; label: string }[] = [
   { id: "ServiceAccount", label: "ServiceAccounts" },
@@ -52,9 +52,9 @@ const VERBS = ["get", "list", "watch", "create", "update", "patch", "delete"];
 
 /**
  * `/access` — what RBAC grants one ServiceAccount, User or Group, and which
- * binding grants it (#157).
+ * binding grants it; or, the other way round, who may do one thing (#157).
  *
- * Read once per subject rather than watched: it is four cluster-wide lists,
+ * Read once per question rather than watched: it is four cluster-wide lists,
  * and an audit is a question asked and answered.
  */
 export function Access({ route }: { route: string }) {
@@ -69,14 +69,25 @@ export function Access({ route }: { route: string }) {
   return <AccessExplorer key={context.stableId} title={title} context={context} />;
 }
 
-/** A ServiceAccount is only itself with its namespace; the others have none. */
-const subjectLabel = (s: SubjectRef) => (s.namespace ? `${s.namespace}/${s.name}` : s.name);
-
-/** "ClusterRoleBindings, Roles", for a sentence about lists that were refused. */
-const unreadKinds = (unread: UnreadKind[]) => unread.map((u) => `${u.kind}s`).join(", ");
+const QUESTIONS = [
+  { id: "subject", label: "What can they do?" },
+  { id: "action", label: "Who can do this?" },
+];
 
 function AccessExplorer({ title, context }: { title: string; context: ClusterContext }) {
-  const cluster = context.name;
+  const [question, setQuestion] = useState("subject");
+  const Question = question === "action" ? WhoCan : SubjectExplorer;
+  return (
+    <Screen title={title} eyebrow={<ContextLabel context={context} />} fill>
+      <Question cluster={context.name}>
+        <Tabs tabs={QUESTIONS} active={question} onChange={setQuestion} label="Question" variant="segmented" mode="radio" />
+      </Question>
+    </Screen>
+  );
+}
+
+/** `children` is the choice of question, which leads this one's controls. */
+function SubjectExplorer({ cluster, children }: { cluster: string; children: ReactNode }) {
   const [kind, setKind] = useState<SubjectKind>("ServiceAccount");
   const [subject, setSubject] = useState<SubjectRef | null>(null);
   const [groups, setGroups] = useState<string[]>([]);
@@ -98,8 +109,9 @@ function AccessExplorer({ title, context }: { title: string; context: ClusterCon
   const refused = known.data?.unread.some((u) => u.kind !== "ServiceAccount" || kind === "ServiceAccount");
 
   return (
-    <Screen title={title} eyebrow={<ContextLabel context={context} />} fill>
+    <>
       <div className="rule-b flex shrink-0 flex-wrap items-center gap-2 px-3 py-2">
+        {children}
         <Tabs
           tabs={KINDS}
           active={kind}
@@ -183,7 +195,7 @@ function AccessExplorer({ title, context }: { title: string; context: ClusterCon
           className="flex-1"
         />
       )}
-    </Screen>
+    </>
   );
 }
 
@@ -294,8 +306,6 @@ function Answer({
 const permissionKey = (p: AccessPermission) =>
   JSON.stringify([p.namespace, p.group, p.resource, p.url, p.resourceNames]);
 
-const scopeText = (namespace: string | null) => namespace ?? "Whole cluster";
-
 function groupText(p: AccessPermission): string {
   if (p.url !== null) return "URL";
   if (p.group === "*") return "every API group";
@@ -316,22 +326,6 @@ const grantsOf = (p: AccessPermission) => [...new Set(p.verbs.flatMap((v) => v.g
 
 const otherVerbs = (p: AccessPermission) =>
   p.verbs.filter((v) => !VERBS.includes(v.verb)).map((v) => (v.verb === "*" ? "every verb" : v.verb)).join(", ");
-
-function ObjectLink({ kind, namespace, name, cluster }: { kind: string; namespace: string | null; name: string; cluster: string }) {
-  const label = `Open ${kind} ${name}`;
-  return (
-    <Button
-      type="button"
-      variant="link"
-      className="max-w-full truncate text-left"
-      title={label}
-      aria-label={label}
-      onClick={() => openTab(detailRoute(kind, namespace, name, { cluster }), { clusterName: cluster })}
-    >
-      {name}
-    </Button>
-  );
-}
 
 /** How many bindings a permission row links before it counts the rest. */
 const LINKED_GRANTS = 2;

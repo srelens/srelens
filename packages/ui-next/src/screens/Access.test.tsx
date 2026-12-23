@@ -140,6 +140,8 @@ describe("Access", () => {
     expect(secrets.getByTitle("get: granted by deploy")).toBeDefined();
     expect(secrets.getByTitle("delete: granted by deploy")).toBeDefined();
     expect(secrets.getByText("every verb")).toBeDefined();
+    // By name too: a server-side apply creates the object it names.
+    expect(secrets.getByTitle("create: granted by deploy")).toBeDefined();
     // On the API group's own line: the table sizes its scroll area from a few
     // rows, so a taller row makes the scrollbar jump.
     expect(secrets.getByTitle(/ · only tls/).textContent).toMatch(/ · only tls/);
