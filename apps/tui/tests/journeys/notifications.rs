@@ -44,6 +44,16 @@ async fn journey_alerts_overlay_survives_key_mashing_and_reopening() {
     assert!(app.show_notifications, "reopens straight after closing");
 }
 
+/// The `failure N` rows on screen, top to bottom. Not the whole screen: the
+/// header's unread badge counts down as rows are read.
+fn listed(app: &mut srectl::app::App, width: u16, height: u16) -> Vec<u32> {
+    common::render_app(app, width, height)
+        .split("failure ")
+        .skip(1)
+        .filter_map(|rest| rest.get(..3)?.parse().ok())
+        .collect()
+}
+
 /// D1, D4, D7: a person scrolls a long history with the wheel, on a wide and on
 /// a narrow screen. The list on screen moves, the dashboard hidden behind it
 /// does not, and the wheel stops where the End key does.
@@ -57,22 +67,21 @@ async fn journey_the_wheel_scrolls_the_history_and_not_the_view_behind_it() {
             app.notifications.push(Level::Error, "x", format!("failure {i}"));
         }
         run_command(&mut app, "notifications").await;
-        let top = common::render_app(&mut app, width, height);
-        assert!(top.contains("failure 199"), "newest first:\n{top}");
+        let top = listed(&mut app, width, height);
+        assert_eq!(top[0], 199, "newest first");
 
         app.handle_wheel(false);
-        let moved = common::render_app(&mut app, width, height);
-        assert!(!moved.contains("failure 197") && moved.contains("failure 196"), "three rows down:\n{moved}");
+        assert_eq!(listed(&mut app, width, height)[0], 196, "three rows down");
         app.handle_wheel(true);
-        assert_eq!(common::render_app(&mut app, width, height), top, "and back");
+        assert_eq!(listed(&mut app, width, height), top, "and back");
 
         press(&mut app, key(KeyCode::End)).await;
-        let end = common::render_app(&mut app, width, height);
-        assert!(end.contains("failure 100"), "the oldest:\n{end}");
+        let end = listed(&mut app, width, height);
+        assert_eq!(end.last(), Some(&100), "the oldest");
         app.handle_wheel(false);
-        assert_eq!(common::render_app(&mut app, width, height), end, "nothing past the end");
+        assert_eq!(listed(&mut app, width, height), end, "nothing past the end");
         app.handle_wheel(true);
-        assert!(!common::render_app(&mut app, width, height).contains("failure 100"), "one notch back moves");
+        assert_eq!(listed(&mut app, width, height).last(), Some(&103), "one notch back moves at once");
 
         match &app.active_view {
             ActiveView::Cost(cost) => assert_eq!(cost.scroll, 0, "the hidden dashboard stays put"),
