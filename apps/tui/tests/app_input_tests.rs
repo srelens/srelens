@@ -4421,6 +4421,20 @@ async fn stopping_the_assistant_turns_ends_every_one_before_returning() {
     use std::sync::atomic::Ordering;
     let _settings = common::env::isolate_settings();
     let (mut app, _rx) = common::app().await;
+    // A split's other pane is parked outside the open chat and the background ones.
+    let (parked, parked_ended) = endless_turn();
+    let mut pane = srectl::mux::ClusterPaneState::extract_from_app(&mut app);
+    pane.assistant_state.task = Some(parked);
+    app.mux_state = Some(srectl::mux::MuxState {
+        focused_pane: 1,
+        split_ratio: 50,
+        is_dragging_divider: false,
+        pane_rects: Default::default(),
+        picker: None,
+        inactive_pane: Some(pane),
+        parked_metrics_tick_counter: 0,
+        parked_helm_tick_counter: 0,
+    });
     let (here, here_ended) = endless_turn();
     let (there, there_ended) = endless_turn();
     app.assistant_state.task = Some(here);
@@ -4429,11 +4443,11 @@ async fn stopping_the_assistant_turns_ends_every_one_before_returning() {
     background.task = Some(there);
     app.assistant_states
         .insert("other-cluster".to_string(), background);
-
     app.stop_assistant_turns().await;
 
     assert!(here_ended.load(Ordering::SeqCst), "the open context's turn");
     assert!(there_ended.load(Ordering::SeqCst), "a background turn");
+    assert!(parked_ended.load(Ordering::SeqCst), "the parked pane's turn");
 }
 
 #[tokio::test]

@@ -61,8 +61,29 @@ on request, so a catalog app can be read before it is installed (see
 [permissions.md](permissions.md#declaring-and-granting)).
 
 A catalog change invalidates the selected checksum and requires a new review. Replacing
-an installed ID is explicit and keeps the settings the new release still declares. There are no automatic updates or
-downgrade decisions ([#563](https://github.com/srelens/srelens/issues/563)).
+an installed ID is explicit and keeps the settings the new release still declares. Nothing
+installs by itself.
+
+## Updates and older versions
+
+Since [#563](https://github.com/srelens/srelens/issues/563), **Settings → Apps → Updates**
+lists the installed apps the catalog has a newer version of, and the app's row says which.
+Opening the tab loads the catalog as the Catalog tab does, from the 24-hour cache, and
+**Check for updates** fetches it again. The host marks an app from the last catalog it
+verified, so before a catalog has loaded nothing is marked, and opening Settings → Apps
+fetches nothing. Only a release this host can install is offered. An app the catalog does
+not list is named as not checked. An update goes through the same signature check and
+permission review as any other install, and the version it replaces is kept for
+[rollback](migration.md#rolling-back).
+
+The host also records, per app ID, the highest version whose publisher signature it has
+verified, and keeps that record when the app is removed. Installing or rolling back to a
+version older than that, or older than the one installed, is refused unless the change
+names the version it goes back from (`downgradeFrom`). The review says which version that
+is and that older versions may bring back security problems fixed since, and asks for a
+separate confirmation. An unsigned version is never recorded, since anyone could give one
+a high version number; it counts only while it is installed. Versions are compared by
+SemVer precedence, so build metadata does not count.
 
 ## Signed releases and publishers
 

@@ -9,6 +9,7 @@ use kube::core::{discovery::Scope, ApiResource, GroupVersionKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 
 use crate::client_cache::ClientCache;
@@ -114,16 +115,7 @@ pub fn align_rows(current: &str, proposed: &str) -> Vec<DiffRow> {
 /// Split a multi-document YAML string into parsed JSON values, skipping empty
 /// or whitespace/comment-only documents. Single source of truth for apply-all.
 pub fn split_documents(yaml: &str) -> Result<Vec<serde_json::Value>, CapabilityError> {
-    let mut out = Vec::new();
-    for doc in serde_yaml::Deserializer::from_str(yaml) {
-        let value = serde_json::Value::deserialize(doc)
-            .map_err(|e| CapabilityError::Handler(format!("parse yaml: {e}")))?;
-        if value.is_null() {
-            continue;
-        }
-        out.push(value);
-    }
-    Ok(out)
+    yaml::documents(yaml).map_err(|e| CapabilityError::Handler(format!("parse yaml: {e}")))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -616,15 +608,15 @@ pub fn gvk_for(kind: &str) -> Option<(GroupVersionKind, bool)> {
 /// [`readable_manifest`], so the YAML reads in the server's order. Only a
 /// Secret takes the JSON round trip, which sorts its keys:
 /// `serde_json::Value`'s maps are `BTreeMap`s.
-fn manifest_yaml(object: serde_yaml::Mapping, ar: &ApiResource) -> Result<String, CapabilityError> {
+fn manifest_yaml(object: yaml::Mapping, ar: &ApiResource) -> Result<String, CapabilityError> {
     let ordered = readable_manifest(object);
     if is_core_secret(ar) {
         let mut object =
             serde_json::to_value(&ordered).map_err(|e| CapabilityError::Handler(e.to_string()))?;
         crate::secrets::redact_secret_data(&mut object);
-        return serde_yaml::to_string(&object).map_err(|e| CapabilityError::Handler(e.to_string()));
+        return yaml::to_string(&object).map_err(|e| CapabilityError::Handler(e.to_string()));
     }
-    serde_yaml::to_string(&ordered).map_err(|e| CapabilityError::Handler(e.to_string()))
+    yaml::to_string(&ordered).map_err(|e| CapabilityError::Handler(e.to_string()))
 }
 
 /// GET `name` through `api` as the map the API server sent, in its key order,
@@ -635,7 +627,7 @@ fn manifest_yaml(object: serde_yaml::Mapping, ar: &ApiResource) -> Result<String
 pub async fn get_in_server_order(
     api: Api<DynamicObject>,
     name: &str,
-) -> kube::Result<serde_yaml::Mapping> {
+) -> kube::Result<yaml::Mapping> {
     let request = kube::core::Request::new(api.resource_url())
         .get(name, &kube::api::GetParams::default())
         .map_err(kube::Error::BuildRequest)?;
@@ -644,11 +636,11 @@ pub async fn get_in_server_order(
 
 /// `object` as a reader wants it: `managedFields` dropped, `apiVersion` and
 /// `kind` on top as kubectl prints them, every other key where it was.
-pub fn readable_manifest(mut object: serde_yaml::Mapping) -> serde_yaml::Mapping {
+pub fn readable_manifest(mut object: yaml::Mapping) -> yaml::Mapping {
     if let Some(metadata) = object.get_mut("metadata").and_then(|m| m.as_mapping_mut()) {
         metadata.shift_remove("managedFields");
     }
-    let mut ordered = serde_yaml::Mapping::new();
+    let mut ordered = yaml::Mapping::new();
     for key in ["apiVersion", "kind"] {
         if let Some(value) = object.shift_remove(key) {
             ordered.insert(key.into(), value);
@@ -1496,7 +1488,7 @@ pub fn normalize_for_diff(value: &mut serde_json::Value, is_secret: bool) {
 
 /// For diff display only: strip trailing whitespace from each line of every
 /// multi-line string value, recursively. YAML block scalars (`|`) cannot carry
-/// trailing spaces, so serde_yaml falls back to an escaped single-line quoted
+/// trailing spaces, so a YAML writer may fall back to an escaped single-line quoted
 /// string on whichever side has them — producing a spurious whole-block diff.
 /// Canonicalizing both sides keeps equal multi-line strings in readable block
 /// style and drops whitespace-only noise.
@@ -1531,11 +1523,11 @@ fn diff_document(
     normalize_for_diff(&mut current_json, is_secret);
     normalize_for_diff(&mut proposed_json, is_secret);
     let current_yaml = if exists {
-        serde_yaml::to_string(&current_json).map_err(|e| CapabilityError::Handler(e.to_string()))?
+        yaml::to_string(&current_json).map_err(|e| CapabilityError::Handler(e.to_string()))?
     } else {
         String::new()
     };
-    let proposed_yaml = serde_yaml::to_string(&proposed_json)
+    let proposed_yaml = yaml::to_string(&proposed_json)
         .map_err(|e| CapabilityError::Handler(e.to_string()))?;
     let rows = align_rows(&current_yaml, &proposed_yaml);
     let changed = rows.iter().any(|row| row.tag != DiffTag::Same);
@@ -1753,7 +1745,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_namespaceless_secret_is_sent_to_the_namespaced_path() {
         let (client, seen) = recording_server().await;
-        let doc: serde_json::Value = serde_yaml::from_str(
+        let doc: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: test-secret\ntype: kubernetes.io/tls\n",
         )
         .unwrap();
@@ -1780,7 +1772,7 @@ mod tests {
     async fn the_callers_namespace_reaches_the_request_path() {
         let (client, seen) = recording_server().await;
         let doc: serde_json::Value =
-            serde_yaml::from_str("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: my-config\n")
+            yaml::from_str("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: my-config\n")
                 .unwrap();
         let _ = validate_document(&client, &doc, Some("staging")).await;
 
@@ -1797,7 +1789,7 @@ mod tests {
     async fn a_cluster_scoped_kind_keeps_the_cluster_path() {
         let (client, seen) = recording_server().await;
         let doc: serde_json::Value =
-            serde_yaml::from_str("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: my-ns\n")
+            yaml::from_str("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: my-ns\n")
                 .unwrap();
         let _ = validate_document(&client, &doc, Some("staging")).await;
 
@@ -1851,8 +1843,10 @@ mod tests {
     }
 
     /// `obj` as the map `get_manifest_capability` decodes the response into.
-    fn fetched(obj: &DynamicObject) -> serde_yaml::Mapping {
-        serde_yaml::from_value(serde_yaml::to_value(obj).unwrap()).unwrap()
+    fn fetched(obj: &DynamicObject) -> yaml::Mapping {
+        // Through JSON text, as the client decodes the response: a streamed
+        // read keeps the order a `serde_json::Value` would sort away.
+        serde_json::from_str(&serde_json::to_string(obj).unwrap()).unwrap()
     }
 
     /// Build a fetched Secret as the API server hands one back: base64 `data`,
@@ -1979,7 +1973,7 @@ mod tests {
 
         assert_eq!(
             out["yaml"].as_str().expect("the capability returns YAML"),
-            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  namespace: team\n  uid: u1\n  resourceVersion: '7'\n  labels:\n    tier: web\n    app: shop\ndata:\n  zeta: '1'\n  alpha: '2'\n",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  namespace: team\n  uid: u1\n  resourceVersion: \"7\"\n  labels:\n    tier: web\n    app: shop\ndata:\n  zeta: \"1\"\n  alpha: \"2\"\n",
         );
     }
 
@@ -2036,7 +2030,7 @@ mod tests {
         obj.data = serde_json::json!({ "data": { "greeting": "hello" } });
         assert_eq!(
             manifest_yaml(fetched(&obj), &ar).expect("serializes"),
-            serde_yaml::to_string(&obj).expect("serializes"),
+            yaml::to_string(&obj).expect("serializes"),
         );
     }
 
@@ -2156,7 +2150,7 @@ metadata:
 
     #[test]
     fn resource_ref_pulls_identity() {
-        let value: serde_json::Value = serde_yaml::from_str(
+        let value: serde_json::Value = yaml::from_str(
             "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: prod\n",
         )
         .unwrap();
@@ -2193,7 +2187,7 @@ metadata:
 
     #[test]
     fn normalize_for_diff_strips_noise_and_status() {
-        let mut v: serde_json::Value = serde_yaml::from_str(
+        let mut v: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n  resourceVersion: \"7\"\n  managedFields: [x]\n  uid: u\nstatus:\n  phase: Running\ndata:\n  k: v\n",
         ).unwrap();
         normalize_for_diff(&mut v, false);
@@ -2206,7 +2200,7 @@ metadata:
 
     #[test]
     fn normalize_for_diff_redacts_secret_values() {
-        let mut v: serde_json::Value = serde_yaml::from_str(
+        let mut v: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\ndata:\n  token: c2VjcmV0\n",
         )
         .unwrap();
@@ -2226,15 +2220,15 @@ metadata:
 
     #[test]
     fn normalize_makes_multiline_serialize_as_block_not_quoted() {
-        // Same logical script; one side has trailing spaces (would force serde_yaml
+        // Same logical script; one side has trailing spaces (would force a writer
         // into escaped quoted style), the other is clean. After normalize_for_diff,
         // both must serialize identically in readable block style — no spurious diff.
         let mut clean = serde_json::json!({ "args": ["# c\nmkdir -p /app\ndone;\n"] });
         let mut spaced = serde_json::json!({ "args": ["# c \nmkdir -p /app \ndone;\n"] });
         normalize_for_diff(&mut clean, false);
         normalize_for_diff(&mut spaced, false);
-        let cy = serde_yaml::to_string(&clean).unwrap();
-        let sy = serde_yaml::to_string(&spaced).unwrap();
+        let cy = yaml::to_string(&clean).unwrap();
+        let sy = yaml::to_string(&spaced).unwrap();
         assert_eq!(cy, sy);
         assert!(cy.contains("- |"), "expected block scalar, got:\n{cy}");
         // And align_rows over the two now shows no changes.
@@ -4030,7 +4024,7 @@ metadata:
         // redact_secret_data blanks BOTH the `data` map and the `stringData`
         // map so no Secret material leaks through the diff path — only the
         // keys survive (so the UI can still show which fields changed).
-        let mut v: serde_json::Value = serde_yaml::from_str(
+        let mut v: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  uid: u\nstringData:\n  password: hunter2\ndata:\n  token: c2VjcmV0\nstatus:\n  phase: Active\n",
         )
         .unwrap();

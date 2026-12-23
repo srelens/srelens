@@ -43,6 +43,7 @@ export * from "./lib/k8sHealth";
 export * from "./lib/k8sQuantity";
 export * from "./lib/k8sRaw";
 export * from "./lib/k8sSecret";
+export * from "./lib/pkcs12";
 export * from "./lib/k8sStatus";
 export * from "./lib/k8sTime";
 export * from "./lib/k8sWorkload";
@@ -106,6 +107,7 @@ export * from "./lib/updateNotes";
 export * from "./lib/watch";
 export * from "./lib/webClusters";
 export * from "./lib/webKubeconfigs";
+export * from "./lib/subjectAccess";
 export * from "./lib/topology";
 export * from "./lib/workloads";
 

@@ -1332,6 +1332,7 @@ mod tests {
                 manifest: source.to_string(),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: None,
+                downgrade_from: None,
             },
         )
         .unwrap()
@@ -2056,6 +2057,7 @@ mod tests {
                 manifest: manifest.to_string(),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: None,
+                downgrade_from: None,
             },
         )
         .unwrap()

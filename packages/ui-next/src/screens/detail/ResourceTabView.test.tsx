@@ -9,7 +9,10 @@ import type { KindDescriptor, ListRow } from "../../lib/kinds/types";
 // The reads behind the tab: the object itself, the pod usage its CPU and
 // Memory tiles show, and the two pane fetches it inherits from the shared
 // pane machinery.
-const { getObject, getManifest, listEvents, listCrds, podMetrics, podsForSelector, podsOnNode, cordonNode } = vi.hoisted(() => ({
+const { getObject, getManifest, getSecret, updateConfigData, saveOrDownload, listEvents, listCrds, podMetrics, podsForSelector, podsOnNode, cordonNode } = vi.hoisted(() => ({
+  getSecret: vi.fn(async (): Promise<{ data?: Record<string, string>; yaml?: string; error?: string }> => ({ data: {} })),
+  updateConfigData: vi.fn(async (): Promise<{ error?: string }> => ({})),
+  saveOrDownload: vi.fn(async () => {}),
   cordonNode: vi.fn(async (): Promise<{ ok?: boolean; error?: string }> => ({ ok: true })),
   getObject: vi.fn(async (): Promise<{ object?: K8sObject; error?: string }> => ({})),
   getManifest: vi.fn(async (): Promise<{ yaml?: string; error?: string }> => ({ yaml: "" })),
@@ -24,6 +27,8 @@ vi.mock("@srelens/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@srelens/core")>()),
   getObject,
   getManifest,
+  getSecret,
+  updateConfigData,
   listEvents,
   listCrds,
   podMetrics,
@@ -39,6 +44,7 @@ const { descriptorFor } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../lib/kinds/descriptors", () => ({ descriptorFor }));
+vi.mock("../../lib/saveOrDownload", () => ({ saveOrDownload }));
 vi.mock("../../extensions/ExtensionPanelSlot", () => ({
   ExtensionPanelSlot: ({resource}:{resource:K8sObject}) => <section className="section" data-testid="extension-panel-slot">{resource.kind} app panels</section>,
 }));
@@ -199,6 +205,63 @@ describe("ResourceTabView — the full tab the design draws", () => {
     expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Overview", "Events", "YAML"]);
     // The built-in pod of the same name's usage is not this resource's.
     expect(podMetrics).not.toHaveBeenCalled();
+  });
+
+  it("puts a TLS Secret's Download menu in the header, beside its other actions (#1128)", async () => {
+    getObject.mockResolvedValue({
+      object: { kind: "Secret", apiVersion: "v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" }, data: { "tls.crt": "", "tls.key": "" } },
+    });
+    render_(<ResourceTabView context="prod-eu" kind="Secret" namespace="default" name="web-tls" />);
+    expect(await screen.findByRole("button", { name: "Download" })).toBeDefined();
+  });
+
+  describe("a Secret's other surfaces follow its newest read (#1128)", () => {
+    const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${btoa(body)}\n-----END CERTIFICATE-----\n`;
+    const tabTo = (name: string) => userEvent.click(screen.getByRole("tab", { name }));
+
+    it("shows the saved value in YAML after an inline edit", async () => {
+      getObject.mockResolvedValue({
+        object: { kind: "Secret", apiVersion: "v1", type: "Opaque", metadata: { name: "s-1", namespace: "default" }, data: { token: "" } },
+      });
+      getSecret.mockResolvedValue({ data: { token: btoa("old-value") }, yaml: "token: old-value" });
+      render_(<ResourceTabView context="prod-eu" kind="Secret" namespace="default" name="s-1" />);
+      await screen.findByRole("heading", { level: 1, name: "s-1" });
+      await tabTo("YAML");
+      await screen.findByText(/old-value/);
+      await tabTo("Overview");
+      await waitFor(() => expect((screen.getByRole("button", { name: "Reveal" }) as HTMLButtonElement).disabled).toBe(false));
+      await userEvent.click(screen.getByRole("button", { name: "Reveal" }));
+      await userEvent.click(screen.getByRole("button", { name: "Edit token" }));
+      getSecret.mockResolvedValue({ data: { token: btoa("new-value") }, yaml: "token: new-value" });
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: "Value for token" })).toBeNull());
+      await tabTo("YAML");
+      expect(await screen.findByText(/new-value/)).toBeDefined();
+    });
+
+    it("downloads the certificate Overview read last, not the one the header first read", async () => {
+      getObject.mockResolvedValue({
+        object: { kind: "Secret", apiVersion: "v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" }, data: { "tls.crt": "" } },
+      });
+      getSecret.mockResolvedValue({ data: { "tls.crt": btoa(pem("first")) } });
+      render_(<ResourceTabView context="prod-eu" kind="Secret" namespace="default" name="web-tls" />);
+      const trigger = await screen.findByRole("button", { name: "Download" });
+      await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+      await tabTo("Events");
+      getSecret.mockResolvedValue({ data: { "tls.crt": btoa(pem("rotated")) } });
+      await tabTo("Overview");
+      await waitFor(() => expect(getSecret).toHaveBeenCalledTimes(2));
+      await userEvent.click(screen.getByRole("button", { name: "Download" }));
+      await userEvent.click(await screen.findByRole("button", { name: "Download certificate (.crt)" }));
+      expect(saveOrDownload).toHaveBeenCalledWith("web-tls.crt", pem("rotated"));
+    });
+  });
+
+  it("draws no Download for a kind that has nothing to download", async () => {
+    getObject.mockResolvedValue({ object: CONFIGMAP });
+    render_(<ResourceTabView context="prod-eu" kind="ConfigMap" namespace="default" name="cm-1" />);
+    await screen.findByRole("heading", { level: 1, name: "cm-1" });
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
   });
 
   describe("the breadcrumb header", () => {
@@ -585,6 +648,8 @@ describe("ResourceTabView — the full tab the design draws", () => {
         "Limits",
         "Probe",
         "State",
+        // Beyond the design's seven: why the previous run ended (#1112).
+        "Last exit",
       ]);
       const rows = Array.from(table.querySelectorAll("tbody tr.tbl-row"));
       expect(rows.length).toBe(2);

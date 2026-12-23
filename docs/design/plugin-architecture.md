@@ -209,8 +209,8 @@ computation, threshold counting and the rules above (`crates/registry/src/extens
   as a parameter, which is where the last verified revocations would join it.
 - **[#563] Downgrade protection.** A replayed older catalog is refused, so a network
   attacker cannot re-offer old releases as current. Installing an older signed release
-  another way (a pasted manifest, a rollback) is still possible, and is #563's per-app
-  version floor.
+  another way (a pasted manifest, a rollback) needs its own confirmation, against a
+  per-app floor: the highest version whose signature the host has verified.
 - **[#564] Other catalog sources.** `TrustRoot::from_signed_root` accepts any self-signed
   root, and `SharedCatalog::with_trust` and `Apps::with_trust` verify against it.
   Load-time verification uses one root per inventory today; a host that trusts an

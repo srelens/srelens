@@ -4,6 +4,7 @@ import { ExtensionPage } from "../screens/ExtensionPage";
 import type { ComponentType } from "react";
 import { K8S_KIND, RESOURCE_LABELS, type ResourceKind } from "@srelens/core";
 import { parseDetailRoute, parseEditRoute, parseNewRoute } from "./detailRoute";
+import { Access } from "../screens/Access";
 import { Agent } from "../screens/Agent";
 import { AppLog } from "../screens/AppLog";
 import { Connect } from "../screens/Connect";
@@ -31,7 +32,7 @@ import { Workloads } from "../screens/Workloads";
 export type TabKind =
   | "control" | "incidents" | "agent" | "workloads" | "resource"
   | "logs" | "terminal" | "forwards" | "helm" | "toolbox" | "settings" | "connect"
-  | "topology" | "connections" | "edit" | "events" | "applog" | "notes";
+  | "topology" | "access" | "connections" | "edit" | "events" | "applog" | "notes";
 
 export interface RouteInfo {
   route: string;
@@ -83,6 +84,7 @@ const CLUSTER_SCOPED: Record<string, Omit<RouteInfo, "route" | "sub">> =
     "/forwards": { title: "Port forwards", kind: "forwards" },
     "/helm": { title: "Helm", kind: "helm" },
     "/topology": { title: "Topology", kind: "topology" },
+    "/access": { title: "Access explorer", kind: "access" },
     "/new": { title: "New resource", kind: "edit" },
     "/events": { title: "Events", kind: "events" },
     "/overview": { title: "Cluster overview", kind: "control" },
@@ -349,6 +351,8 @@ const SCREENS: Record<string, ScreenComponent> = Object.assign(Object.create(nul
   // Four lanes, all of them joins the cluster can prove — see
   // crates/kube/src/topology.rs for the three the design has that it cannot.
   "/topology": Topology,
+  // Cluster-scoped: what RBAC grants one ServiceAccount, User or Group (#157).
+  "/access": Access,
   "/toolbox": Toolbox,
   // App-scoped, and about every cluster at once rather than one: which contexts
   // srelens can see, the file each was read from, and what the last probe said.

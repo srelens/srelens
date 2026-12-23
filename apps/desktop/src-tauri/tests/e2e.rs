@@ -1126,6 +1126,29 @@ async fn run_suite() {
         "podOverview's unsettled set must match pods that are not simply Running in a plain list: {pod_overview_out}"
     );
 
+    // The restarts the Overview's problem count reads (#151): one entry per
+    // settled pod that has restarted, off the printed table alone.
+    let mut expected_restarts: Vec<i64> = all_pods
+        .iter()
+        .filter(|p| {
+            p["phase"] == "Running" && !ready_cell_is_short(p["ready"].as_str().unwrap_or_default())
+        })
+        .map(|p| p["restarts"].as_i64().unwrap())
+        .filter(|restarts| *restarts > 0)
+        .collect();
+    let mut actual_restarts: Vec<i64> = pod_overview_out["readyRestarts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|restarts| restarts.as_i64().unwrap())
+        .collect();
+    expected_restarts.sort_unstable();
+    actual_restarts.sort_unstable();
+    assert_eq!(
+        actual_restarts, expected_restarts,
+        "podOverview's readyRestarts must match the settled pods that restarted in a plain list: {pod_overview_out}"
+    );
+
     // #17: attach an ephemeral debug container to a fixture pod. It can't be
     // removed once added, but the whole namespace is torn down after the suite.
     let debug_pod = out["pods"].as_array().unwrap()[0]["name"]
@@ -1902,6 +1925,45 @@ async fn run_suite() {
         .unwrap()
         .iter()
         .any(|b| b["name"] == ROLEBINDING && b["kind"] == "RoleBinding"));
+
+    // --- subjectAccess: the payloads `packages/core/src/lib/subjectAccess.ts`
+    // sends. Only a cluster can prove the groups it puts a ServiceAccount in:
+    // `system:discovery` reaches it through `system:authenticated`.
+    let out = h
+        .ok("k8s.rbacSubjects", json!({ "context": ctx }))
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    assert!(out["subjects"].as_array().unwrap().contains(
+        &json!({ "kind": "ServiceAccount", "name": SA, "namespace": NS })
+    ));
+
+    let out = h
+        .ok(
+            "k8s.subjectAccess",
+            json!({
+                "context": ctx, "kind": "ServiceAccount", "name": SA, "namespace": NS, "groups": []
+            }),
+        )
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    let grants = out["grants"].as_array().unwrap();
+    let position = grants
+        .iter()
+        .position(|g| g["name"] == ROLEBINDING && g["namespace"] == NS)
+        .expect("the fixture's RoleBinding applies");
+    assert_eq!(grants[position]["roleState"], "found");
+    assert!(grants.iter().any(|g| g["name"] == "system:discovery"));
+    assert!(
+        out["permissions"].as_array().unwrap().iter().any(|p| {
+            p["namespace"] == NS
+                && p["verbs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["grants"].as_array().unwrap().contains(&json!(position)))
+        }),
+        "the bound Role's rules are in the answer: {out}"
+    );
 
     let out = h
         .ok(

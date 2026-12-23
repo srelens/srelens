@@ -15,6 +15,7 @@ use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use kube::Client;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 
 use crate::client_cache::ClientCache;
@@ -363,7 +364,7 @@ fn standalone_context_yaml(
     if config.api_version.is_none() {
         config.api_version = Some("v1".to_string());
     }
-    serde_yaml::to_string(&config).map_err(|e| e.to_string())
+    yaml::to_string(&config).map_err(|e| e.to_string())
 }
 
 static SCOPED_KUBECONFIG_SEQ: AtomicU64 = AtomicU64::new(1);

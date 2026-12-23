@@ -128,7 +128,7 @@ export type Turn = {
   /**
    * Non-terminal `error` events from the stream — the backend emits some and
    * then carries on: "image attachments are only supported with the Codex
-   * agent" falls straight through (`assistant.rs:541-546`), and a failed
+   * and GitHub Copilot agents" falls straight through (`assistant.rs:541-546`), and a failed
    * image decode or write `continue`s the loop (`:555-580`). Recorded here
    * rather than being allowed to overwrite the turn, because the answer that
    * follows one of these is a real answer.

@@ -1,5 +1,5 @@
 //! The models a picker offers: an HTTP provider's own list, or a local agent
-//! CLI's (Claude Code has no list command, so its aliases).
+//! CLI's (Claude Code and Copilot have no list command, so their aliases).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use srelens_agent::adapter::{
     model_list_args, valid_model_id, AgentKind, ModelChoice, CLAUDE_MODEL_ALIASES,
+    COPILOT_MODEL_ALIASES,
 };
 use srelens_llm::{HttpProvider, Provider};
 use tokio::io::AsyncReadExt;
@@ -72,7 +73,7 @@ pub async fn provider_models(
     Ok(models)
 }
 
-/// `kind`'s models: Claude Code's aliases, or what the CLI at `binary` lists
+/// `kind`'s models: Claude Code's or Copilot's aliases, or what the CLI at `binary` lists
 /// (stdout only, at most [`LIST_TIMEOUT`]). Cursor gets `cursor_key` as
 /// `CURSOR_API_KEY` in its env, as a Cursor turn does, never in its argv.
 pub async fn agent_models(
@@ -82,16 +83,18 @@ pub async fn agent_models(
 ) -> Result<Vec<ModelChoice>, String> {
     let label = kind.label();
     let Some(args) = model_list_args(kind) else {
-        return match kind {
-            AgentKind::Claude => Ok(CLAUDE_MODEL_ALIASES
-                .iter()
-                .map(|a| ModelChoice {
-                    id: a.to_string(),
-                    label: a.to_string(),
-                })
-                .collect()),
-            _ => Err(format!("{label} uses the provider's models")),
+        let aliases: &[&str] = match kind {
+            AgentKind::Claude => &CLAUDE_MODEL_ALIASES,
+            AgentKind::Copilot => &COPILOT_MODEL_ALIASES,
+            _ => return Err(format!("{label} uses the provider's models")),
         };
+        return Ok(aliases
+            .iter()
+            .map(|a| ModelChoice {
+                id: a.to_string(),
+                label: a.to_string(),
+            })
+            .collect());
     };
     let binary = binary.ok_or_else(|| format!("{label} is not installed"))?;
     let mut command = tokio::process::Command::new(binary);
@@ -196,6 +199,15 @@ mod tests {
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, CLAUDE_MODEL_ALIASES);
         assert!(models.iter().all(|m| m.label == m.id));
+    }
+
+    /// Copilot has no command that lists its models, so the picker offers the
+    /// one id its `--model` help names; any other is typed.
+    #[tokio::test]
+    async fn copilot_offers_auto_without_running_its_cli() {
+        let models = agent_models(AgentKind::Copilot, None, None).await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["auto"]);
     }
 
     #[tokio::test]

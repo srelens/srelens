@@ -146,7 +146,7 @@ limits do.
   it, or having no srelens window open at all count as **deny**. Confirmation
   requests from concurrent calls queue rather than colliding.
 - **The assistant's own agents are told apart from other clients.** When the
-  assistant launches Claude, Codex or Cursor for a turn, it hands that CLI a
+  assistant launches Claude, Codex, Cursor or Copilot for a turn, it hands that CLI a
   token minted for the turn — not the token from Settings — and revokes it
   when the turn ends, or as soon as you revoke or rotate the Settings token. A confirmation raised under that token is recorded in
   that conversation's transcript. One raised with the Settings token, by any
@@ -550,10 +550,17 @@ is gated at its primitive's impact, in its primitive's own confirmation sentence
 has no kubeconfig, no network and no path but its own data directory, and reaches the
 host only through the broker ([#573](https://github.com/srelens/srelens/issues/573)):
 what its app's readers read, and its app's declared actions. So an operation of an
-app that declares no action is read-only and not gated; one of an app that declares
-actions is gated as the strongest of them, in the host's own sentence for an
-operation. Either way it is **sensitive**: its arguments are the app's own
-vocabulary, so the audit log redacts them whole.
+app that declares no action is read-only and not gated, unless it binds a
+[pod connection](extensions/manifest.md#pod-connections), which makes it not read-only,
+high impact and gated: an agent's call stops at the host confirmation, in the host's
+sentence ("Let this app's program run its operation? It may send data to the pods it
+can connect to."), and headless it is refused unless the process was started with
+`--mcp-allow-destructive` and the call says `_confirm`. The app's own pages run it
+without a prompt: the person granted the connection at install. One of an app that
+declares actions is gated as the strongest of them, in the host's own sentence for an
+operation, and never below high when the app binds a pod connection too. Either way it
+is **sensitive**: its arguments are the app's own vocabulary, so the audit log redacts
+them whole.
 
 **A sidecar's writes are asked about again, naming the app.** Every write a sidecar
 asks the broker for is put to a person before it runs. In the app that is the same

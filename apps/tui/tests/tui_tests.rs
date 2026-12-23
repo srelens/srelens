@@ -906,9 +906,9 @@ mod tests {
                 srelens_agent::adapter::AgentKind::Srelens
             );
         }
-        for _ in 0..4 {
+        for _ in 0..5 {
             app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
-                .await; // Claude Code, Codex, Cursor, then Anthropic (0)
+                .await; // Claude Code, Codex, Cursor, Copilot, then Anthropic (0)
         }
 
         if let ActiveView::Settings(s) = &app.active_view {
@@ -1017,23 +1017,23 @@ mod tests {
         app.handle_key_event(crate::common::ch('k')).await;
         let s = settings_view(&app);
         assert!(s.agents_focused);
-        assert_eq!(s.focused_agent(), AgentKind::Cursor);
+        assert_eq!(s.focused_agent(), AgentKind::Copilot);
         assert_eq!(s.selected_field, SettingField::Agent);
 
         // Up again is the agent above; down comes back to the last agent and
         // down once more to the first provider.
         app.handle_key_event(crate::common::key(KeyCode::Up)).await;
-        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Codex);
+        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Cursor);
         app.handle_key_event(crate::common::key(KeyCode::Down))
             .await;
-        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Cursor);
+        assert_eq!(settings_view(&app).focused_agent(), AgentKind::Copilot);
         app.handle_key_event(crate::common::ch('j')).await;
         let s = settings_view(&app);
         assert!(!s.agents_focused);
         assert_eq!(s.current_provider(), AiProvider::Anthropic);
     }
 
-    /// The cursor on agent row `idx` (srelens, Claude Code, Codex, Cursor),
+    /// The cursor on agent row `idx` (srelens, Claude Code, Codex, Cursor, Copilot),
     /// reached as a user would: down from the last provider.
     async fn go_to_agent(app: &mut srectl::app::App, idx: usize) {
         match &mut app.active_view {
@@ -7358,9 +7358,9 @@ mod tests {
     fn test_theme_palette_switching_and_lookups() {
         let mut theme = crate::common::theme::lock();
         use ratatui::widgets::BorderType;
-        use srectl::theme::{HeaderStyle, Theme, ThemeId, ALL_THEMES};
+        use srectl::theme::{HeaderStyle, StatusStyle, Theme, ThemeId, ALL_THEMES};
 
-        assert_eq!(ALL_THEMES.len(), 15);
+        assert_eq!(ALL_THEMES.len(), 17);
 
         // Test theme lookup and setting by id/name
         let nord = theme.set_by_name("nord");
@@ -7447,6 +7447,33 @@ mod tests {
         let github = theme.set_by_name("github-dark-hc");
         assert!(github.is_some());
         assert_eq!(Theme::active_palette().id, ThemeId::GitHubDarkHc);
+
+        // Test TurboVision Norton classic
+        let turbo = theme.set_by_name("turbo-vision");
+        assert!(turbo.is_some());
+        assert_eq!(Theme::active_palette().id, ThemeId::TurboVision);
+        assert_eq!(Theme::header_style(), HeaderStyle::TurboVision);
+        assert_eq!(Theme::status_style(), StatusStyle::FunctionKeys);
+        assert_eq!(Theme::border_type(), BorderType::Double);
+        assert!(Theme::show_live_clock());
+
+        let norton_alias = theme.set_by_name("norton");
+        assert!(norton_alias.is_some());
+        assert_eq!(Theme::active_palette().id, ThemeId::TurboVision);
+
+        // Test NocDeck Bloomberg / flight director telemetry HUD
+        let noc = theme.set_by_name("noc-deck");
+        assert!(noc.is_some());
+        assert_eq!(Theme::active_palette().id, ThemeId::NocDeck);
+        assert_eq!(Theme::header_style(), HeaderStyle::NocDeck);
+        assert_eq!(Theme::status_style(), StatusStyle::Standard);
+        assert_eq!(Theme::border_type(), BorderType::Plain);
+        assert_eq!(Theme::prompt_glyph(), "◈ ");
+        assert!(Theme::show_live_clock());
+
+        let telemetry_alias = theme.set_by_name("telemetry");
+        assert!(telemetry_alias.is_some());
+        assert_eq!(Theme::active_palette().id, ThemeId::NocDeck);
 
         // Reset to default Mocha
         let mocha = theme.set_by_name("catppuccin-mocha");

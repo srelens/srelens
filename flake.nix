@@ -75,7 +75,7 @@
               inherit version pnpm;
               src = pkgs.lib.cleanSource ./.;
               fetcherVersion = 4;
-              hash = "sha256-Dddjju6/fyMojPPHOYQV8VooAP2P9WvDh3vXd3/MM/4=";
+              hash = "sha256-YLvwj+VBthCfDIyeDKv3tSG701/I27Zuq4eUC+z2QkA=";
             };
 
             buildPhase = ''

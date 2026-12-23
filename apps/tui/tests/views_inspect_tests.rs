@@ -976,7 +976,7 @@ fn settings_view_rows_run_through_the_providers_then_the_agents_and_freeze_while
     // Up from the first provider wraps to the last agent, at the bottom.
     state.select_prev_row();
     assert!(state.agents_focused);
-    assert_eq!(state.focused_agent(), AgentKind::Cursor);
+    assert_eq!(state.focused_agent(), AgentKind::Copilot);
     assert_eq!(state.selected_field, SettingField::Agent);
     // Down from the last agent wraps to the first provider.
     state.select_next_row();
@@ -1035,6 +1035,9 @@ fn each_agent_row_steps_through_its_own_fields() {
     assert_eq!(tab_round(&mut state), [Agent, Model, Timeout]);
     focus_agent(&mut state, 3);
     assert_eq!(tab_round(&mut state), [Agent, Model, ApiKey, Timeout]);
+    focus_agent(&mut state, 4);
+    assert_eq!(state.focused_agent(), AgentKind::Copilot);
+    assert_eq!(tab_round(&mut state), [Agent, Model, Timeout]);
     state.select_prev_field();
     assert_eq!(state.selected_field, Timeout, "back from Agent wraps round");
 
@@ -1042,6 +1045,9 @@ fn each_agent_row_steps_through_its_own_fields() {
     // and back.
     state.select_next_row();
     assert!(!state.agents_focused);
+    assert_eq!(state.selected_field, Timeout);
+    state.select_prev_row();
+    assert_eq!(state.focused_agent(), AgentKind::Copilot);
     assert_eq!(state.selected_field, Timeout);
     state.select_prev_row();
     assert_eq!(state.focused_agent(), AgentKind::Cursor);
