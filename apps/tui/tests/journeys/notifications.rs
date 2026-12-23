@@ -125,3 +125,17 @@ async fn journey_badge_and_overlay_render_at_80x24_and_200x50() {
         assert!(!common::render_app(&mut app, w, h).trim().is_empty());
     }
 }
+
+/// D2: cluster names may contain colons (an EKS context is a whole ARN). Their
+/// pods alert like any other cluster's.
+#[tokio::test]
+async fn journey_a_cluster_whose_name_contains_colons_still_alerts() {
+    let _settings = common::env::isolate_settings();
+    let arn = "arn:aws:eks:us-east-1:123456789012:cluster/prod";
+    let (mut app, _rx) = common::app_with(arn, "prod").await;
+
+    app.handle_stream_event(watch(arn), json!([pod("web", "Running")]));
+    app.handle_stream_event(watch(arn), json!([pod("web", "CrashLoopBackOff")]));
+
+    assert_eq!(app.notifications.items().filter(|n| n.message.contains("prod/web")).count(), 1);
+}

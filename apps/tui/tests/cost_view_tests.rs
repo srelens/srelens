@@ -682,3 +682,84 @@ async fn the_timed_refresh_does_not_supersede_a_read_that_is_still_running() {
     }
     assert_ne!(request(&app), started, "an idle dashboard still refreshes itself");
 }
+
+// ---- a dashboard parked under another screen, or in the other mux pane -------
+
+fn cost_request(app: &srectl::app::App) -> u64 {
+    match &app.active_view {
+        ActiveView::Cost(c) => c.request,
+        _ => panic!("expected the cost view"),
+    }
+}
+
+#[tokio::test]
+async fn a_reply_reaches_a_dashboard_parked_under_another_screen() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    app.switch_view_to_kind(ResourceKind::Cost).await;
+    let request = cost_request(&app);
+    app.switch_view_to_kind(ResourceKind::Pods).await;
+
+    app.handle_cost_reply(request, "test-cluster", Ok(data()));
+    assert!(!matches!(app.active_view, ActiveView::Cost(_)), "the screen in front stays");
+    assert!(app.modal.is_none(), "no install offer over a screen that is not the dashboard");
+
+    common::press(&mut app, common::key(KeyCode::Esc)).await;
+    match &app.active_view {
+        ActiveView::Cost(c) => assert!(c.data.is_some() && !c.is_loading, "stuck on Loading"),
+        _ => panic!("Esc returns to the dashboard"),
+    }
+}
+
+#[tokio::test]
+async fn a_reply_reaches_a_dashboard_in_the_unfocused_mux_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    app.contexts = vec![ctx("test-cluster"), ctx("staging")];
+    app.switch_view_to_kind(ResourceKind::Cost).await;
+    let request = cost_request(&app);
+    app.open_mux_split();
+    if let Some(picker) = app.mux_state.as_mut().and_then(|m| m.picker.as_mut()) {
+        picker.filter = "staging".into();
+        picker.selected_idx = 0;
+    }
+    app.activate_mux_right_context().await;
+    assert_eq!(app.active_context, "staging", "the dashboard is now in the other pane");
+
+    app.handle_cost_reply(request, "test-cluster", Ok(data()));
+    app.switch_mux_focus();
+    match &app.active_view {
+        ActiveView::Cost(c) => assert!(c.data.is_some() && !c.is_loading, "stuck on Loading"),
+        _ => panic!("the first pane still shows the dashboard"),
+    }
+}
+
+// ---- scrolling past the end --------------------------------------------------
+
+#[test]
+fn up_moves_at_once_after_jumping_or_running_past_the_bottom() {
+    let past_the_end: [fn(&mut CostViewState); 3] = [
+        |s| s.scroll_to_bottom(),
+        |s| (0..500).for_each(|_| s.scroll_down()),
+        |s| (0..50).for_each(|_| s.page_down(10)),
+    ];
+    for go in past_the_end {
+        let mut st = CostViewState::new("prod");
+        st.set_data(data());
+        let _ = render(&st, 140, 12);
+        go(&mut st);
+        let bottom = render(&st, 140, 12);
+        st.scroll_up();
+        assert_ne!(render(&st, 140, 12), bottom, "one Up from the bottom moves the screen");
+    }
+}
+
+#[test]
+fn a_jump_to_the_bottom_before_the_first_frame_still_scrolls_back_up() {
+    let mut st = CostViewState::new("prod");
+    st.set_data(data());
+    st.scroll_to_bottom();
+    let bottom = render(&st, 140, 12);
+    st.scroll_up();
+    assert_ne!(render(&st, 140, 12), bottom);
+}

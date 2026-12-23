@@ -2430,6 +2430,15 @@ impl App {
     }
 }
 
+/// The cluster, namespace and kind of a `watch:<context>:<namespace>:<kind>`
+/// channel. Read from the right: a context name may itself contain colons (an
+/// EKS one is a whole ARN), a namespace or a kind cannot.
+fn watch_channel_parts(channel: &str) -> Option<(&str, &str, &str)> {
+    let (rest, kind) = channel.strip_prefix("watch:")?.rsplit_once(':')?;
+    let (ctx, ns) = rest.rsplit_once(':')?;
+    Some((ctx, ns, kind))
+}
+
 fn is_physical_gpu_key(k: &str) -> bool {
     let lower = k.to_lowercase();
     (lower == "nvidia.com/gpu"
@@ -13155,17 +13164,35 @@ impl App {
     }
 
     fn sync_cost_install(&mut self) {
-        let installs = &self.kubecost_installs;
-        for view in self.nav_stack.iter_mut().chain(std::iter::once(&mut self.active_view)) {
-            if let ActiveView::Cost(cost) = view {
-                let (install, since) = installs
-                    .get(&cost.context)
-                    .cloned()
-                    .unwrap_or((cost_view::InstallState::Idle, None));
-                cost.install = install;
-                cost.install_since = since;
-            }
+        let installs = std::mem::take(&mut self.kubecost_installs);
+        for cost in self.cost_views_mut() {
+            let (install, since) = installs
+                .get(&cost.context)
+                .cloned()
+                .unwrap_or((cost_view::InstallState::Idle, None));
+            cost.install = install;
+            cost.install_since = since;
         }
+        self.kubecost_installs = installs;
+    }
+
+    /// Every open cost dashboard: the one on screen, any parked under other
+    /// screens, and those in the unfocused `:mux` pane.
+    fn cost_views_mut(&mut self) -> impl Iterator<Item = &mut cost_view::CostViewState> {
+        let other_pane = self
+            .mux_state
+            .as_mut()
+            .and_then(|mux| mux.inactive_pane.as_mut())
+            .into_iter()
+            .flat_map(|pane| pane.nav_stack.iter_mut().chain(std::iter::once(&mut pane.active_view)));
+        self.nav_stack
+            .iter_mut()
+            .chain(std::iter::once(&mut self.active_view))
+            .chain(other_pane)
+            .filter_map(|view| match view {
+                ActiveView::Cost(cost) => Some(cost),
+                _ => None,
+            })
     }
 
     /// An answer for the cost dashboard's latest fetch. See `handle_cost_reply`.
@@ -13181,46 +13208,50 @@ impl App {
         self.handle_cost_reply(request, context, result);
     }
 
-    /// An answer for fetch number `request`. One for an older fetch, or for a
-    /// cluster we have since left, is dropped, so it can never put stale or
-    /// another cluster's spend on the screen.
+    /// An answer for fetch number `request`. It goes to the dashboard that asked,
+    /// on screen or parked. One for an older fetch, or for a cluster we have
+    /// since left, matches no dashboard and is dropped, so it can never put
+    /// stale or another cluster's spend on the screen.
     pub fn handle_cost_reply(
         &mut self,
         request: u64,
         context: &str,
         result: Result<srelens_kube::cost::ClusterCompute, String>,
     ) {
-        if self.active_context != context {
+        let is_target = |c: &cost_view::CostViewState| c.context == context && c.request == request;
+        let on_screen = matches!(&self.active_view, ActiveView::Cost(c) if is_target(c));
+        let Some(cost) = self.cost_views_mut().find(|c| is_target(c)) else {
             return;
-        }
+        };
         let mut offer = false;
         let mut ready = false;
-        if let ActiveView::Cost(cost) = &mut self.active_view {
-            if cost.context != context || cost.request != request {
-                return;
+        match result {
+            Ok(data) => {
+                // Not found means the look succeeded and came back empty. If the
+                // look itself failed we know nothing, so we do not offer an install.
+                let nothing_found = data.provider.is_none()
+                    && data.provider_note.is_none()
+                    && data.discovery_note.is_none();
+                let has_provider = data.provider.is_some();
+                cost.set_data(data);
+                // Offer only when nothing was found (not when something is
+                // installed but quiet), no install is in hand, and the person is
+                // looking at the dashboard.
+                offer = on_screen && nothing_found && cost.install == cost_view::InstallState::Idle;
+                ready = has_provider
+                    && cost.install
+                        == cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::WaitingForData);
             }
-            match result {
-                Ok(data) => {
-                    // Not found means the look succeeded and came back empty. If the
-                    // look itself failed we know nothing, so we do not offer an install.
-                    let nothing_found = data.provider.is_none()
-                        && data.provider_note.is_none()
-                        && data.discovery_note.is_none();
-                    let has_provider = data.provider.is_some();
-                    cost.set_data(data);
-                    // Offer only when nothing was found (not when something is
-                    // installed but quiet) and no install is in hand.
-                    offer = nothing_found && cost.install == cost_view::InstallState::Idle;
-                    ready = has_provider
-                        && cost.install
-                            == cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::WaitingForData);
-                }
-                Err(err) => cost.set_error(err),
-            }
+            Err(err) => cost.set_error(err),
         }
         if ready {
             self.set_install(context, cost_view::InstallState::Idle, None);
-            self.set_toast("Kubecost is ready: showing real spend".to_string(), Theme::status_ok());
+            let msg = if on_screen {
+                "Kubecost is ready: showing real spend".to_string()
+            } else {
+                format!("Kubecost on {context} is ready: :cost there shows real spend")
+            };
+            self.set_toast(msg, Theme::status_ok());
         }
         if offer && self.modal.is_none() && self.kubecost_offered.insert(context.to_string()) {
             self.modal = Some(Modal::KubecostInstall { context: context.to_string(), scroll: 0 });
@@ -16670,13 +16701,10 @@ impl App {
         }
 
         if let Some(items) = payload.as_array() {
-            let ch_ctx = if channel.starts_with("watch:") {
-                channel.split(':').nth(1)
-            } else if channel.starts_with("workloads:") {
-                channel.split(':').nth(1)
-            } else {
-                None
-            };
+            let ch_ctx = watch_channel_parts(&channel).map(|(ctx, _, _)| ctx).or_else(|| {
+                let (ctx, _ns) = channel.strip_prefix("workloads:")?.rsplit_once(':')?;
+                Some(ctx)
+            });
 
             if let Some(ctx) = ch_ctx {
                 if ctx == self.active_context && !items.is_empty() {
@@ -16696,79 +16724,74 @@ impl App {
             }
 
             // Save to in-memory Informer Cache if this is a watch stream
-            if channel.starts_with("watch:") {
-                let parts: Vec<&str> = channel.split(':').collect();
-                if parts.len() >= 4 {
-                    let ctx = parts[1].to_string();
-                    let ns = parts[2].to_string();
-                    let kind = parts[3].to_string();
-                    if kind == "pods" && ctx == self.active_context {
-                        let raised = self.notifications.observe_pods(&ctx, &ns, items);
-                        // Already in the history; the toast is only the pop-up.
-                        if let Some((level, msg)) = raised.last() {
-                            let text = match raised.len() {
-                                1 => msg.clone(),
-                                n => format!("{n} pod alerts - latest: {msg}"),
-                            };
-                            self.toast = Some((text, Instant::now(), level.style()));
-                        }
-                    }
-                    self.resource_cache
-                        .insert((ctx.clone(), ns.clone(), kind.clone()), items.clone());
-
-                    if ctx == self.active_context {
-                        let is_wl_table = if let ActiveView::Table(table) = &self.active_view {
-                            table.kind == ResourceKind::Workloads
-                        } else {
-                            false
+            if let Some((ctx, ns, kind)) = watch_channel_parts(&channel) {
+                let (ctx, ns, kind) = (ctx.to_string(), ns.to_string(), kind.to_string());
+                if kind == "pods" && ctx == self.active_context {
+                    let raised = self.notifications.observe_pods(&ctx, &ns, items);
+                    // Already in the history; the toast is only the pop-up.
+                    if let Some((level, msg)) = raised.last() {
+                        let text = match raised.len() {
+                            1 => msg.clone(),
+                            n => format!("{n} pod alerts - latest: {msg}"),
                         };
-                        if is_wl_table
-                            && matches!(
+                        self.toast = Some((text, Instant::now(), level.style()));
+                    }
+                }
+                self.resource_cache
+                    .insert((ctx.clone(), ns.clone(), kind.clone()), items.clone());
+
+                if ctx == self.active_context {
+                    let is_wl_table = if let ActiveView::Table(table) = &self.active_view {
+                        table.kind == ResourceKind::Workloads
+                    } else {
+                        false
+                    };
+                    if is_wl_table
+                        && matches!(
+                            kind.as_str(),
+                            "deployments" | "statefulsets" | "daemonsets" | "pods" | "cronjobs"
+                        )
+                    {
+                        self.rebuild_workloads_table();
+                    }
+                    if matches!(self.active_view, ActiveView::Top(_))
+                        && matches!(kind.as_str(), "nodes" | "pods")
+                    {
+                        self.refresh_top_view_data();
+                    }
+                } else if let Some(mux) = &mut self.mux_state {
+                    if let Some(inactive) = &mut mux.inactive_pane {
+                        if inactive.context == ctx {
+                            if matches!(
                                 kind.as_str(),
-                                "deployments" | "statefulsets" | "daemonsets" | "pods" | "cronjobs"
-                            )
-                        {
-                            self.rebuild_workloads_table();
-                        }
-                        if matches!(self.active_view, ActiveView::Top(_))
-                            && matches!(kind.as_str(), "nodes" | "pods")
-                        {
-                            self.refresh_top_view_data();
-                        }
-                    } else if let Some(mux) = &mut self.mux_state {
-                        if let Some(inactive) = &mut mux.inactive_pane {
-                            if inactive.context == ctx {
-                                if matches!(
-                                    kind.as_str(),
-                                    "deployments"
-                                        | "statefulsets"
-                                        | "daemonsets"
-                                        | "pods"
-                                        | "cronjobs"
-                                ) {
-                                    if let ActiveView::Table(table) = &mut inactive.active_view {
-                                        if table.kind == ResourceKind::Workloads {
-                                            Self::rebuild_workloads_table_into(
-                                                &self.resource_cache,
-                                                &inactive.context,
-                                                &inactive.namespace,
-                                                &inactive.filter_buffer,
-                                                table,
-                                            );
-                                        }
-                                    }
-                                }
-                                if matches!(kind.as_str(), "nodes" | "pods") {
-                                    if let ActiveView::Top(top) = &mut inactive.active_view {
-                                        let (pods, nodes) = Self::build_top_rows_for(
+                                "deployments"
+                                    | "statefulsets"
+                                    | "daemonsets"
+                                    | "pods"
+                                    | "cronjobs"
+                            ) {
+                                if let ActiveView::Table(table) = &mut inactive.active_view {
+                                    if table.kind == ResourceKind::Workloads {
+                                        Self::rebuild_workloads_table_into(
                                             &self.resource_cache,
                                             &inactive.context,
                                             &inactive.namespace,
-                                            &inactive.pod_metrics_history,
-                                            &inactive.node_metrics_history,
+                                            &inactive.filter_buffer,
+                                            table,
                                         );
-                                        top.set_data(pods, nodes);
                                     }
+                                }
+                            }
+                            if matches!(kind.as_str(), "nodes" | "pods") {
+                                if let ActiveView::Top(top) = &mut inactive.active_view {
+                                    let (pods, nodes) = Self::build_top_rows_for(
+                                        &self.resource_cache,
+                                        &inactive.context,
+                                        &inactive.namespace,
+                                        &inactive.pod_metrics_history,
+                                        &inactive.node_metrics_history,
+                                    );
+                                    top.set_data(pods, nodes);
                                 }
                             }
                         }
@@ -16920,9 +16943,7 @@ impl App {
         }
 
         if channel.starts_with("watch:") && channel.ends_with(":namespaces") {
-            let parts: Vec<&str> = channel.split(':').collect();
-            if parts.len() >= 4 {
-                let watch_ctx = parts[1];
+            if let Some((watch_ctx, _, _)) = watch_channel_parts(&channel) {
                 if let Some(items) = payload.as_array() {
                     let mut ns_list: Vec<String> = items
                         .iter()

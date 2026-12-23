@@ -33,6 +33,9 @@ pub struct CostViewState {
     pub error: Option<String>,
     pub is_loading: bool,
     pub scroll: u16,
+    /// How far down the last frame could scroll. The keys move from there, not
+    /// from an offset past the end. No limit until a frame has been drawn.
+    max_scroll: std::cell::Cell<u16>,
     /// Columns scrolled off the left edge. The tables are wider than a small
     /// terminal, so the right-hand columns are reached by scrolling sideways.
     pub hscroll: u16,
@@ -52,6 +55,7 @@ impl CostViewState {
             error: None,
             is_loading: true,
             scroll: 0,
+            max_scroll: std::cell::Cell::new(u16::MAX),
             hscroll: 0,
             max_hscroll: std::cell::Cell::new(0),
             install: InstallState::Idle,
@@ -77,19 +81,19 @@ impl CostViewState {
     }
 
     pub fn scroll_down(&mut self) {
-        self.scroll = self.scroll.saturating_add(1);
+        self.page_down(1);
     }
 
     pub fn scroll_up(&mut self) {
-        self.scroll = self.scroll.saturating_sub(1);
+        self.page_up(1);
     }
 
     pub fn page_down(&mut self, page: u16) {
-        self.scroll = self.scroll.saturating_add(page.max(1));
+        self.scroll = self.scroll.min(self.max_scroll.get()).saturating_add(page.max(1));
     }
 
     pub fn page_up(&mut self, page: u16) {
-        self.scroll = self.scroll.saturating_sub(page.max(1));
+        self.scroll = self.scroll.min(self.max_scroll.get()).saturating_sub(page.max(1));
     }
 
     pub fn scroll_right(&mut self, step: u16) {
@@ -105,6 +109,7 @@ impl CostViewState {
     }
 
     pub fn scroll_to_bottom(&mut self) {
+        // Not `max_scroll`: figures that arrived since the last frame may be longer.
         self.scroll = u16::MAX;
     }
 }
@@ -404,7 +409,7 @@ fn lines_for(data: &ClusterCompute, width: usize, can_offer_install: bool) -> Ve
         let why = data.usage_note.as_deref().unwrap_or("metrics-server did not respond");
         notes.push((
             "USAGE ",
-            format!("Live usage is unavailable: {why}. The requested figures above are unaffected."),
+            format!("Live usage for the cluster is unavailable: {why}. The requested figures above are unaffected."),
         ));
     }
     if data.truncated {
@@ -517,6 +522,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &CostViewState) {
     // Keep the scroll inside the content so a held `G` or `j` cannot leave a
     // blank screen.
     let max_scroll = (lines.len() as u16).saturating_sub(inner.height);
+    state.max_scroll.set(max_scroll);
     let scroll = state.scroll.min(max_scroll);
     // Same for sideways: only as far as the widest line reaches past the edge.
     let widest = lines.iter().map(|l| l.width()).max().unwrap_or(0);
