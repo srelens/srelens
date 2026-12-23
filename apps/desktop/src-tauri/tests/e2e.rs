@@ -1965,6 +1965,28 @@ async fn run_suite() {
         "the bound Role's rules are in the answer: {out}"
     );
 
+    // The same grant in reverse: the fixture's Role allows `list` on pods.
+    let out = h
+        .ok(
+            "k8s.whoCan",
+            json!({
+                "context": ctx, "verb": "list", "group": "", "resource": "pods",
+                "namespace": NS
+            }),
+        )
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    assert!(
+        out["grants"].as_array().unwrap().iter().any(|g| {
+            g["name"] == ROLEBINDING
+                && g["resourceNames"] == json!([])
+                && g["matched"].as_array().unwrap().contains(
+                    &json!({ "kind": "ServiceAccount", "name": SA, "namespace": NS }),
+                )
+        }),
+        "the fixture's ServiceAccount may list pods: {out}"
+    );
+
     let out = h
         .ok(
             "k8s.podsForPvc",

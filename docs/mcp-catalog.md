@@ -7,11 +7,11 @@ Everything this server exposes over MCP, generated from the live registry so it 
 
 ## Tools
 
-144 tools, grouped by area and then by how a call is gated. Argument schemas are not reproduced here — call `tools/list` for those, which cannot go stale.
+145 tools, grouped by area and then by how a call is gated. Argument schemas are not reproduced here — call `tools/list` for those, which cannot go stale.
 
 **Impact** is how much a successful call disturbs — `low`, `medium` or `high` — and is a different question from the section heading, which is how the call is gated. A capability that accepts several named operations carries the highest level any of them reaches; the per-operation level travels with the resource.
 
-### Kubernetes — read-only (69)
+### Kubernetes — read-only (70)
 
 | Tool | Impact | Summary |
 | --- | --- | --- |
@@ -82,6 +82,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.testClusterConnection` | low | probe a kubeconfig context's server reachability (no exec plugins run) |
 | `k8s.topologyGraph` | low | graph the ingresses, services, workloads and dependencies of one or more namespaces |
 | `k8s.validateManifest` | low | validate a resource manifest against the API server (dry-run, strict) |
+| `k8s.whoCan` | low | list the ServiceAccounts, Users and Groups that RBAC allows a verb on a resource, and which bindings allow it |
 | `k8s.whyNotReady` | low | assembles structured root-cause evidence for unready or crashing pods (container states, exit codes, failing probes, warning events, and capped log tail) |
 | `k8s.whyPending` | low | diagnoses why a pod is stuck pending by evaluating scheduler node rejection counts, pod resource requests, unbound PVCs, and scheduling events |
 

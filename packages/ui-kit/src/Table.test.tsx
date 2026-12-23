@@ -316,6 +316,35 @@ describe("Table virtual scroll extent", () => {
     );
   });
 
+  // A heading stands between two rows without being one, so the distance
+  // across it is not a row's height.
+  it.each([1, 2, 3])("measures rows, not a heading, when the first group holds %i", (first) => {
+    vi.spyOn(HTMLTableRowElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLTableRowElement) {
+        const height = (tr: Element) => (tr.classList.contains("tbl-row") ? 40 : 33);
+        let top = 0;
+        for (let tr = this.previousElementSibling; tr; tr = tr.previousElementSibling) top += height(tr);
+        return { height: height(this), top, width: 140 } as DOMRect;
+      },
+    );
+    const { container } = render(
+      <div data-testid="scroll" style={{ overflowY: "auto" }}>
+        <Table
+          columns={cols}
+          data={data}
+          getRowKey={(r) => r.name}
+          rowGroup={(r) => (Number(r.name.slice(4)) < first ? { key: "a", label: "A" } : { key: "b", label: "B" })}
+        />
+      </div>,
+    );
+    const sp = screen.getByTestId("scroll");
+    Object.defineProperty(sp, "clientHeight", { value: 200, configurable: true });
+    fireEvent.scroll(sp);
+    const shown = container.querySelectorAll("tbody tr.tbl-row").length;
+    expect(shown).toBeLessThan(data.length);
+    expect(padHeight(container)).toBe((data.length - shown) * 40);
+  });
+
   it("keeps the scroll extent steady as the list scrolls", () => {
     mockCollapsedBorderLayout();
     const { container, sp } = scrolled(0);
