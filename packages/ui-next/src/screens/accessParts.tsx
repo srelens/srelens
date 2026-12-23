@@ -1,4 +1,4 @@
-import type { SubjectRef, UnreadKind } from "@srelens/core";
+import { plural, type SubjectRef, type UnreadKind } from "@srelens/core";
 import { Button } from "@srelens/ui-kit";
 import { detailRoute } from "../lib/detailRoute";
 import { openTab } from "../lib/tabsStore";
@@ -6,8 +6,19 @@ import { openTab } from "../lib/tabsStore";
 /** A ServiceAccount is only itself with its namespace; the others have none. */
 export const subjectLabel = (s: SubjectRef) => (s.namespace ? `${s.namespace}/${s.name}` : s.name);
 
-/** "ClusterRoleBindings, Roles", for a sentence about lists that were refused. */
-export const unreadKinds = (unread: UnreadKind[]) => unread.map((u) => `${u.kind}s`).join(", ");
+/** How many namespaces a refused list names before it counts the rest. */
+const NAMED = 3;
+
+/** "ClusterRoleBindings, Roles", for a sentence about lists that were refused; "Roles in prod" when others were read. */
+export function unreadKinds(unread: UnreadKind[]): string {
+  const said = unread.map(({ kind, namespaces }) => {
+    if (namespaces.length === 0) return `${kind}s`;
+    const more = namespaces.length - NAMED;
+    const named = namespaces.slice(0, NAMED).join(", ");
+    return `${kind}s in ${named}${more > 0 ? ` and ${plural(more, "more namespace")}` : ""}`;
+  });
+  return said.join(unread.some((u) => u.namespaces.length > 0) ? "; " : ", ");
+}
 
 export const scopeText = (namespace: string | null) => namespace ?? "Whole cluster";
 

@@ -43,6 +43,8 @@ export interface AccessPermission {
 export interface UnreadKind {
   kind: string;
   reason: string;
+  /** Where it could not be listed, when the other namespaces were read. Empty when that is not known. */
+  namespaces: string[];
 }
 
 export interface SubjectAccess {

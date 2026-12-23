@@ -46,6 +46,8 @@ export interface KindActions {
   cordon?: boolean;
   /** Node only: offers Drain (#820). */
   drain?: boolean;
+  /** ServiceAccount only: offers Show access, the access explorer on this one (#157). */
+  access?: boolean;
 }
 
 /**

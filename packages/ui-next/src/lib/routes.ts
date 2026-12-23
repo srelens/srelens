@@ -4,6 +4,7 @@ import { ExtensionPage } from "../screens/ExtensionPage";
 import type { ComponentType } from "react";
 import { K8S_KIND, RESOURCE_LABELS, type ResourceKind } from "@srelens/core";
 import { parseDetailRoute, parseEditRoute, parseNewRoute } from "./detailRoute";
+import { parseAccessRoute } from "./accessRoute";
 import { Access } from "../screens/Access";
 import { Agent } from "../screens/Agent";
 import { AppLog } from "../screens/AppLog";
@@ -189,6 +190,8 @@ export function describe(route: string, clusterName?: string): RouteInfo {
   // contain a `/`, so only the segment count tells the shape.
   const logs = parseLogsRoute(route);
   if (logs) return { route, title: `${logs.name} · logs`, sub, kind: "logs" };
+  const access = parseAccessRoute(route);
+  if (access) return { route, title: `${access.name} · access`, sub, kind: "access" };
   // A detail route (`/k/<cluster>/<kind>/<namespace>/<name>`) shares the `/k/` prefix
   // with a LIST route (`/k/<slug>`) — this must run before the list branch
   // below, or a detail route would fall into it and title itself after the
@@ -212,7 +215,7 @@ export function describe(route: string, clusterName?: string): RouteInfo {
 
 /** Extra identity for a document-tab hover card, decoded by the route parsers. */
 export function tabDetail(route: string): string | undefined {
-  const parts = parseEditRoute(route) ?? parseDetailRoute(route) ?? parseLogsRoute(route);
+  const parts = parseEditRoute(route) ?? parseDetailRoute(route) ?? parseLogsRoute(route) ?? parseAccessRoute(route);
   if (!parts) return undefined;
   const kind = "group" in parts && parts.group ? `${parts.group}/${parts.kind}` : parts.kind;
   return `${kind} · ${parts.namespace ?? "Cluster-scoped"}`;
@@ -412,6 +415,7 @@ export function screenFor(route: string): ScreenComponent | null {
   // and anything else under the prefix that is not a whole subject — stays a
   // Placeholder instead of rendering a stream with no subject in it.
   if (parseLogsRoute(route)) return Logs;
+  if (parseAccessRoute(route)) return Access;
   // `/k/events` shares its `/k/` prefix with every other built-in list route
   // below, and `events` IS in core's `K8S_KIND` (so `isBuiltInKind` is true) —
   // but `descriptors.ts`'s `TYPED` table has no `events` entry, so the prefix

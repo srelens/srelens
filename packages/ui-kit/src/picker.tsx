@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Popover } from "radix-ui";
-import { Command } from "cmdk";
+import { Command, useCommandState } from "cmdk";
 import { cx } from "./cx";
 import { OptionCheck } from "./OptionCheck";
 import { usePortalContainer } from "./portal";
@@ -20,6 +20,11 @@ export function optionLabel(option: ComboboxOption): string {
 const AT_START = 1;
 const AT_WORD = 0.8;
 const INSIDE = 0.6;
+/** Below every match, so that Enter takes an option before the text as typed. */
+const AS_TYPED = 0.1;
+
+/** Starts the value of the row that takes the text as typed. No option has a control character in it. */
+const CUSTOM = "\u0000";
 
 /** A letter, a digit, or an accent stored after its letter — anything a word is made of. */
 const WORD_CHAR = /^[\p{L}\p{N}\p{M}]$/u;
@@ -60,6 +65,7 @@ function placeIn(text: string, needle: string): number {
 export function pickerFilter(value: string, search: string, keywords?: string[]): number {
   const needle = search.trim().toLowerCase();
   if (needle === "") return AT_START;
+  if (value.startsWith(CUSTOM)) return AS_TYPED;
   let best = 0;
   for (const text of [value, ...(keywords ?? [])]) {
     best = Math.max(best, placeIn(text.toLowerCase(), needle));
@@ -289,4 +295,20 @@ export function PickerRow({ value, label, checked, onSelect, mark = "check", tra
       {filled(trailing) && trailing}
     </Command.Item>
   );
+}
+
+/**
+ * The row that takes what was typed as the value, when it is not an option's.
+ * `label` names the row, or answers null for text that cannot be one.
+ */
+export function PickerCustomRow({ taken, label, onSelect }: {
+  /** Whether an option already carries this value. */
+  taken: (typed: string) => boolean;
+  label: (typed: string) => string | null;
+  onSelect: (typed: string) => void;
+}) {
+  const typed = useCommandState((state) => state.search).trim();
+  const said = typed === "" || taken(typed) ? null : label(typed);
+  if (said === null) return null;
+  return <PickerRow value={CUSTOM + typed} label={said} checked={false} onSelect={() => onSelect(typed)} />;
 }

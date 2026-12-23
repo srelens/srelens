@@ -62,7 +62,7 @@ describe("rbacSubjects", () => {
   it("lists who there is to ask about, and what could not be read", async () => {
     const answer = {
       subjects: [{ kind: "Group", name: "ops", namespace: null }],
-      unread: [{ kind: "RoleBinding", reason: "forbidden" }],
+      unread: [{ kind: "RoleBinding", reason: "forbidden", namespaces: ["prod"] }],
     };
     const invoke = vi.fn().mockResolvedValue(answer);
     const out = await rbacSubjects("c", invoke);
