@@ -343,6 +343,8 @@ All must be green.
 
 A separate Fuzz workflow (`.github/workflows/fuzz.yml`) runs the extension parsers' cargo-fuzz targets on nightly: for a minute each on a pull request that touches those parsers, their fixtures or `Cargo.lock`, and for fifteen minutes each night. It is not a required check. See [docs/extensions/testing.md](extensions/testing.md#fuzzing).
 
+The macOS watchdog workflow (`.github/workflows/macos-watchdog.yml`) holds a real process to the extension sidecar memory and CPU limits on a macOS runner. It runs on every push to `dev`, `main` or `feat/ui-next`, and on pull requests that change `crates/plugin-host`, the workspace crates it ships with (`crates/capability`, `sdk/protocol`), `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml`. It is not a required check.
+
 The separate Dependency audit workflow (`.github/workflows/dependency-audit.yml`)
 uses OSV-Scanner over every Cargo/pnpm lockfile and Go manifest. On a pull
 request it compares primary OSV ID occurrence counts in the target branch and
