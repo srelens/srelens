@@ -328,6 +328,14 @@ fn unread_of(rbac: &Rbac) -> Vec<UnreadKind> {
     unread
 }
 
+/// Whether a request for this never carries an object's name, so that a rule
+/// limited to named objects cannot match it: a new object's name is not in the
+/// request, nor is there one for a whole collection. `*` takes in subresources,
+/// which are created on an object that has a name.
+fn is_nameless(verb: &str, resource: &str) -> bool {
+    verb == "deletecollection" || (verb == "create" && resource != "*" && !resource.contains('/'))
+}
+
 fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
     let identity = identity(input);
     let applies = bindings_of(rbac, |s| identity.is(s));
@@ -363,8 +371,11 @@ fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
                 }
             }
             for key in keys {
-                let verbs = rows.entry(key).or_default();
                 for verb in &rule.verbs {
+                    if !names.is_empty() && is_nameless(verb, &key.2) {
+                        continue;
+                    }
+                    let verbs = rows.entry(key.clone()).or_default();
                     verbs.entry(verb.clone()).or_default().insert(index);
                 }
             }
@@ -529,10 +540,7 @@ impl WhoCanIn {
                 let everywhere = format!("*/{sub}");
                 rule.resources.iter().flatten().any(|r| *r == everywhere)
             });
-        // A new object's name is not in the request, nor is there one for a
-        // whole collection, so a rule that needs a name never matches either.
-        let nameless =
-            self.verb == "deletecollection" || (self.verb == "create" && subresource.is_none());
+        let nameless = is_nameless(&self.verb, &self.resource);
         resource
             && rule.verbs.iter().any(|v| v == "*" || *v == self.verb)
             && has(&rule.api_groups, &self.group)
@@ -592,11 +600,20 @@ fn who_can(input: &WhoCanIn, cluster_scoped: bool, rbac: &Rbac) -> WhoCanOut {
                 return None;
             }
             // One rule without names covers every object, whatever the others say.
-            let resource_names = if names.iter().any(|n| n.is_empty()) {
-                vec![]
-            } else {
-                let all: BTreeSet<&String> = names.into_iter().flatten().collect();
-                all.into_iter().cloned().collect()
+            let every = names.iter().any(|n| n.is_empty());
+            let resource_names = match &grant.namespace {
+                // Asked in the Namespace it is about, so only that one is reached.
+                Some(own) if cluster_scoped => {
+                    if !every && !names.iter().any(|n| n.contains(own)) {
+                        return None;
+                    }
+                    vec![own.clone()]
+                }
+                _ if every => vec![],
+                _ => {
+                    let all: BTreeSet<&String> = names.into_iter().flatten().collect();
+                    all.into_iter().cloned().collect()
+                }
             };
             Some(WhoCanGrant {
                 grant,
@@ -1121,6 +1138,35 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_limited_to_named_objects_never_grants_what_has_no_name() {
+        let named = |verbs: &[&str], resources: &[&str]| PolicyRule {
+            resource_names: Some(strings(&["a"])),
+            ..rule(verbs, &[""], resources)
+        };
+        let out = resolve(
+            &builder(),
+            &rbac(
+                vec![rb("ci", "x", "Role/r", vec![builder_subject()])],
+                vec![],
+                vec![role(
+                    "ci",
+                    "r",
+                    vec![
+                        named(&["create", "deletecollection", "get"], &["secrets"]),
+                        named(&["create"], &["configmaps", "pods/exec"]),
+                    ],
+                )],
+                vec![],
+            ),
+        );
+        // A subresource is created on an object whose name is known.
+        assert_eq!(
+            lines(&out),
+            ["ci||pods/exec: create[0]", "ci||secrets: get[0]"]
+        );
+    }
+
+    #[test]
     fn a_binding_to_a_role_that_does_not_exist_is_shown_and_grants_nothing() {
         let out = resolve(
             &builder(),
@@ -1399,6 +1445,40 @@ mod tests {
         assert_eq!(allowed(&ask("delete", "namespaces")), ["wide", "scoped"]);
         assert_eq!(allowed(&ask("list", "namespaces")), ["wide"]);
         assert_eq!(allowed(&ask("create", "namespaces")), ["wide"]);
+    }
+
+    #[test]
+    fn a_role_binding_reaches_no_namespace_object_but_its_own() {
+        let named = |names: &[&str]| PolicyRule {
+            resource_names: Some(strings(names)),
+            ..rule(&["get"], &[""], &["namespaces"])
+        };
+        let to = |ns: &str, name: &str| {
+            rb(
+                ns,
+                name,
+                &format!("ClusterRole/{name}"),
+                vec![builder_subject()],
+            )
+        };
+        let data = rbac(
+            vec![to("ci", "any"), to("ci", "both"), to("ci", "other")],
+            vec![crb("wide", "ClusterRole/other", vec![builder_subject()])],
+            vec![],
+            vec![
+                cluster_role("any", vec![rule(&["get"], &[""], &["namespaces"])]),
+                cluster_role("both", vec![named(&["ci", "prod"])]),
+                cluster_role("other", vec![named(&["prod"])]),
+            ],
+        );
+        assert_eq!(
+            who_lines(&who_can(&action("get", "", "namespaces"), true, &data)),
+            [
+                "wide@<cluster>: builder [\"prod\"]",
+                "any@ci: builder [\"ci\"]",
+                "both@ci: builder [\"ci\"]",
+            ]
+        );
     }
 
     #[test]
