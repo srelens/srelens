@@ -387,6 +387,22 @@ describe("Access", () => {
     )).toBeDefined();
   });
 
+  it("names the namespaces once for kinds refused in the same ones", async () => {
+    core.rbacSubjects.mockResolvedValue({
+      subjects: SUBJECTS,
+      unread: [
+        { kind: "ServiceAccount", reason: "forbidden", namespaces: ["prod", "web"] },
+        { kind: "RoleBinding", reason: "forbidden", namespaces: ["prod", "web"] },
+      ],
+    });
+    render(<Access route="/access" />);
+    const warning = "Could not list ServiceAccounts and RoleBindings in prod, web, so some subjects are missing";
+    expect(await screen.findByText(warning)).toBeDefined();
+    // Which subjects could be offered stops mattering once one is chosen.
+    await pick(/^ci\/builder/);
+    expect(screen.queryByText(warning)).toBeNull();
+  });
+
   it("says this is RBAC only", async () => {
     render(<Access route="/access" />);
     expect(await screen.findByText(/What RBAC grants\./)).toBeDefined();

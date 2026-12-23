@@ -176,7 +176,7 @@ function SubjectExplorer({ cluster, asked, children }: { cluster: string; asked:
       <p className="rule-b shrink-0 px-3 py-2 text-[0.8125rem] text-muted">
         What RBAC grants. A cloud IAM, a webhook or another authorizer can allow more.{CAVEAT[kind]}
       </p>
-      {known.data && known.data.unread.length > 0 && (
+      {!subject && known.data && known.data.unread.length > 0 && (
         <FailureAlert
           title={`Could not list ${unreadKinds(known.data.unread)}, so some subjects are missing`}
           error={known.data.unread[0].reason}

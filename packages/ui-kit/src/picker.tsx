@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Popover } from "radix-ui";
 import { Command, useCommandState } from "cmdk";
 import { cx } from "./cx";
@@ -23,7 +23,7 @@ const INSIDE = 0.6;
 /** Below every match, so that Enter takes an option before the text as typed. */
 const AS_TYPED = 0.1;
 
-/** Starts the value of the row that takes the text as typed. No option has a control character in it. */
+/** The value of the row that takes the text as typed. No option is a control character. */
 const CUSTOM = "\u0000";
 
 /** A letter, a digit, or an accent stored after its letter — anything a word is made of. */
@@ -65,12 +65,25 @@ function placeIn(text: string, needle: string): number {
 export function pickerFilter(value: string, search: string, keywords?: string[]): number {
   const needle = search.trim().toLowerCase();
   if (needle === "") return AT_START;
-  if (value.startsWith(CUSTOM)) return AS_TYPED;
+  if (value === CUSTOM) return AS_TYPED;
   let best = 0;
   for (const text of [value, ...(keywords ?? [])]) {
     best = Math.max(best, placeIn(text.toLowerCase(), needle));
   }
   return best;
+}
+
+/** Highlights the row with this value: the one Enter takes. */
+const Highlight = createContext<(value: string) => void>(() => {});
+
+/** cmdk's root, with its highlight within reach of the rows. Gone, and so reset, when the popover closes. */
+function PickerCommand({ children }: { children: ReactNode }) {
+  const [row, setRow] = useState("");
+  return (
+    <Highlight.Provider value={setRow}>
+      <Command filter={pickerFilter} value={row} onValueChange={setRow}>{children}</Command>
+    </Highlight.Provider>
+  );
 }
 
 /** Above a dialog's layer (z-50), for a picker opened from inside one. */
@@ -173,7 +186,7 @@ export function Picker({ summary, ariaLabel, ariaInvalid, ariaRequired, ariaDesc
           // stylesheet's z-index doing its job.
           style={{ position: "relative", ...(inDialog ? { zIndex: DIALOG_PICKER_Z } : {}) }}
         >
-          <Command filter={pickerFilter}>
+          <PickerCommand>
             <div className="rule-b flex items-center gap-1.5 px-2 py-1.5">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0 text-faint">
                 <circle cx="11" cy="11" r="7" stroke="currentColor" strokeWidth="2" />
@@ -196,7 +209,7 @@ export function Picker({ summary, ariaLabel, ariaInvalid, ariaRequired, ariaDesc
               // the rule is what stops it reading as one more option.
               <div className="rule-t flex flex-wrap items-center gap-1.5 px-2 py-1.5">{footer}</div>
             )}
-          </Command>
+          </PickerCommand>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
@@ -309,6 +322,13 @@ export function PickerCustomRow({ taken, label, onSelect }: {
 }) {
   const typed = useCommandState((state) => state.search).trim();
   const said = typed === "" || taken(typed) ? null : label(typed);
+  // cmdk highlights the first row before it has drawn one that is new, so when
+  // this is the only row it would leave Enter with nothing to take.
+  const highlight = useContext(Highlight);
+  const alone = useCommandState((state) => !state.value && state.filtered.count === 1);
+  useEffect(() => {
+    if (said !== null && alone) highlight(CUSTOM);
+  }, [said, alone, highlight]);
   if (said === null) return null;
-  return <PickerRow value={CUSTOM + typed} label={said} checked={false} onSelect={() => onSelect(typed)} />;
+  return <PickerRow value={CUSTOM} label={said} checked={false} onSelect={() => onSelect(typed)} />;
 }

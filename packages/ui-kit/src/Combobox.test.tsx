@@ -157,6 +157,31 @@ describe("Combobox", () => {
       expect(onValueChange).toHaveBeenCalledWith("zed");
     });
 
+    it.each([
+      ["an empty list", []],
+      ["a list where nothing matches", [{ value: "alpha" }, { value: "gamma" }]],
+      ["a list whose matches run out", [{ value: "zebra" }, { value: "zeta" }]],
+    ])("keeps the typed row highlighted for Enter in %s", async (_, options) => {
+      const onValueChange = vi.fn();
+      open({ onValueChange, custom, options });
+      await userEvent.click(trigger());
+      for (const key of "zed@example") {
+        await userEvent.keyboard(key);
+        expect(document.querySelectorAll('[role="option"][aria-selected="true"]')).toHaveLength(1);
+      }
+      await userEvent.keyboard("{Enter}");
+      expect(onValueChange).toHaveBeenCalledWith("zed@example");
+    });
+
+    it("takes pasted text with Enter", async () => {
+      const onValueChange = vi.fn();
+      open({ onValueChange, custom, options: [] });
+      await userEvent.click(trigger());
+      await userEvent.paste("zed@example");
+      await userEvent.keyboard("{Enter}");
+      expect(onValueChange).toHaveBeenCalledWith("zed@example");
+    });
+
     it("leaves an option's own value to the option, and refuses what the caller refuses", async () => {
       open({ custom });
       await userEvent.click(trigger());

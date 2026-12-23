@@ -11,13 +11,20 @@ const NAMED = 3;
 
 /** "ClusterRoleBindings, Roles", for a sentence about lists that were refused; "Roles in prod" when others were read. */
 export function unreadKinds(unread: UnreadKind[]): string {
-  const said = unread.map(({ kind, namespaces }) => {
-    if (namespaces.length === 0) return `${kind}s`;
+  // Kinds refused in the same namespaces share one mention of them.
+  const byPlace = new Map<string, UnreadKind[]>();
+  for (const u of unread) {
+    const place = u.namespaces.join(", ");
+    byPlace.set(place, [...(byPlace.get(place) ?? []), u]);
+  }
+  return [...byPlace.values()].map((same) => {
+    const kinds = same.map((u) => `${u.kind}s`);
+    const { namespaces } = same[0];
+    if (namespaces.length === 0) return kinds.join(", ");
     const more = namespaces.length - NAMED;
     const named = namespaces.slice(0, NAMED).join(", ");
-    return `${kind}s in ${named}${more > 0 ? ` and ${plural(more, "more namespace")}` : ""}`;
-  });
-  return said.join(unread.some((u) => u.namespaces.length > 0) ? "; " : ", ");
+    return `${kinds.join(" and ")} in ${named}${more > 0 ? ` and ${plural(more, "more namespace")}` : ""}`;
+  }).join("; ");
 }
 
 export const scopeText = (namespace: string | null) => namespace ?? "Whole cluster";
