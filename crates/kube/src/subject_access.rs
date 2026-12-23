@@ -549,7 +549,10 @@ impl WhoCanIn {
             return true;
         };
         // One Namespace is requested in itself, so a RoleBinding there can
-        // grant it; every other cluster-scoped request has no namespace.
+        // grant it; every other cluster-scoped request has no namespace. The
+        // group is not asked about on purpose: the API server takes the
+        // namespace from `namespaces/<name>` in the URL whatever the group, so
+        // this holds for a custom resource named `namespaces` too.
         let itself = self.resource.split('/').next() == Some("namespaces")
             && !matches!(
                 self.verb.as_str(),
@@ -560,13 +563,12 @@ impl WhoCanIn {
 }
 
 /// Whether the resource has no namespace, so that no RoleBinding grants it.
-/// One the cluster does not name counts as namespaced: that lists a binding
-/// too many rather than leaving one out.
-fn is_cluster_scoped(input: &WhoCanIn, served: &DiscoveryIndex) -> bool {
+/// `None` when `served` does not name it.
+fn is_cluster_scoped(input: &WhoCanIn, served: &DiscoveryIndex) -> Option<bool> {
     let plural = input.resource.split('/').next().unwrap_or_default();
     // Users, groups and the rest are not served, only ServiceAccounts are.
     if input.verb == "impersonate" {
-        return plural != "serviceaccounts";
+        return Some(plural != "serviceaccounts");
     }
     // A RoleBinding may refer to a ClusterRole, and `bind` is then asked in the
     // RoleBinding's namespace. `*` takes in `bind`.
@@ -574,12 +576,31 @@ fn is_cluster_scoped(input: &WhoCanIn, served: &DiscoveryIndex) -> bool {
         && input.group == "rbac.authorization.k8s.io"
         && plural == "clusterroles"
     {
-        return false;
+        return Some(false);
     }
     served
         .all_resources()
         .iter()
-        .any(|r| r.ar.group == input.group && r.ar.plural == plural && !r.namespaced)
+        .find(|r| r.ar.group == input.group && r.ar.plural == plural)
+        .map(|r| !r.namespaced)
+}
+
+/// `is_cluster_scoped`, asking the cluster again about a resource that the
+/// cached discovery does not name: its CRD may be newer than the cache.
+async fn scope_of(cache: &ClientCache, input: &WhoCanIn) -> Result<bool, String> {
+    let cached = cache.get_discovery(&input.context).await?;
+    if let Some(scoped) = is_cluster_scoped(input, &cached) {
+        return Ok(scoped);
+    }
+    let fresh = cache.discover_cluster(&input.context).await?;
+    is_cluster_scoped(input, &fresh).ok_or_else(|| {
+        let plural = input.resource.split('/').next().unwrap_or_default();
+        let dot = if input.group.is_empty() { "" } else { "." };
+        format!(
+            "the cluster does not list {plural}{dot}{}, so a RoleBinding shown here may not grant it",
+            input.group
+        )
+    })
 }
 
 fn who_can(input: &WhoCanIn, cluster_scoped: bool, rbac: &Rbac) -> WhoCanOut {
@@ -638,10 +659,11 @@ pub fn who_can_capability(cache: Arc<ClientCache>) -> Capability {
                     ));
                 }
                 let client = cache.get(&input.context).await.map_err(CapabilityError::Handler)?;
-                let (served, rbac) = tokio::join!(cache.get_discovery(&input.context), read_rbac(client));
-                let scoped = served.as_ref().is_ok_and(|served| is_cluster_scoped(&input, served));
-                let mut out = who_can(&input, scoped, &rbac);
-                if let Err(reason) = served {
+                let (scope, rbac) = tokio::join!(scope_of(&cache, &input), read_rbac(client));
+                // Unknown counts as namespaced: that lists a binding too many
+                // rather than leaving one out, and the answer says so.
+                let mut out = who_can(&input, *scope.as_ref().unwrap_or(&false), &rbac);
+                if let Err(reason) = scope {
                     out.unread.push(UnreadKind { kind: "APIResource".into(), reason });
                 }
                 Ok(out)
@@ -1437,6 +1459,9 @@ mod tests {
         assert_eq!(allowed(&ask("delete", "namespaces")), ["wide", "scoped"]);
         assert_eq!(allowed(&ask("list", "namespaces")), ["wide"]);
         assert_eq!(allowed(&ask("create", "namespaces")), ["wide"]);
+        // In any group: RBAC sees the namespace in the URL, not the resource's scope.
+        let custom = action("get", "example.com", "namespaces");
+        assert_eq!(allowed(&who_can(&custom, true, &data)), ["wide", "scoped"]);
     }
 
     #[test]
@@ -1502,24 +1527,112 @@ mod tests {
         let scoped = |verb: &str, group: &str, resource: &str| {
             is_cluster_scoped(&action(verb, group, resource), &index)
         };
-        assert!(scoped("get", "", "nodes"));
-        assert!(scoped("get", "", "nodes/proxy"));
-        assert!(!scoped("get", "", "pods"));
-        assert!(!scoped("create", "", "pods/exec"));
-        assert!(scoped("get", "metrics.k8s.io", "pods"));
+        assert_eq!(scoped("get", "", "nodes"), Some(true));
+        assert_eq!(scoped("get", "", "nodes/proxy"), Some(true));
+        assert_eq!(scoped("get", "", "pods"), Some(false));
+        assert_eq!(scoped("create", "", "pods/exec"), Some(false));
+        assert_eq!(scoped("get", "metrics.k8s.io", "pods"), Some(true));
         // A RoleBinding to a ClusterRole asks for `bind` in its own namespace.
-        assert!(!scoped("bind", "rbac.authorization.k8s.io", "clusterroles"));
-        assert!(!scoped("*", "rbac.authorization.k8s.io", "clusterroles"));
-        assert!(scoped(
-            "escalate",
-            "rbac.authorization.k8s.io",
-            "clusterroles"
-        ));
+        assert_eq!(
+            scoped("bind", "rbac.authorization.k8s.io", "clusterroles"),
+            Some(false)
+        );
+        assert_eq!(
+            scoped("*", "rbac.authorization.k8s.io", "clusterroles"),
+            Some(false)
+        );
+        assert_eq!(
+            scoped("escalate", "rbac.authorization.k8s.io", "clusterroles"),
+            Some(true)
+        );
         // Nobody serves these; the API server asks about them with no namespace.
-        assert!(scoped("impersonate", "", "users"));
-        assert!(!scoped("impersonate", "", "serviceaccounts"));
-        // Not known, so a RoleBinding is listed rather than left out.
-        assert!(!scoped("get", "example.com", "widgets"));
+        assert_eq!(scoped("impersonate", "", "users"), Some(true));
+        assert_eq!(scoped("impersonate", "", "serviceaccounts"), Some(false));
+        // Not served, as far as this index knows.
+        assert_eq!(scoped("get", "example.com", "widgets"), None);
+    }
+
+    /// `k8s.whoCan` for `get` on `plural`, on a cluster that has gained the
+    /// cluster-scoped CRD `widgets` since its discovery was cached.
+    async fn who_can_get_since_a_new_crd(plural: &str) -> serde_json::Value {
+        let role = cluster_role(
+            "custom",
+            vec![rule(&["get"], &["example.com"], &["widgets", "gadgets"])],
+        );
+        let binding = rb(
+            "ci",
+            "custom",
+            "ClusterRole/custom",
+            vec![builder_subject()],
+        );
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let items = match request.uri().path().rsplit('/').next().unwrap() {
+                "customresourcedefinitions" => json!([{
+                    "metadata": { "name": "widgets.example.com" },
+                    "spec": {
+                        "group": "example.com",
+                        "scope": "Cluster",
+                        "names": { "kind": "Widget", "plural": "widgets" },
+                        "versions": [{ "name": "v1", "served": true, "storage": true }],
+                    },
+                }]),
+                "clusterroles" => json!([role]),
+                "rolebindings" => json!([binding]),
+                "roles" | "clusterrolebindings" => json!([]),
+                _ => json!(null),
+            };
+            let (status, body) = if items.is_null() {
+                let gone = json!({
+                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                    "message": "not found", "reason": "NotFound", "code": 404,
+                });
+                (404, gone)
+            } else {
+                (
+                    200,
+                    json!({ "kind": "List", "apiVersion": "v1", "metadata": {}, "items": items }),
+                )
+            };
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            async move { Ok::<_, std::convert::Infallible>(response) }
+        });
+        let cache = ClientCache::new_many(vec![]);
+        cache
+            .preload("prod", kube::Client::new(service, "default"))
+            .await;
+        cache.preload_discovery("prod", DiscoveryIndex::new()).await;
+        let input = json!({
+            "context": "prod", "verb": "get", "group": "example.com", "resource": plural,
+        });
+        (who_can_capability(cache).handler)(input).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn who_can_asks_again_about_a_resource_added_since_discovery() {
+        let out = who_can_get_since_a_new_crd("widgets").await;
+        assert_eq!(
+            out["grants"],
+            json!([]),
+            "no RoleBinding grants a cluster-scoped resource"
+        );
+        assert_eq!(out["unread"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn who_can_says_when_the_cluster_does_not_serve_the_resource() {
+        let out = who_can_get_since_a_new_crd("gadgets").await;
+        assert_eq!(out["grants"][0]["name"], "custom");
+        assert_eq!(
+            out["unread"],
+            json!([{
+                "kind": "APIResource",
+                "reason": "the cluster does not list gadgets.example.com, so a RoleBinding shown here may not grant it",
+            }])
+        );
     }
 
     #[test]
