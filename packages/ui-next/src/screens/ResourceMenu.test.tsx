@@ -151,6 +151,7 @@ vi.mock("@srelens/core", async (importOriginal) => {
 import { useRowMenu, type UseRowMenuArgs } from "./ResourceMenu";
 import type { ContextMenuItem } from "@srelens/ui-kit";
 import type { CrdRef } from "@srelens/core";
+import { descriptorFor } from "../lib/kinds/descriptors";
 import type { ListRow } from "../lib/kinds/types";
 import * as store from "../lib/tabsStore";
 import { defaultState } from "../lib/tabs";
@@ -383,6 +384,22 @@ describe("useRowMenu", () => {
     await userEvent.click(screen.getByRole("button", { name: "Follow logs" }));
     expect(store.currentWorkspace().activeCluster).toBe("id-prod");
     expect(store.activeRoute()).toBe("/logs/Pod/kube-system/web-0");
+  });
+
+  it("opens the access explorer on a ServiceAccount, on the cluster it was picked on (#157)", async () => {
+    const contexts = ["prod", "stage"].map((name) => ({ name, stableId: `id-${name}`, key: `id-${name}`, cluster: name, server: "", isCurrent: false, sourceFile: "", authKind: "token" }));
+    setContexts(contexts);
+    store.setState(defaultState(contexts));
+    store.setActiveCluster("id-stage", "stage");
+    const { actions } = descriptorFor("serviceaccounts")!;
+    render(<Harness args={{ context: "prod", kind: "ServiceAccount", actions }} row={{ name: "builder", namespace: "ci" }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Show access" }));
+    expect(store.currentWorkspace().activeCluster).toBe("id-prod");
+    expect(store.activeRoute()).toBe("/access/ci/builder");
+  });
+
+  it("offers no access entry on any other kind", () => {
+    expect(menuItems(CM_ARGS, CM_ROW).map((i) => ("label" in i ? i.label : ""))).not.toContain("Show access");
   });
 
   it("opens §A.4's forward dialog on Port forward, rather than a placeholder tab", async () => {

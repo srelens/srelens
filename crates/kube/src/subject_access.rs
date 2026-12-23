@@ -30,10 +30,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::ServiceAccount;
+use futures::StreamExt;
+use k8s_openapi::api::core::v1::{Namespace, ServiceAccount};
 use k8s_openapi::api::rbac::v1::{
     ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject,
 };
+use k8s_openapi::NamespaceResourceScope;
 use kube::api::ListParams;
 use kube::Api;
 use schemars::JsonSchema;
@@ -133,6 +135,9 @@ pub struct Permission {
 pub struct UnreadKind {
     pub kind: String,
     pub reason: String,
+    /// The namespaces it could not be listed in, when the others were read.
+    /// Empty when it is not known which are missing.
+    pub namespaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -142,12 +147,57 @@ pub struct SubjectAccessOut {
     pub unread: Vec<UnreadKind>,
 }
 
-/// What was listed. An `Err` is a kind that could not be read, with the reason.
+/// What could be listed of one kind.
+struct Listed<K> {
+    items: Vec<K>,
+    gap: Option<Gap>,
+}
+
+/// What a list is missing.
+struct Gap {
+    reason: String,
+    /// The namespaces that were read, one by one.
+    read: BTreeSet<String>,
+    /// Those known to have been refused. Empty when nothing says which.
+    refused: Vec<String>,
+}
+
+impl<K> Listed<K> {
+    fn failed(reason: String) -> Self {
+        Listed {
+            items: vec![],
+            gap: Some(Gap {
+                reason,
+                read: BTreeSet::new(),
+                refused: vec![],
+            }),
+        }
+    }
+
+    /// Whether an object that is not in `items` does not exist.
+    fn covers(&self, namespace: Option<&str>) -> bool {
+        match &self.gap {
+            None => true,
+            Some(gap) => namespace.is_some_and(|ns| gap.read.contains(ns)),
+        }
+    }
+
+    fn note_unread(&self, kind: &str, unread: &mut Vec<UnreadKind>) {
+        if let Some(gap) = &self.gap {
+            unread.push(UnreadKind {
+                kind: kind.into(),
+                reason: gap.reason.clone(),
+                namespaces: gap.refused.clone(),
+            });
+        }
+    }
+}
+
 struct Rbac {
-    role_bindings: Result<Vec<RoleBinding>, String>,
-    cluster_role_bindings: Result<Vec<ClusterRoleBinding>, String>,
-    roles: Result<Vec<Role>, String>,
-    cluster_roles: Result<Vec<ClusterRole>, String>,
+    role_bindings: Listed<RoleBinding>,
+    cluster_role_bindings: Listed<ClusterRoleBinding>,
+    roles: Listed<Role>,
+    cluster_roles: Listed<ClusterRole>,
 }
 
 /// The user name and groups the authorizer would see for a subject.
@@ -163,14 +213,27 @@ fn service_account_user(namespace: &str, name: &str) -> String {
 
 fn identity(input: &SubjectAccessIn) -> Identity {
     let mut groups: BTreeSet<String> = BTreeSet::new();
+    let mut service_account = |namespace: &str| {
+        groups.insert("system:serviceaccounts".into());
+        groups.insert(format!("system:serviceaccounts:{namespace}"));
+    };
+    match input.kind {
+        SubjectKind::ServiceAccount => service_account(&input.namespace),
+        SubjectKind::User => {
+            // A ServiceAccount's token signs in as a user of this name.
+            let account = input.name.strip_prefix("system:serviceaccount:");
+            if let Some((namespace, _)) = account.and_then(|a| a.split_once(':')) {
+                service_account(namespace);
+            }
+        }
+        SubjectKind::Group => {}
+    }
     let user = match input.kind {
         SubjectKind::Group => {
             groups.insert(input.name.clone());
             None
         }
         SubjectKind::ServiceAccount => {
-            groups.insert("system:serviceaccounts".into());
-            groups.insert(format!("system:serviceaccounts:{}", input.namespace));
             groups.insert("system:authenticated".into());
             Some(service_account_user(&input.namespace, &input.name))
         }
@@ -230,28 +293,32 @@ fn rules_of<'a>(
     namespace: Option<&str>,
 ) -> (RoleState, &'a [PolicyRule]) {
     // Only a RoleBinding can name a Role, and only one in its own namespace.
-    let found = match (role_ref.kind.as_str(), namespace) {
-        ("ClusterRole", _) => rbac.cluster_roles.as_ref().map(|roles| {
-            roles
+    let (rules, covered) = match (role_ref.kind.as_str(), namespace) {
+        ("ClusterRole", _) => (
+            rbac.cluster_roles
+                .items
                 .iter()
                 .find(|r| r.metadata.name.as_deref() == Some(&role_ref.name))
-                .map(|r| r.rules.as_deref().unwrap_or_default())
-        }),
-        ("Role", Some(ns)) => rbac.roles.as_ref().map(|roles| {
-            roles
+                .map(|r| &r.rules),
+            rbac.cluster_roles.covers(None),
+        ),
+        ("Role", Some(ns)) => (
+            rbac.roles
+                .items
                 .iter()
                 .find(|r| {
                     r.metadata.name.as_deref() == Some(&role_ref.name)
                         && r.metadata.namespace.as_deref() == Some(ns)
                 })
-                .map(|r| r.rules.as_deref().unwrap_or_default())
-        }),
-        _ => Ok(None),
+                .map(|r| &r.rules),
+            rbac.roles.covers(Some(ns)),
+        ),
+        _ => (None, true),
     };
-    match found {
-        Ok(Some(rules)) => (RoleState::Found, rules),
-        Ok(None) => (RoleState::Missing, &[]),
-        Err(_) => (RoleState::Unread, &[]),
+    match rules {
+        Some(rules) => (RoleState::Found, rules.as_deref().unwrap_or_default()),
+        None if covered => (RoleState::Missing, &[]),
+        None => (RoleState::Unread, &[]),
     }
 }
 
@@ -261,7 +328,7 @@ type PermissionKey = (Option<String>, String, String, Option<String>, Vec<String
 /// Every binding that names someone `keep` accepts, with its role's rules,
 /// cluster-wide ones first. `matched` holds only the subjects kept.
 fn bindings_of(rbac: &Rbac, keep: impl Fn(&SubjectRef) -> bool) -> Vec<(Grant, &[PolicyRule])> {
-    let cluster_wide = rbac.cluster_role_bindings.iter().flatten().map(|b| {
+    let cluster_wide = rbac.cluster_role_bindings.items.iter().map(|b| {
         (
             "ClusterRoleBinding",
             &b.metadata.name,
@@ -270,7 +337,7 @@ fn bindings_of(rbac: &Rbac, keep: impl Fn(&SubjectRef) -> bool) -> Vec<(Grant, &
             &b.subjects,
         )
     });
-    let namespaced = rbac.role_bindings.iter().flatten().map(|b| {
+    let namespaced = rbac.role_bindings.items.iter().map(|b| {
         (
             "RoleBinding",
             &b.metadata.name,
@@ -310,21 +377,11 @@ fn bindings_of(rbac: &Rbac, keep: impl Fn(&SubjectRef) -> bool) -> Vec<(Grant, &
 
 fn unread_of(rbac: &Rbac) -> Vec<UnreadKind> {
     let mut unread = Vec::new();
-    let mut note = |kind: &str, error: Option<&String>| {
-        if let Some(reason) = error {
-            unread.push(UnreadKind {
-                kind: kind.into(),
-                reason: reason.clone(),
-            });
-        }
-    };
-    note(
-        "ClusterRoleBinding",
-        rbac.cluster_role_bindings.as_ref().err(),
-    );
-    note("RoleBinding", rbac.role_bindings.as_ref().err());
-    note("ClusterRole", rbac.cluster_roles.as_ref().err());
-    note("Role", rbac.roles.as_ref().err());
+    rbac.cluster_role_bindings
+        .note_unread("ClusterRoleBinding", &mut unread);
+    rbac.role_bindings.note_unread("RoleBinding", &mut unread);
+    rbac.cluster_roles.note_unread("ClusterRole", &mut unread);
+    rbac.roles.note_unread("Role", &mut unread);
     unread
 }
 
@@ -435,24 +492,147 @@ fn subjects_of(
         .collect()
 }
 
-/// Every object of a kind in the cluster, or why it could not be listed.
-async fn list_all<K>(client: kube::Client) -> Result<Vec<K>, String>
+/// How many namespaces are listed at once.
+const IN_FLIGHT: usize = 8;
+
+/// One list, or why it could not be had and whether that was a refusal.
+async fn list<K>(api: Api<K>) -> Result<Vec<K>, (String, bool)>
 where
     K: kube::Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
 {
-    let api: Api<K> = Api::all(client);
     match tokio::time::timeout(request_timeout(), api.list(&ListParams::default())).await {
         Ok(Ok(list)) => Ok(list.items),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!("list {} timed out", K::plural(&()))),
+        Ok(Err(e)) => {
+            let refused = matches!(&e, kube::Error::Api(status) if status.code == 403);
+            Err((e.to_string(), refused))
+        }
+        Err(_) => Err((format!("list {} timed out", K::plural(&())), false)),
     }
 }
 
-async fn read_rbac(client: kube::Client) -> Rbac {
+/// Every object of a cluster-scoped kind.
+async fn list_all<K>(client: kube::Client) -> Listed<K>
+where
+    K: kube::Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
+{
+    match list(Api::all(client)).await {
+        Ok(items) => Listed { items, gap: None },
+        Err((reason, _)) => Listed::failed(reason),
+    }
+}
+
+/// Where to read a namespaced kind.
+struct Namespaces {
+    /// The only namespace asked about, when there is one.
+    only: Option<String>,
+    /// Every namespace, or why they could not be listed. Asked for once.
+    all: tokio::sync::OnceCell<Result<Vec<String>, String>>,
+}
+
+impl Namespaces {
+    fn new(only: &str) -> Self {
+        Namespaces {
+            only: (!only.is_empty()).then(|| only.to_string()),
+            all: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Those to read when the whole cluster may not be, and why there may be others.
+    async fn to_read(&self, client: &kube::Client) -> (Vec<String>, Option<String>) {
+        let all = self.all.get_or_init(|| async {
+            let names = list(Api::<Namespace>::all(client.clone())).await;
+            let names = names.map_err(|(reason, _)| reason)?.into_iter();
+            Ok(names.filter_map(|n| n.metadata.name).collect())
+        });
+        match all.await {
+            Ok(names) => (names.clone(), None),
+            Err(reason) => (
+                vec![client.default_namespace().to_string()],
+                Some(reason.clone()),
+            ),
+        }
+    }
+}
+
+/// Every object of a namespaced kind, or those of the only namespace asked
+/// about. When RBAC refuses the list for the whole
+/// cluster, each namespace is asked instead: someone who runs a few namespaces
+/// may still read those.
+async fn list_namespaced<K>(client: kube::Client, namespaces: &Namespaces) -> Listed<K>
+where
+    K: kube::Resource<DynamicType = (), Scope = NamespaceResourceScope>
+        + Clone
+        + std::fmt::Debug
+        + serde::de::DeserializeOwned,
+{
+    let api = match &namespaces.only {
+        Some(only) => Api::namespaced(client.clone(), only),
+        None => Api::all(client.clone()),
+    };
+    let refusal = match list(api).await {
+        Ok(items) => return Listed { items, gap: None },
+        Err((reason, true)) if namespaces.only.is_none() => reason,
+        Err((reason, _)) => return Listed::failed(reason),
+    };
+    let (names, others) = namespaces.to_read(&client).await;
+    // One limit for all of them, or a slow cluster with many namespaces would
+    // hold the answer for as many timeouts.
+    let deadline = tokio::time::Instant::now() + request_timeout();
+    let answers: Vec<(String, Result<Vec<K>, String>)> = futures::stream::iter(names)
+        .map(|ns| {
+            let api = Api::namespaced(client.clone(), &ns);
+            async move {
+                let items = match tokio::time::timeout_at(deadline, list(api)).await {
+                    Ok(items) => items.map_err(|(reason, _)| reason),
+                    Err(_) => Err(format!("list {} in {ns} timed out", K::plural(&()))),
+                };
+                (ns, items)
+            }
+        })
+        .buffered(IN_FLIGHT)
+        .collect()
+        .await;
+
+    let mut items = Vec::new();
+    let mut read = BTreeSet::new();
+    let mut refused = Vec::new();
+    let mut reason = None;
+    for (ns, answer) in answers {
+        match answer {
+            Ok(found) => {
+                items.extend(found);
+                read.insert(ns);
+            }
+            Err(why) => {
+                reason.get_or_insert(why);
+                refused.push(ns);
+            }
+        }
+    }
+    if read.is_empty() {
+        return Listed::failed(refusal);
+    }
+    if let Some(why) = others {
+        let only: Vec<&str> = read.iter().map(String::as_str).collect();
+        reason = Some(format!("{why}, so only {} was read", only.join(", ")));
+    }
+    Listed {
+        items,
+        gap: reason.map(|reason| Gap {
+            reason,
+            read,
+            refused,
+        }),
+    }
+}
+
+/// `only` is the one namespace the answer is about, or empty for all of them.
+async fn read_rbac(client: kube::Client, only: &str) -> Rbac {
+    let namespaces = Namespaces::new(only);
     let (role_bindings, cluster_role_bindings, roles, cluster_roles) = tokio::join!(
+        list_namespaced(client.clone(), &namespaces),
         list_all(client.clone()),
-        list_all(client.clone()),
-        list_all(client.clone()),
+        list_namespaced(client.clone(), &namespaces),
         list_all(client),
     );
     Rbac {
@@ -474,7 +654,7 @@ pub fn subject_access_capability(cache: Arc<ClientCache>) -> Capability {
             async move {
                 check(&input)?;
                 let client = cache.get(&input.context).await.map_err(CapabilityError::Handler)?;
-                Ok(resolve(&input, &read_rbac(client).await))
+                Ok(resolve(&input, &read_rbac(client, "").await))
             }
         },
     )
@@ -659,12 +839,12 @@ pub fn who_can_capability(cache: Arc<ClientCache>) -> Capability {
                     ));
                 }
                 let client = cache.get(&input.context).await.map_err(CapabilityError::Handler)?;
-                let (scope, rbac) = tokio::join!(scope_of(&cache, &input), read_rbac(client));
+                let (scope, rbac) = tokio::join!(scope_of(&cache, &input), read_rbac(client, &input.namespace));
                 // Unknown counts as namespaced: that lists a binding too many
                 // rather than leaving one out, and the answer says so.
                 let mut out = who_can(&input, *scope.as_ref().unwrap_or(&false), &rbac);
                 if let Err(reason) = scope {
-                    out.unread.push(UnreadKind { kind: "APIResource".into(), reason });
+                    out.unread.push(UnreadKind { kind: "APIResource".into(), reason, namespaces: vec![] });
                 }
                 Ok(out)
             }
@@ -697,33 +877,27 @@ pub fn rbac_subjects_capability(cache: Arc<ClientCache>) -> Capability {
                     .get(&input.context)
                     .await
                     .map_err(CapabilityError::Handler)?;
+                let namespaces = Namespaces::new("");
                 let (accounts, role_bindings, cluster_role_bindings) = tokio::join!(
-                    list_all(client.clone()),
-                    list_all(client.clone()),
+                    list_namespaced(client.clone(), &namespaces),
+                    list_namespaced(client.clone(), &namespaces),
                     list_all(client),
                 );
                 let mut unread = Vec::new();
-                let accounts = or_unread(accounts, "ServiceAccount", &mut unread);
-                let cluster_role_bindings =
-                    or_unread(cluster_role_bindings, "ClusterRoleBinding", &mut unread);
-                let role_bindings = or_unread(role_bindings, "RoleBinding", &mut unread);
+                accounts.note_unread("ServiceAccount", &mut unread);
+                cluster_role_bindings.note_unread("ClusterRoleBinding", &mut unread);
+                role_bindings.note_unread("RoleBinding", &mut unread);
                 Ok(RbacSubjectsOut {
-                    subjects: subjects_of(&accounts, &role_bindings, &cluster_role_bindings),
+                    subjects: subjects_of(
+                        &accounts.items,
+                        &role_bindings.items,
+                        &cluster_role_bindings.items,
+                    ),
                     unread,
                 })
             }
         },
     )
-}
-
-fn or_unread<K>(list: Result<Vec<K>, String>, kind: &str, unread: &mut Vec<UnreadKind>) -> Vec<K> {
-    list.unwrap_or_else(|reason| {
-        unread.push(UnreadKind {
-            kind: kind.into(),
-            reason,
-        });
-        vec![]
-    })
 }
 
 #[cfg(test)]
@@ -809,11 +983,14 @@ mod tests {
         roles: Vec<Role>,
         cluster_roles: Vec<ClusterRole>,
     ) -> Rbac {
+        fn whole<K>(items: Vec<K>) -> Listed<K> {
+            Listed { items, gap: None }
+        }
         Rbac {
-            role_bindings: Ok(rbs),
-            cluster_role_bindings: Ok(crbs),
-            roles: Ok(roles),
-            cluster_roles: Ok(cluster_roles),
+            role_bindings: whole(rbs),
+            cluster_role_bindings: whole(crbs),
+            roles: whole(roles),
+            cluster_roles: whole(cluster_roles),
         }
     }
 
@@ -1203,8 +1380,8 @@ mod tests {
             vec![],
             vec![],
         );
-        data.roles = Err("roles is forbidden".into());
-        data.cluster_role_bindings = Err("timed out".into());
+        data.roles = Listed::failed("roles is forbidden".into());
+        data.cluster_role_bindings = Listed::failed("timed out".into());
         let out = resolve(&builder(), &data);
         assert_eq!(out.grants[0].role_state, RoleState::Unread);
         assert_eq!(
@@ -1212,11 +1389,13 @@ mod tests {
             [
                 UnreadKind {
                     kind: "ClusterRoleBinding".into(),
-                    reason: "timed out".into()
+                    reason: "timed out".into(),
+                    namespaces: vec![]
                 },
                 UnreadKind {
                     kind: "Role".into(),
-                    reason: "roles is forbidden".into()
+                    reason: "roles is forbidden".into(),
+                    namespaces: vec![]
                 },
             ]
         );
@@ -1552,6 +1731,260 @@ mod tests {
         assert_eq!(scoped("get", "example.com", "widgets"), None);
     }
 
+    /// The context `prod`, whose own namespace is `dev`: each list answers with
+    /// the items `answer` gives for its path, or fails with that status.
+    async fn cluster(
+        answer: impl Fn(&str) -> Result<serde_json::Value, u16> + Send + 'static,
+    ) -> Arc<ClientCache> {
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let path = request.uri().path().to_string();
+            let (status, body) = match answer(&path) {
+                Ok(items) => (
+                    200,
+                    json!({ "kind": "List", "apiVersion": "v1", "metadata": {}, "items": items }),
+                ),
+                Err(status) => (
+                    status,
+                    json!({
+                        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                        "message": format!("{path} says {status}"), "reason": "", "code": status,
+                    }),
+                ),
+            };
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            async move { Ok::<_, std::convert::Infallible>(response) }
+        });
+        let cache = ClientCache::new_many(vec![]);
+        cache
+            .preload("prod", kube::Client::new(service, "dev"))
+            .await;
+        cache
+    }
+
+    /// A cluster where no namespaced list may cover every namespace. `readable`
+    /// ones may be listed one by one, each with a binding to a Role of its own;
+    /// `names` is what listing the namespaces answers.
+    async fn limited(names: Result<&[&str], u16>, readable: &[&'static str]) -> Arc<ClientCache> {
+        let names = names.map(|names| {
+            let meta = |n: &&str| json!({ "metadata": { "name": n } });
+            json!(names.iter().map(meta).collect::<Vec<_>>())
+        });
+        let readable = readable.to_vec();
+        cluster(move |path| {
+            let kind = path.rsplit('/').next().unwrap();
+            match (kind, path.split_once("/namespaces/")) {
+                ("clusterroles" | "clusterrolebindings", _) => Ok(json!([])),
+                ("namespaces", _) => names.clone(),
+                (_, Some((_, rest))) => {
+                    let ns = rest.split('/').next().unwrap();
+                    if !readable.contains(&ns) {
+                        return Err(403);
+                    }
+                    Ok(match kind {
+                        "rolebindings" => {
+                            json!([rb(ns, "deploy", "Role/deployer", vec![builder_subject()])])
+                        }
+                        "roles" => json!([Role {
+                            metadata: meta("deployer", Some(ns)),
+                            rules: Some(vec![rule(&["get"], &[""], &["pods"])]),
+                        }]),
+                        _ => json!([{ "metadata": { "name": "app", "namespace": ns } }]),
+                    })
+                }
+                _ => Err(403),
+            }
+        })
+        .await
+    }
+
+    async fn builder_access(cache: Arc<ClientCache>) -> serde_json::Value {
+        let input = json!({
+            "context": "prod", "kind": "ServiceAccount", "name": "builder", "namespace": "ci",
+        });
+        (subject_access_capability(cache).handler)(input)
+            .await
+            .unwrap()
+    }
+
+    /// Each binding's namespace and whether its role was read.
+    fn granted_in(out: &serde_json::Value) -> Vec<String> {
+        let grants = out["grants"].as_array().unwrap().iter();
+        grants
+            .map(|g| {
+                format!(
+                    "{}: {}",
+                    g["namespace"].as_str().unwrap(),
+                    g["roleState"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    fn unread_in(out: &serde_json::Value) -> Vec<String> {
+        let unread = out["unread"].as_array().unwrap().iter();
+        unread
+            .map(|u| format!("{} {}", u["kind"].as_str().unwrap(), u["namespaces"]))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_refused_list_is_read_one_namespace_at_a_time() {
+        let out = builder_access(limited(Ok(&["ci", "prod", "web"]), &["ci", "web"]).await).await;
+        assert_eq!(granted_in(&out), ["ci: found", "web: found"]);
+        assert_eq!(
+            unread_in(&out),
+            ["RoleBinding [\"prod\"]", "Role [\"prod\"]"]
+        );
+        let reason = out["unread"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("/namespaces/prod/rolebindings"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn namespaces_that_can_all_be_read_leave_nothing_unread() {
+        let out = builder_access(limited(Ok(&["ci", "web"]), &["ci", "web"]).await).await;
+        assert_eq!(granted_in(&out), ["ci: found", "web: found"]);
+        assert_eq!(out["unread"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn no_readable_namespace_is_a_list_that_was_refused() {
+        let out = builder_access(limited(Ok(&["ci", "web"]), &[]).await).await;
+        assert_eq!(out["grants"], json!([]));
+        assert_eq!(unread_in(&out), ["RoleBinding []", "Role []"]);
+    }
+
+    #[tokio::test]
+    async fn the_contexts_own_namespace_is_read_when_namespaces_cannot_be_listed() {
+        let out = builder_access(limited(Err(403), &["dev"]).await).await;
+        assert_eq!(granted_in(&out), ["dev: found"]);
+        assert_eq!(unread_in(&out), ["RoleBinding []", "Role []"]);
+        let reason = out["unread"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("only dev was read"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_role_in_a_namespace_that_was_refused_is_unread_not_missing() {
+        let bindings = |ns: &str| json!([rb(ns, "deploy", "Role/gone", vec![builder_subject()])]);
+        let cache = cluster(move |path| match path.rsplit('/').next().unwrap() {
+            "clusterroles" | "clusterrolebindings" => Ok(json!([])),
+            "namespaces" => Ok(json!([
+                { "metadata": { "name": "ci" } },
+                { "metadata": { "name": "web" } },
+            ])),
+            "rolebindings" if path.contains("/ci/") => Ok(bindings("ci")),
+            "rolebindings" if path.contains("/web/") => Ok(bindings("web")),
+            "roles" if path.contains("/ci/") => Ok(json!([])),
+            _ => Err(403),
+        })
+        .await;
+        assert_eq!(
+            granted_in(&builder_access(cache).await),
+            ["ci: missing", "web: unread"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_that_failed_is_not_asked_for_again_in_every_namespace() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let cache = cluster(move |path| {
+            log.lock().unwrap().push(path.to_string());
+            match path.rsplit('/').next().unwrap() {
+                "clusterroles" | "clusterrolebindings" => Ok(json!([])),
+                _ => Err(500),
+            }
+        })
+        .await;
+        assert_eq!(
+            unread_in(&builder_access(cache).await),
+            ["RoleBinding []", "Role []"]
+        );
+        let asked = asked.lock().unwrap();
+        assert!(!asked.iter().any(|p| p.contains("namespaces")), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn who_can_in_one_namespace_needs_no_other() {
+        let cache = limited(Err(403), &["ci"]).await;
+        cache.preload_discovery("prod", pods_only()).await;
+        let input = json!({
+            "context": "prod", "verb": "get", "resource": "pods", "namespace": "ci",
+        });
+        let out = (who_can_capability(cache).handler)(input).await.unwrap();
+        assert_eq!(granted_in(&out), ["ci: found"]);
+        assert_eq!(out["unread"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn who_can_in_one_namespace_never_lists_the_whole_cluster() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let cache = cluster(move |path| {
+            log.lock().unwrap().push(path.to_string());
+            Ok(json!([]))
+        })
+        .await;
+        cache.preload_discovery("prod", pods_only()).await;
+        let input = json!({
+            "context": "prod", "verb": "get", "resource": "pods", "namespace": "ci",
+        });
+        (who_can_capability(cache).handler)(input).await.unwrap();
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        let rbac = "/apis/rbac.authorization.k8s.io/v1";
+        assert_eq!(
+            asked,
+            [
+                format!("{rbac}/clusterrolebindings"),
+                format!("{rbac}/clusterroles"),
+                format!("{rbac}/namespaces/ci/rolebindings"),
+                format!("{rbac}/namespaces/ci/roles"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_subjects_are_those_of_every_readable_namespace() {
+        let cache = limited(Ok(&["ci", "prod"]), &["ci"]).await;
+        let input = json!({ "context": "prod" });
+        let out = (rbac_subjects_capability(cache).handler)(input)
+            .await
+            .unwrap();
+        assert_eq!(
+            out["subjects"],
+            json!([
+                { "kind": "ServiceAccount", "name": "app", "namespace": "ci" },
+                { "kind": "ServiceAccount", "name": "builder", "namespace": "ci" },
+            ])
+        );
+        assert_eq!(
+            unread_in(&out),
+            ["ServiceAccount [\"prod\"]", "RoleBinding [\"prod\"]"]
+        );
+    }
+
+    fn pods_only() -> DiscoveryIndex {
+        let mut index = DiscoveryIndex::new();
+        index.insert(DiscoveredResource {
+            ar: kube::core::ApiResource::erase::<k8s_openapi::api::core::v1::Pod>(&()),
+            namespaced: true,
+        });
+        index
+    }
+
+    /// A token for a ServiceAccount signs in as this user, and Kubernetes adds
+    /// the same groups however it is asked about.
+    #[test]
+    fn a_service_accounts_user_name_is_in_the_service_accounts_groups() {
+        let user = who(SubjectKind::User, "system:serviceaccount:ci:builder", "");
+        assert_eq!(identity(&user).groups, identity(&builder()).groups);
+        assert_eq!(identity(&user).user, identity(&builder()).user);
+    }
+
     /// `k8s.whoCan` for `get` on `plural`, on a cluster that has gained the
     /// cluster-scoped CRD `widgets` since its discovery was cached.
     async fn who_can_get_since_a_new_crd(plural: &str) -> serde_json::Value {
@@ -1565,45 +1998,22 @@ mod tests {
             "ClusterRole/custom",
             vec![builder_subject()],
         );
-        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-            let items = match request.uri().path().rsplit('/').next().unwrap() {
-                "customresourcedefinitions" => json!([{
-                    "metadata": { "name": "widgets.example.com" },
-                    "spec": {
-                        "group": "example.com",
-                        "scope": "Cluster",
-                        "names": { "kind": "Widget", "plural": "widgets" },
-                        "versions": [{ "name": "v1", "served": true, "storage": true }],
-                    },
-                }]),
-                "clusterroles" => json!([role]),
-                "rolebindings" => json!([binding]),
-                "roles" | "clusterrolebindings" => json!([]),
-                _ => json!(null),
-            };
-            let (status, body) = if items.is_null() {
-                let gone = json!({
-                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
-                    "message": "not found", "reason": "NotFound", "code": 404,
-                });
-                (404, gone)
-            } else {
-                (
-                    200,
-                    json!({ "kind": "List", "apiVersion": "v1", "metadata": {}, "items": items }),
-                )
-            };
-            let response = http::Response::builder()
-                .status(status)
-                .header("content-type", "application/json")
-                .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap();
-            async move { Ok::<_, std::convert::Infallible>(response) }
-        });
-        let cache = ClientCache::new_many(vec![]);
-        cache
-            .preload("prod", kube::Client::new(service, "default"))
-            .await;
+        let cache = cluster(move |path| match path.rsplit('/').next().unwrap() {
+            "customresourcedefinitions" => Ok(json!([{
+                "metadata": { "name": "widgets.example.com" },
+                "spec": {
+                    "group": "example.com",
+                    "scope": "Cluster",
+                    "names": { "kind": "Widget", "plural": "widgets" },
+                    "versions": [{ "name": "v1", "served": true, "storage": true }],
+                },
+            }])),
+            "clusterroles" => Ok(json!([role])),
+            "rolebindings" => Ok(json!([binding])),
+            "roles" | "clusterrolebindings" => Ok(json!([])),
+            _ => Err(404),
+        })
+        .await;
         cache.preload_discovery("prod", DiscoveryIndex::new()).await;
         let input = json!({
             "context": "prod", "verb": "get", "group": "example.com", "resource": plural,
@@ -1631,6 +2041,7 @@ mod tests {
             json!([{
                 "kind": "APIResource",
                 "reason": "the cluster does not list gadgets.example.com, so a RoleBinding shown here may not grant it",
+                "namespaces": [],
             }])
         );
     }
@@ -1684,12 +2095,13 @@ mod tests {
     #[test]
     fn who_can_reports_a_refused_list() {
         let mut data = rbac(vec![], vec![], vec![], vec![]);
-        data.roles = Err("roles is forbidden".into());
+        data.roles = Listed::failed("roles is forbidden".into());
         assert_eq!(
             who_can(&action("get", "", "pods"), false, &data).unread,
             [UnreadKind {
                 kind: "Role".into(),
-                reason: "roles is forbidden".into()
+                reason: "roles is forbidden".into(),
+                namespaces: vec![]
             }]
         );
     }

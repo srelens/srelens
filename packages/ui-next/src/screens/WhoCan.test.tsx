@@ -210,7 +210,7 @@ describe("WhoCan", () => {
     await ask(/^delete$/, /^pods$/);
     expect(await screen.findByText("RBAC allows this to no one")).toBeDefined();
     core.whoCan.mockResolvedValue({
-      answer: answer({ grants: [], unread: [{ kind: "ClusterRole", reason: "forbidden" }] }),
+      answer: answer({ grants: [], unread: [{ kind: "ClusterRole", reason: "forbidden", namespaces: [] }] }),
     });
     await choose("Verb", /^get$/);
     expect(await screen.findByText("Could not list ClusterRoles, so this answer is incomplete")).toBeDefined();

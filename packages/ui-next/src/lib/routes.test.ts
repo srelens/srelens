@@ -24,6 +24,7 @@ import { Forwards } from "../screens/Forwards";
 import { Logs, logsRoute } from "../screens/Logs";
 import { ResourceDetailScreen, Resources } from "../screens/Resources";
 import { Settings } from "../screens/Settings";
+import { accessRoute, parseAccessRoute } from "./accessRoute";
 import { Access } from "../screens/Access";
 import { Topology } from "../screens/Topology";
 import { Terminals } from "../screens/Terminals";
@@ -386,6 +387,14 @@ suite("screenFor", () => {
   it("resolves the access explorer, and names its cluster (#157)", () => {
     expect(describe("/access", "prod")).toMatchObject({ title: "Access explorer", sub: "prod", kind: "access" });
     expect(screenFor("/access")).toBe(Access);
+    const builder = accessRoute("ci", "builder");
+    expect(describe(builder, "prod")).toMatchObject({ title: "builder · access", sub: "prod", kind: "access" });
+    expect(screenFor(builder)).toBe(Access);
+    // Half a subject, or one that will not decode, is no subject.
+    for (const route of ["/access/ci", "/access/ci/", "/access/ci/%zz", "/access/a/b/c"]) {
+      expect(parseAccessRoute(route)).toBeNull();
+      expect(screenFor(route)).toBeNull();
+    }
   });
 
   it("resolves the topology screen", () => {
@@ -509,6 +518,7 @@ it("describes resource identity for tab hints without guessing a namespace", asy
   expect(tabDetail("/edit/prod/ConfigMap/monitoring/config")).toBe("ConfigMap · monitoring");
   expect(tabDetail("/k/Node/-/node-1")).toBe("Node · Cluster-scoped");
   expect(tabDetail("/logs/Pod/default/app")).toBe("Pod · default");
+  expect(tabDetail("/access/ci/builder")).toBe("ServiceAccount · ci");
   expect(tabDetail("/overview")).toBeUndefined();
 });
 

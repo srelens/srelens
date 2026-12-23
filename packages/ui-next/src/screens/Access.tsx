@@ -5,13 +5,13 @@ import {
   subjectAccess,
   type AccessGrant,
   type AccessPermission,
-  type ClusterContext,
   type SubjectAccess,
   type SubjectKind,
   type SubjectRef,
   type UnreadKind,
 } from "@srelens/core";
 import {
+  Button,
   Combobox,
   EmptyState,
   FilterBar,
@@ -24,11 +24,12 @@ import {
   filterTableData,
   type Column,
 } from "@srelens/ui-kit";
+import { parseAccessRoute } from "../lib/accessRoute";
 import { useActiveContext } from "../lib/clusters";
 import { ContextLabel } from "../lib/contextLabel";
 import { FailureAlert, FailureState } from "../lib/errorCopy";
 import { describe } from "../lib/routes";
-import { useTabs } from "../lib/tabsStore";
+import { openTab, useTabs } from "../lib/tabsStore";
 import { useResource } from "../lib/useResource";
 import { ObjectLink, scopeText, subjectLabel, unreadKinds } from "./accessParts";
 import { NoClusterScreen, PausedClusterScreen } from "./resourceShell";
@@ -47,12 +48,20 @@ const CAVEAT: Record<SubjectKind, string> = {
   Group: " A member also holds what their own name and their other groups are granted.",
 };
 
+/** What was typed, as a subject of this kind, or null when it cannot be one. */
+function typedSubject(kind: SubjectKind, typed: string): SubjectRef | null {
+  if (kind !== "ServiceAccount") return { kind, name: typed, namespace: null };
+  const [namespace, name, ...rest] = typed.split("/");
+  return namespace && name && rest.length === 0 ? { kind, name, namespace } : null;
+}
+
 /** The verbs with a column of their own; any other is named in Other. */
 const VERBS = ["get", "list", "watch", "create", "update", "patch", "delete"];
 
 /**
  * `/access` — what RBAC grants one ServiceAccount, User or Group, and which
  * binding grants it; or, the other way round, who may do one thing (#157).
+ * `/access/<namespace>/<name>` is that ServiceAccount's answer and no other.
  *
  * Read once per question rather than watched: it is four cluster-wide lists,
  * and an audit is a question asked and answered.
@@ -65,8 +74,41 @@ export function Access({ route }: { route: string }) {
   if (workspace.pausedClusters?.includes(context.stableId)) {
     return <PausedClusterScreen title={title} noun="RBAC subjects" context={context} />;
   }
-  // Keyed by cluster: a subject chosen on one means nothing on the next.
-  return <AccessExplorer key={context.stableId} title={title} context={context} />;
+  const named = parseAccessRoute(route);
+  return (
+    <Screen title={title} eyebrow={<ContextLabel context={context} />} fill>
+      {/* Keyed by cluster: a subject chosen on one means nothing on the next. */}
+      {named
+        ? <NamedAccount key={context.stableId} cluster={context.name} subject={named} />
+        : <AccessExplorer key={context.stableId} cluster={context.name} />}
+    </Screen>
+  );
+}
+
+/**
+ * The account a route names. It has no pickers: the tab's title and what the
+ * assistant is told come from the route, and would go on naming this account.
+ */
+function NamedAccount({ cluster, subject }: { cluster: string; subject: SubjectRef }) {
+  return (
+    <>
+      <div className="rule-b flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <span className="min-w-0 truncate text-[0.8125rem]">{`${subject.kind} ${subjectLabel(subject)}`}</span>
+        <Button variant="outline" onClick={() => openTab("/access", { clusterName: cluster })}>Look up another account</Button>
+      </div>
+      <Scope kind={subject.kind} />
+      <SubjectAnswer cluster={cluster} subject={subject} groups={[]} />
+    </>
+  );
+}
+
+/** What the answer covers. */
+function Scope({ kind }: { kind: SubjectKind }) {
+  return (
+    <p className="rule-b shrink-0 px-3 py-2 text-[0.8125rem] text-muted">
+      What RBAC grants. A cloud IAM, a webhook or another authorizer can allow more.{CAVEAT[kind]}
+    </p>
+  );
 }
 
 const QUESTIONS = [
@@ -74,16 +116,14 @@ const QUESTIONS = [
   { id: "action", label: "Who can do this?" },
 ];
 
-function AccessExplorer({ title, context }: { title: string; context: ClusterContext }) {
+function AccessExplorer({ cluster }: { cluster: string }) {
   const [question, setQuestion] = useState("subject");
-  const Question = question === "action" ? WhoCan : SubjectExplorer;
-  return (
-    <Screen title={title} eyebrow={<ContextLabel context={context} />} fill>
-      <Question cluster={context.name}>
-        <Tabs tabs={QUESTIONS} active={question} onChange={setQuestion} label="Question" variant="segmented" mode="radio" />
-      </Question>
-    </Screen>
+  const questions = (
+    <Tabs tabs={QUESTIONS} active={question} onChange={setQuestion} label="Question" variant="segmented" mode="radio" />
   );
+  return question === "action"
+    ? <WhoCan cluster={cluster}>{questions}</WhoCan>
+    : <SubjectExplorer cluster={cluster}>{questions}</SubjectExplorer>;
 }
 
 /** `children` is the choice of question, which leads this one's controls. */
@@ -103,6 +143,12 @@ function SubjectExplorer({ cluster, children }: { cluster: string; children: Rea
     () => subjects.filter((s) => s.kind === "Group").map((s) => ({ value: s.name })),
     [subjects],
   );
+  const options = useMemo(() => {
+    const listed = ofKind.map((s) => ({ value: subjectLabel(s) }));
+    // One that was typed in may be in no list.
+    const own = subject && subjectLabel(subject);
+    return own && !listed.some((o) => o.value === own) ? [{ value: own }, ...listed] : listed;
+  }, [ofKind, subject]);
   const noun = KINDS.find((k) => k.id === kind)!.label;
   // Users and Groups are read from bindings alone, so a refused ServiceAccount
   // list hides none of them.
@@ -124,20 +170,23 @@ function SubjectExplorer({ cluster, children }: { cluster: string; children: Rea
           variant="segmented"
           mode="radio"
         />
-        {ofKind.length > 0 && (
+        {(known.data || subject) && (
           <Combobox
             ariaLabel="Subject"
             value={subject ? subjectLabel(subject) : ""}
             onValueChange={(label) => {
               if (subject && label === subjectLabel(subject)) return;
-              setSubject(ofKind.find((s) => subjectLabel(s) === label) ?? null);
+              setSubject(ofKind.find((s) => subjectLabel(s) === label) ?? typedSubject(kind, label));
               // The groups were said of the subject before, not of this one.
               setGroups([]);
             }}
-            options={ofKind.map((s) => ({ value: subjectLabel(s) }))}
+            options={options}
+            // Most users reach a cluster only through their groups, so no
+            // binding names them; a ServiceAccount may be in a refused list.
+            custom={(typed) => (typedSubject(kind, typed) ? `Use ${typed}` : null)}
             // A refused list leaves the count unknown, so none is given.
-            placeholder={refused ? `Choose a ${kind}` : `Choose from ${plural(ofKind.length, kind)}`}
-            searchPlaceholder={`Search ${noun}`}
+            placeholder={refused || ofKind.length === 0 ? `Choose a ${kind}` : `Choose from ${plural(ofKind.length, kind)}`}
+            searchPlaceholder={kind === "ServiceAccount" ? "Search, or type namespace/name" : "Search, or type any name"}
           />
         )}
         {kind === "User" && subject && (
@@ -152,10 +201,8 @@ function SubjectExplorer({ cluster, children }: { cluster: string; children: Rea
           />
         )}
       </div>
-      <p className="rule-b shrink-0 px-3 py-2 text-[0.8125rem] text-muted">
-        What RBAC grants. A cloud IAM, a webhook or another authorizer can allow more.{CAVEAT[kind]}
-      </p>
-      {known.data && known.data.unread.length > 0 && (
+      <Scope kind={kind} />
+      {!subject && known.data && known.data.unread.length > 0 && (
         <FailureAlert
           title={`Could not list ${unreadKinds(known.data.unread)}, so some subjects are missing`}
           error={known.data.unread[0].reason}
@@ -164,11 +211,7 @@ function SubjectExplorer({ cluster, children }: { cluster: string; children: Rea
           className="mx-3 my-2"
         />
       )}
-      {known.status === "loading" ? (
-        <LoadingState label="Listing subjects" className="flex-1" />
-      ) : known.status === "error" ? (
-        <FailureState title="Subjects could not be listed" error={known.error} onRetry={known.reload} className="my-auto" />
-      ) : subject ? (
+      {subject ? (
         // Keyed by the question, so an answer never stands under another one.
         <SubjectAnswer
           key={JSON.stringify([subject, groups])}
@@ -176,6 +219,10 @@ function SubjectExplorer({ cluster, children }: { cluster: string; children: Rea
           subject={subject}
           groups={groups}
         />
+      ) : known.status === "loading" ? (
+        <LoadingState label="Listing subjects" className="flex-1" />
+      ) : known.status === "error" ? (
+        <FailureState title="Subjects could not be listed" error={known.error} onRetry={known.reload} className="my-auto" />
       ) : ofKind.length === 0 ? (
         <EmptyState
           title={
@@ -185,7 +232,7 @@ function SubjectExplorer({ cluster, children }: { cluster: string; children: Rea
           }
           hint={refused
             ? "This context is not allowed to read them, or the read failed."
-            : kind === "ServiceAccount" ? undefined : `Kubernetes keeps no list of ${noun}, so only those in a binding appear here.`}
+            : kind === "ServiceAccount" ? undefined : `Kubernetes keeps no list of ${noun}, so only those in a binding are offered. Type any other name above.`}
           className="flex-1"
         />
       ) : (
