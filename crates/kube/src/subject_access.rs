@@ -328,13 +328,10 @@ fn unread_of(rbac: &Rbac) -> Vec<UnreadKind> {
     unread
 }
 
-/// Whether a request for this never carries an object's name, so that a rule
-/// limited to named objects cannot match it: a new object's name is not in the
-/// request, nor is there one for a whole collection. `*` takes in subresources,
-/// which are created on an object that has a name.
-fn is_nameless(verb: &str, resource: &str) -> bool {
-    verb == "deletecollection" || (verb == "create" && resource != "*" && !resource.contains('/'))
-}
+/// The one verb whose request never carries an object's name, so that a rule
+/// limited to named objects cannot match it. `create` is not another: a POST
+/// has no name, but a server-side apply that creates the object does.
+const NAMELESS: &str = "deletecollection";
 
 fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
     let identity = identity(input);
@@ -372,7 +369,7 @@ fn resolve(input: &SubjectAccessIn, rbac: &Rbac) -> SubjectAccessOut {
             }
             for key in keys {
                 for verb in &rule.verbs {
-                    if !names.is_empty() && is_nameless(verb, &key.2) {
+                    if !names.is_empty() && verb == NAMELESS {
                         continue;
                     }
                     let verbs = rows.entry(key.clone()).or_default();
@@ -540,11 +537,10 @@ impl WhoCanIn {
                 let everywhere = format!("*/{sub}");
                 rule.resources.iter().flatten().any(|r| *r == everywhere)
             });
-        let nameless = is_nameless(&self.verb, &self.resource);
         resource
             && rule.verbs.iter().any(|v| v == "*" || *v == self.verb)
             && has(&rule.api_groups, &self.group)
-            && !(nameless && rule.resource_names.iter().flatten().next().is_some())
+            && !(self.verb == NAMELESS && rule.resource_names.iter().flatten().next().is_some())
     }
 
     /// Whether a binding in this scope can grant the action at all.
@@ -1138,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_limited_to_named_objects_never_grants_what_has_no_name() {
+    fn a_rule_limited_to_named_objects_never_grants_a_whole_collection() {
         let named = |verbs: &[&str], resources: &[&str]| PolicyRule {
             resource_names: Some(strings(&["a"])),
             ..rule(verbs, &[""], resources)
@@ -1153,17 +1149,13 @@ mod tests {
                     "r",
                     vec![
                         named(&["create", "deletecollection", "get"], &["secrets"]),
-                        named(&["create"], &["configmaps", "pods/exec"]),
+                        named(&["deletecollection"], &["configmaps"]),
                     ],
                 )],
                 vec![],
             ),
         );
-        // A subresource is created on an object whose name is known.
-        assert_eq!(
-            lines(&out),
-            ["ci||pods/exec: create[0]", "ci||secrets: get[0]"]
-        );
+        assert_eq!(lines(&out), ["ci||secrets: create[0] get[0]"]);
     }
 
     #[test]
@@ -1547,7 +1539,7 @@ mod tests {
                 cluster_role(
                     "named",
                     vec![
-                        named(&["get", "create"], &["b", "a"]),
+                        named(&["get", "create", "deletecollection"], &["b", "a"]),
                         named(&["get"], &["c", "a"]),
                     ],
                 ),
@@ -1564,10 +1556,16 @@ mod tests {
                 "2-both@<cluster>: builder []"
             ]
         );
-        // The name is not known when an object is created, so such a rule allows none.
-        assert!(who_can(&action("create", "", "secrets"), false, &data)
-            .grants
-            .is_empty());
+        // A server-side apply creates an object by name, though a POST cannot.
+        assert_eq!(
+            who_lines(&who_can(&action("create", "", "secrets"), false, &data)),
+            ["1-named@<cluster>: builder [\"a\", \"b\"]"]
+        );
+        assert!(
+            who_can(&action("deletecollection", "", "secrets"), false, &data)
+                .grants
+                .is_empty()
+        );
     }
 
     #[test]

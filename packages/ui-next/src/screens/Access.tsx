@@ -318,9 +318,6 @@ const coveredText = (p: AccessPermission) =>
 
 /** The bindings that allow `verb` on this row, itself or through `*`. */
 function allowedBy(p: AccessPermission, verb: string): number[] {
-  // `*` in a rule limited to named objects never covers making a new one, whose
-  // name is not known. A subresource is made on an object that has a name.
-  if (verb === "create" && p.resourceNames.length > 0 && p.resource !== "*" && !p.resource.includes("/")) return [];
   const found = p.verbs.filter((v) => v.verb === verb || v.verb === "*").flatMap((v) => v.grants);
   return [...new Set(found)];
 }
