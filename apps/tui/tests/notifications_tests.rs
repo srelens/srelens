@@ -158,6 +158,7 @@ fn clear_empties_history_and_unread() {
 // ---------------------------------------------------------------------------
 
 use crossterm::event::KeyCode;
+use srectl::app::ActiveView;
 use srectl::commands::CommandTarget;
 use srectl::theme::Theme;
 
@@ -197,6 +198,35 @@ async fn c_clears_the_history_while_it_is_open() {
     common::press(&mut app, common::ch('c')).await;
     assert_eq!(app.notifications.items().count(), 0);
     assert!(app.show_notifications, "clearing does not close it");
+}
+
+#[tokio::test]
+async fn the_wheel_scrolls_the_history_and_not_the_view_behind_it() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    app.active_view = ActiveView::Cost(srectl::views::cost_view::CostViewState::new("test-cluster"));
+    for i in 0..100 {
+        app.set_toast(format!("alert {i}"), Theme::status_error());
+    }
+    app.execute_command_target(CommandTarget::Notifications).await;
+    common::render_app(&mut app, 120, 40);
+
+    app.handle_wheel(false);
+    assert_eq!(app.notifications_scroll, 3);
+    app.handle_wheel(true);
+    assert_eq!(app.notifications_scroll, 0);
+
+    // The end is where the keyboard's End stops, so one notch back moves.
+    common::press(&mut app, common::key(KeyCode::End)).await;
+    let end = app.notifications_scroll;
+    assert!(end > 3);
+    app.handle_wheel(false);
+    assert_eq!(app.notifications_scroll, end);
+
+    match &app.active_view {
+        ActiveView::Cost(cost) => assert_eq!(cost.scroll, 0, "the hidden dashboard stays put"),
+        _ => panic!("the view behind the history changed"),
+    }
 }
 
 #[tokio::test]

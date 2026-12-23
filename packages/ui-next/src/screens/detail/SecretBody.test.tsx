@@ -835,14 +835,15 @@ describe("an edited value behind the lock screen", () => {
   /** Save pressed, and the cluster yet to answer. */
   async function saving() {
     const view = await edited();
-    let answer!: (out: { ok: boolean }) => void;
+    let answer!: (out: { ok: boolean; error?: string }) => void;
     updateConfigData.mockReturnValue(new Promise((resolve) => (answer = resolve)));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     const land = async () => {
       getSecret.mockResolvedValue({ data: { token: btoa(`${FIXTURE_VALUE}-edited`) } });
       await act(async () => answer({ ok: true }));
     };
-    return { view, land };
+    const refuse = () => act(async () => answer({ ok: false, error: "secrets is forbidden" }));
+    return { view, land, refuse };
   }
 
   it("does not come back once its save finished behind the lock", async () => {
@@ -873,6 +874,47 @@ describe("an edited value behind the lock screen", () => {
     await land();
     expect(await screen.findByText(/changed in the cluster/i)).toBeTruthy();
     expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited-more`);
+  });
+
+  it("says why a save failed behind the lock", async () => {
+    const { view, refuse } = await saving();
+    lock(view);
+    await refuse();
+    mount();
+    expect(await screen.findByText("Could not save token")).toBeTruthy();
+    expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited`);
+  });
+
+  it("says why a save failed after the unlock, over what was typed since", async () => {
+    const { view, refuse } = await saving();
+    lock(view);
+    mount();
+    await waitFor(() => expect(box()).not.toBeNull());
+    await userEvent.type(box()!, "-more");
+    await refuse();
+    expect(await screen.findByText("Could not save token")).toBeTruthy();
+    expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited-more`);
+  });
+
+  it("still says why a save failed when the lock came after the answer", async () => {
+    const { view, refuse } = await saving();
+    await refuse();
+    expect(await screen.findByText("Could not save token")).toBeTruthy();
+    lock(view);
+    mount();
+    expect(await screen.findByText("Could not save token")).toBeTruthy();
+  });
+
+  it("does not blame an edit started later for the earlier save", async () => {
+    const { view, refuse } = await saving();
+    lock(view);
+    mount();
+    await waitFor(() => expect(box()).not.toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(screen.getByRole("button", { name: "Edit token" }));
+    await refuse();
+    expect(box()).not.toBeNull();
+    expect(screen.queryByText("Could not save token")).toBeNull();
   });
 
   it("stays open when typing happens to reach the cluster's value", async () => {

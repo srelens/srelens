@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   absoluteTimestamp,
   buildPkcs12,
@@ -148,12 +148,22 @@ function SecretEntry({
   // The draft while editing; `null` when not. Edited in place, over the
   // revealed value, and only there: Hide drops the draft with the value, and so
   // does closing the pane. A lock does not. `from` is the value it was started
-  // over, because the values are read again after the unlock. `saving` is set
-  // while exactly this text is being saved.
-  const [draft, setDraft] = useLockState<{ text: string; from: string; saving?: boolean } | null>(`secret ${id}`, () => null);
+  // over, because the values are read again after the unlock. `saving` is the
+  // answer still to come while exactly this text is being saved, and `error`
+  // the last refusal.
+  const [draft, setDraft] = useLockState<Draft | null>(`secret ${id}`, () => null);
   const [revealed, setRevealed] = useState(draft !== null);
   const [busy, setBusy] = useState(false);
-  const [saveError, setSaveError] = useState("");
+  // The save a lock interrupted. Its refusal went to the component the lock
+  // took away, so it is asked for again here, until another save or a closed
+  // editor makes it old news.
+  const interrupted = useRef(draft?.saving);
+  useEffect(() => {
+    const saving = interrupted.current;
+    void saving?.then((error) => {
+      if (error && interrupted.current === saving) setDraft((now) => now && { ...now, saving: undefined, error });
+    });
+  }, [setDraft]);
   const available = hasValues(state);
   // A save still running when the workspace locked cannot close the editor
   // that comes back. The values read after it can: the cluster holds this text.
@@ -168,22 +178,21 @@ function SecretEntry({
   const typed = useProtectedConfirm(editing ? cluster : null);
 
   function stopEditing() {
+    interrupted.current = undefined;
     setDraft(null);
-    setSaveError("");
     typed.reset();
   }
 
   async function commit() {
     if (draft === null || !save || !typed.ready) return;
+    interrupted.current = undefined;
     setBusy(true);
-    setSaveError("");
-    setDraft({ ...draft, saving: true });
-    const error = await save(name, draft.text);
+    const saving = save(name, draft.text);
+    setDraft({ ...draft, saving, error: undefined });
+    const error = await saving;
     setBusy(false);
-    if (error) {
-      setSaveError(error);
-      setDraft({ ...draft, saving: false });
-    } else stopEditing();
+    if (error) setDraft({ ...draft, saving: undefined, error });
+    else stopEditing();
   }
 
   return (
@@ -217,7 +226,7 @@ function SecretEntry({
           <TextArea
             aria-label={`Value for ${name}`}
             value={draft.text}
-            onValueChange={(text) => setDraft({ text, from: draft.from })}
+            onValueChange={(text) => setDraft({ text, from: draft.from, error: draft.error })}
             rows={Math.min(12, Math.max(2, draft.text.split("\n").length))}
             disabled={busy}
           />
@@ -227,7 +236,7 @@ function SecretEntry({
             </p>
           )}
           {typed.field}
-          {saveError && <FailureAlert title={`Could not save ${name}`} error={saveError} />}
+          {draft.error && <FailureAlert title={`Could not save ${name}`} error={draft.error} />}
           <div className="flex items-center gap-2">
             <Button type="button" variant="primary" size="xs" disabled={busy || !typed.ready} onClick={() => void commit()}>
               {busy ? "Saving…" : "Save"}
@@ -244,6 +253,14 @@ function SecretEntry({
       )}
     </div>
   );
+}
+
+/** One value being edited. */
+interface Draft {
+  text: string;
+  from: string;
+  saving?: ReturnType<SaveValue>;
+  error?: string;
 }
 
 /** Write one key's new plaintext; resolves to the refusal, or nothing on success. */

@@ -3399,11 +3399,7 @@ impl App {
                 KeyCode::End | KeyCode::Char('G') => self.notifications_scroll = usize::MAX,
                 _ => {}
             }
-            // Keep the offset inside the history so Down at the end does not
-            // wind up an invisible counter that Up then has to unwind.
-            let max = self.notifications.len().saturating_sub(self.notifications_rows);
-            self.notifications_scroll = self.notifications_scroll.min(max);
-            self.notifications_seen_upto = self.notifications.raised();
+            self.settle_notifications_scroll();
             return;
         }
 
@@ -9717,11 +9713,29 @@ impl App {
         );
     }
 
-    /// One step of the mouse wheel over the active view.
+    /// Keep the offset inside the history so Down at the end does not wind up an
+    /// invisible counter that Up then has to unwind.
+    fn settle_notifications_scroll(&mut self) {
+        let max = self.notifications.len().saturating_sub(self.notifications_rows);
+        self.notifications_scroll = self.notifications_scroll.min(max);
+        self.notifications_seen_upto = self.notifications.raised();
+    }
+
+    /// One step of the mouse wheel over the notification history while it is
+    /// open, and over the active view otherwise.
     pub fn handle_wheel(&mut self, up: bool) {
         // Scrolling moves content under a screen-anchored drag selection; drop
         // the stale highlight.
         self.screen_selection = None;
+        if self.show_notifications {
+            self.notifications_scroll = if up {
+                self.notifications_scroll.saturating_sub(3)
+            } else {
+                self.notifications_scroll.saturating_add(3)
+            };
+            self.settle_notifications_scroll();
+            return;
+        }
         macro_rules! scroll {
             ($view:expr) => {
                 if up {
