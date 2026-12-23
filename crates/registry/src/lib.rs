@@ -554,6 +554,8 @@ fn build_with(
     reg.register(
         srelens_kube::serviceaccounts::bindings_for_service_account_capability(cache.clone()),
     );
+    reg.register(srelens_kube::subject_access::subject_access_capability(cache.clone()));
+    reg.register(srelens_kube::subject_access::rbac_subjects_capability(cache.clone()));
     reg.register(srelens_kube::roles::list_roles_capability(cache.clone()));
     reg.register(srelens_kube::roles::list_clusterroles_capability(
         cache.clone(),

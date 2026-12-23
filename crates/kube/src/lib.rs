@@ -184,6 +184,7 @@ pub mod serviceaccounts;
 pub mod services;
 pub mod statefulsets;
 pub mod storageclasses;
+pub mod subject_access;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod toolbox;
