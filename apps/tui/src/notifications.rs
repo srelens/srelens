@@ -92,7 +92,13 @@ pub struct NotificationCenter {
     unread: usize,
     /// How many of the unread ones are errors, for the badge colour.
     unread_errors: usize,
-    pods: HashMap<(String, String, String), PodState>,
+    /// What each watch, a (context, namespace) pair, last said about each of its
+    /// pods, by (namespace, name). Kept apart because the watch of one namespace
+    /// and that of all of them can both be running, and one may be a step behind.
+    pods: HashMap<(String, String), HashMap<(String, String), PodState>>,
+    /// What the user has been told about each (context, namespace, name), so a
+    /// change that two watches see is one alert.
+    told: HashMap<(String, String, String), PodState>,
     /// (context, namespace) pairs seen at least once. The first look only sets
     /// a baseline, so opening a cluster that is already on fire is not 40 alerts.
     baselined: HashSet<(String, String)>,
@@ -118,17 +124,18 @@ impl NotificationCenter {
     }
 
     pub fn mark_read(&mut self) {
-        self.mark_seen(usize::MAX, u64::MAX);
+        self.mark_seen(0, usize::MAX, u64::MAX);
     }
 
-    /// The newest `depth` entries are on screen: they have been seen. Older
-    /// unread ones stay unread until the reader scrolls to them.
+    /// The `rows` entries from `first` (0 = newest) are on screen: they have been
+    /// seen. The rest stay unread until the reader scrolls to them, and so do
+    /// those a jump to the end went past.
     ///
     /// Only entries raised at or before `upto` (a value of `raised()`) count:
     /// one that lands while the overlay is already open was not there to be
     /// read when it opened, and stays unread.
-    pub fn mark_seen(&mut self, depth: usize, upto: u64) {
-        for n in self.items.iter_mut().take(depth) {
+    pub fn mark_seen(&mut self, first: usize, rows: usize, upto: u64) {
+        for n in self.items.iter_mut().skip(first).take(rows) {
             if n.seq <= upto {
                 n.unseen = 0;
             }
@@ -205,34 +212,54 @@ impl NotificationCenter {
     ) -> Vec<(Level, String)> {
         let before = self.total_raised;
         let scope = (context.to_string(), namespace.to_string());
-        let first_look = self.baselined.insert(scope);
-        let mut present: std::collections::HashSet<(String, String, String)> =
-            std::collections::HashSet::with_capacity(items.len());
+        let first_look = self.baselined.insert(scope.clone());
+        let last = self.pods.remove(&scope).unwrap_or_default();
+        let mut seen = HashMap::with_capacity(items.len());
         for item in items {
             let Some((ns, name, state)) = pod_state(item, namespace) else {
                 continue;
             };
-            let key = (context.to_string(), ns.clone(), name.clone());
-            present.insert(key.clone());
-            let previous = self.pods.insert(key, state.clone());
+            let who = format!("{ns}/{name}");
+            let pod = (ns, name);
+            let previous = last.get(&pod);
+            let told_key = (context.to_string(), pod.0.clone(), pod.1.clone());
+            seen.insert(pod, state.clone());
             if first_look {
+                self.told.entry(told_key).or_insert(state);
                 continue;
             }
-            let who = format!("{ns}/{name}");
-            match (previous.as_ref().and_then(|p| p.problem.as_ref()), &state.problem) {
+            let mut told = self
+                .told
+                .remove(&told_key)
+                .or_else(|| previous.cloned())
+                .unwrap_or(PodState { problem: None, restarts: state.restarts });
+            // Fewer restarts than this same watch last saw: a new pod under the
+            // old name, which counts from the start again.
+            if previous.is_some_and(|p| state.restarts < p.restarts) {
+                told.restarts = state.restarts;
+            }
+            match (previous.and_then(|p| p.problem.as_ref()), &state.problem) {
                 // Healthy (or just born) -> broken. Not broken -> a different
                 // kind of broken: Kubernetes flips a failing pod between Error
                 // and CrashLoopBackOff (ErrImagePull and ImagePullBackOff) on
                 // every back-off, and that is one problem, not many.
                 (None, Some(now)) => {
-                    self.push(Level::Error, context, format!("pod {who}: {now}"));
+                    if told.problem.is_none() {
+                        self.push(Level::Error, context, format!("pod {who}: {now}"));
+                    }
+                    told.problem = state.problem.clone();
                 }
                 (Some(_), None) => {
-                    self.push(Level::Success, context, format!("pod {who} recovered"));
+                    if told.problem.take().is_some() {
+                        self.push(Level::Success, context, format!("pod {who} recovered"));
+                    }
                 }
                 _ => {
-                    if let Some(prev) = &previous {
-                        if state.problem.is_none() && state.restarts > prev.restarts {
+                    if let Some(prev) = previous {
+                        if state.problem.is_none()
+                            && state.restarts > prev.restarts
+                            && state.restarts > told.restarts
+                        {
                             self.push(
                                 Level::Warn,
                                 context,
@@ -242,16 +269,19 @@ impl NotificationCenter {
                     }
                 }
             }
+            told.restarts = told.restarts.max(state.restarts);
+            self.told.insert(told_key, told);
         }
         // A snapshot omits deleted pods. Forget the ones this snapshot covers
         // that are no longer in it, so a pod recreated under the same name
         // (a StatefulSet's) starts from nothing instead of inheriting the old
         // one's failure, and the map does not grow as pods come and go.
         // An empty namespace is the all-namespaces watch: it covers them all.
-        self.pods.retain(|key, _| {
-            let covered = key.0 == context && (namespace.is_empty() || key.1 == namespace);
-            !covered || present.contains(key)
+        self.told.retain(|(ctx, ns, name), _| {
+            let covered = ctx == context && (namespace.is_empty() || ns == namespace);
+            !covered || seen.contains_key(&(ns.clone(), name.clone()))
         });
+        self.pods.insert(scope, seen);
         let fresh = (self.total_raised - before) as usize;
         let mut raised: Vec<(Level, String)> = self
             .items

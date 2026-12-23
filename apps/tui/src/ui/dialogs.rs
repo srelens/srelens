@@ -80,6 +80,8 @@ pub enum Modal {
     /// Asks before installing Kubecost into `context` for the `:cost` view.
     KubecostInstall {
         context: String,
+        /// The commands that undo it: the release, then its namespace.
+        removal: [String; 2],
         /// Lines of the note scrolled off the top.
         scroll: u16,
     },
@@ -1074,8 +1076,8 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &Modal) {
                 active_filter.as_deref(),
             );
         }
-        Modal::KubecostInstall { context, scroll } => {
-            render_kubecost_install(f, area, context, *scroll);
+        Modal::KubecostInstall { context, removal, scroll } => {
+            render_kubecost_install(f, area, context, removal, *scroll);
         }
         Modal::PersonaPicker {
             selected_idx,
@@ -2221,7 +2223,7 @@ fn wrap_columns(text: &str, width: usize) -> Vec<String> {
 ///
 /// The body scrolls; the Install / Not now line stays pinned underneath it, so
 /// the choice is visible however small the terminal.
-fn render_kubecost_install(f: &mut Frame, area: Rect, context: &str, scroll: u16) {
+fn render_kubecost_install(f: &mut Frame, area: Rect, context: &str, removal: &[String; 2], scroll: u16) {
     use srelens_kube::kubecost_install as kc;
 
     let modal_area = centered_rect(86, 90, area);
@@ -2263,7 +2265,7 @@ fn render_kubecost_install(f: &mut Frame, area: Rect, context: &str, scroll: u16
     for text in [
         format!("Adds the Helm repository {} (downloads from the internet).", kc::REPO_URL),
         format!(
-            "Installs chart {} {} as release '{}' in a new namespace '{}'.",
+            "Installs chart {} {} as release '{}' in namespace '{}', creating it if it is not there.",
             kc::CHART, kc::CHART_VERSION, kc::RELEASE, kc::NAMESPACE
         ),
         "Runs about 4 pods (the cost analyzer, its own Prometheus, Grafana and a forecaster), requesting about 0.4 CPU and 410 MiB.".to_string(),
@@ -2284,9 +2286,16 @@ fn render_kubecost_install(f: &mut Frame, area: Rect, context: &str, scroll: u16
     ));
     note.push((plain, String::new()));
     note.push((bold, "To remove it later".to_string()));
-    for step in kc::removal_steps(context) {
-        note.push((Theme::status_dim(), format!("  {step}")));
-    }
+    let [uninstall, delete_namespace] = removal;
+    note.push((Theme::status_dim(), format!("  {uninstall}")));
+    note.push((
+        plain,
+        format!(
+            "  Only if nothing else is in namespace '{}' (this deletes everything there):",
+            kc::NAMESPACE
+        ),
+    ));
+    note.push((Theme::status_dim(), format!("  {delete_namespace}")));
 
     let mut lines: Vec<Line> = Vec::new();
     for (style, text) in &note {

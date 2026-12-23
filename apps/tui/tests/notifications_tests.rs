@@ -335,6 +335,40 @@ fn pruning_stays_inside_the_snapshots_namespace() {
     assert_eq!(c.items().count(), 1, "dev/b was still known, so this is a real transition");
 }
 
+// Going from one namespace to all of them leaves both watches running, and
+// their snapshots of the same pod arrive in any order.
+
+#[test]
+fn a_second_watchs_baseline_does_not_hide_a_failure_from_the_first() {
+    let mut c = NotificationCenter::default();
+    c.observe_pods("ctx", "prod", &[flat("web", "Running", 0)]);
+    c.observe_pods("ctx", "", &[flat("web", "CrashLoopBackOff", 1)]);
+    c.observe_pods("ctx", "prod", &[flat("web", "CrashLoopBackOff", 1)]);
+    let alerts: Vec<_> = c.items().map(|n| (n.level, n.count)).collect();
+    assert_eq!(alerts, [(Level::Error, 1)]);
+}
+
+#[test]
+fn two_watches_seeing_the_same_change_raise_one_alert_each_way() {
+    let mut c = NotificationCenter::default();
+    let up = [flat("web", "Running", 0)];
+    let down = [flat("web", "CrashLoopBackOff", 1)];
+    let back = [flat("web", "Running", 2)];
+    let again = [flat("web", "Running", 3)];
+    for ns in ["prod", ""] {
+        c.observe_pods("ctx", ns, &up);
+    }
+    c.observe_pods("ctx", "prod", &down);
+    c.observe_pods("ctx", "", &up); // the other watch is a step behind
+    for state in [&down, &back, &again] {
+        for ns in ["", "prod"] {
+            c.observe_pods("ctx", ns, state);
+        }
+    }
+    let alerts: Vec<_> = c.items().map(|n| (n.level, n.count)).collect();
+    assert_eq!(alerts, [(Level::Warn, 1), (Level::Success, 1), (Level::Error, 1)]);
+}
+
 #[tokio::test]
 async fn older_alerts_can_be_scrolled_to_and_stay_unread_until_they_are() {
     let _settings = common::env::isolate_settings();
@@ -358,7 +392,7 @@ async fn older_alerts_can_be_scrolled_to_and_stay_unread_until_they_are() {
     common::press(&mut app, common::ch('G')).await;
     let screen = common::render_app(&mut app, 120, 24);
     assert!(screen.contains("boom-000"), "End reaches the oldest:\n{screen}");
-    assert_eq!(app.notifications.unread(), 0);
+    assert_eq!(app.notifications.unread(), 100 - 3 * rows, "the ones it jumped over were never drawn");
 
     // Pushing past the end does not wind up a hidden counter.
     for _ in 0..30 {

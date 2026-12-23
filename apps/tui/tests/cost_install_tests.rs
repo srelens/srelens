@@ -186,6 +186,47 @@ async fn the_note_says_what_will_happen_and_how_to_undo_it() {
 }
 
 #[tokio::test]
+async fn the_removal_commands_use_the_clusters_own_kubeconfig_and_name() {
+    let _settings = common::env::isolate_settings();
+    // Two files with the same context name: the app shows `b/default`, which
+    // neither helm nor kubectl would find, least of all in ~/.kube/config.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(format!("{name}.yaml"));
+            let yaml = format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {{server: 'https://{name}.invalid'}}\nusers:\n- name: u\n  user: {{}}\ncontexts:\n- name: default\n  context: {{cluster: c, user: u}}\n"
+            );
+            std::fs::write(&path, yaml).expect("kubeconfig");
+            path
+        })
+        .collect();
+    let (mut app, _rx) = common::app_with("b/default", "default").await;
+    app.kubeconfig_paths = paths.clone();
+    on_cost(&mut app).await;
+    app.handle_cost_result("b/default", Ok(data()));
+    let Some(Modal::KubecostInstall { removal, .. }) = &app.modal else { panic!("no offer") };
+    for step in removal {
+        assert!(step.contains(&format!("--kubeconfig '{}'", paths[1].display())), "{step}");
+        assert!(step.contains("context 'default'"), "{step}");
+    }
+}
+
+#[tokio::test]
+async fn the_note_warns_before_the_command_that_deletes_the_namespace() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    on_cost(&mut app).await;
+    app.handle_cost_result("test-cluster", Ok(data()));
+    let s = common::render_app(&mut app, 200, 60);
+    let warning = s.find("Only if nothing else is in").unwrap_or_else(|| panic!("no warning:\n{s}"));
+    assert!(s.find("helm uninstall").unwrap() < warning);
+    assert!(warning < s.find("delete namespace").unwrap());
+    assert!(!s.contains("in a new namespace"), "it may already exist:\n{s}");
+}
+
+#[tokio::test]
 async fn a_production_looking_cluster_gets_a_loud_warning_and_others_do_not() {
     let _settings = common::env::isolate_settings();
     let (mut app, _rx) = common::app_with("eks-prod-east", "default").await;

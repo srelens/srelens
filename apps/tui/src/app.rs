@@ -4898,9 +4898,15 @@ impl App {
                         });
                     }
                 },
-                Modal::KubecostInstall { context, scroll } => {
+                Modal::KubecostInstall { context, removal, scroll } => {
                     let max = crate::ui::dialogs::kubecost_note_max_scroll();
-                    let to = |scroll: u16| Some(Modal::KubecostInstall { context: context.clone(), scroll: scroll.min(max) });
+                    let to = |scroll: u16| {
+                        Some(Modal::KubecostInstall {
+                            context: context.clone(),
+                            removal: removal.clone(),
+                            scroll: scroll.min(max),
+                        })
+                    };
                     match key.code {
                         KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                             self.modal = None;
@@ -13326,8 +13332,19 @@ impl App {
         }
         // If it cannot open now, the next refresh offers again.
         if offer && self.can_open_dialog_unasked() && self.kubecost_offered.insert(context.to_string()) {
-            self.modal = Some(Modal::KubecostInstall { context: context.to_string(), scroll: 0 });
+            self.modal = Some(self.kubecost_install_modal(context));
         }
+    }
+
+    /// The install question for `context`, with removal commands that work outside
+    /// srectl: they name the context as its own kubeconfig file does.
+    fn kubecost_install_modal(&self, context: &str) -> Modal {
+        use srelens_kube::kubecost_install::removal_steps;
+        let removal = match srelens_kube::context_resolve::resolve_context(&self.kubeconfig_paths, context) {
+            Some(found) => removal_steps(&found.original_name, Some(&found.source)),
+            None => removal_steps(context, None),
+        };
+        Modal::KubecostInstall { context: context.to_string(), removal, scroll: 0 }
     }
 
     /// `i` on the cost dashboard: offer the install again, or say why not.
@@ -13364,7 +13381,7 @@ impl App {
             None => {
                 if self.modal.is_none() {
                     self.kubecost_offered.insert(ctx.clone());
-                    self.modal = Some(Modal::KubecostInstall { context: ctx, scroll: 0 });
+                    self.modal = Some(self.kubecost_install_modal(&ctx));
                 }
             }
         }
@@ -18025,7 +18042,7 @@ impl App {
             self.notifications_rows = shown.rows;
             self.notifications_scroll = shown.scroll;
             self.notifications
-                .mark_seen(shown.scroll + shown.rows, self.notifications_seen_upto);
+                .mark_seen(shown.scroll, shown.rows, self.notifications_seen_upto);
         }
 
         // An agent's approval prompt, over every view and dialog. Before the

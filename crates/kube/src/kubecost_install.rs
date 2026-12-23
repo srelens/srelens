@@ -93,13 +93,13 @@ pub fn repo_update_args() -> Vec<String> {
     vec!["repo".into(), "update".into(), REPO_NAME.into()]
 }
 
-/// `helm upgrade --install`, with the cluster id Kubecost wants in both places
-/// and `--wait` so success means the pods are up.
+/// `helm install`, with the cluster id Kubecost wants in both places and
+/// `--wait` so success means the pods are up. Not `upgrade --install`: Helm
+/// itself must refuse a release that appeared after the caller looked for one.
 pub fn install_args(context: &str) -> Vec<String> {
     let id = cluster_id(context);
     [
-        "upgrade",
-        "--install",
+        "install",
         RELEASE,
         CHART,
         "--version",
@@ -123,17 +123,22 @@ pub fn install_args(context: &str) -> Vec<String> {
 }
 
 /// The two commands that undo the install, one per line so each can be copied
-/// whole.
-pub fn removal_steps(context: &str) -> [String; 2] {
+/// whole: first the release, then its namespace. The second is only safe when
+/// nothing else lives there (`--create-namespace` accepts one that already
+/// exists), so whoever shows it must say so.
+///
+/// `context` is the name inside `kubeconfig`, the file that declares it; without
+/// a file the commands use whatever kubeconfig the shell has.
+pub fn removal_steps(context: &str, kubeconfig: Option<&std::path::Path>) -> [String; 2] {
+    use crate::node_ssh::shell_quote;
+    let context = shell_quote(context);
+    let file = kubeconfig
+        .map(|path| format!(" --kubeconfig {}", shell_quote(&path.to_string_lossy())))
+        .unwrap_or_default();
     [
-        format!("helm uninstall {RELEASE} -n {NAMESPACE} --kube-context {context}"),
-        format!("kubectl --context {context} delete namespace {NAMESPACE}"),
+        format!("helm uninstall {RELEASE} -n {NAMESPACE}{file} --kube-context {context}"),
+        format!("kubectl delete namespace {NAMESPACE}{file} --context {context}"),
     ]
-}
-
-/// The same, as one line for a shell.
-pub fn removal_commands(context: &str) -> String {
-    removal_steps(context).join(" && ")
 }
 
 /// A context named like a production cluster gets a louder warning.
@@ -211,7 +216,10 @@ mod tests {
     fn the_install_is_pinned_waits_and_creates_the_namespace() {
         let a = install_args("kind-x");
         let has = |w: &str| a.iter().any(|x| x == w);
-        assert_eq!(&a[0..2], ["upgrade", "--install"]);
+        // `upgrade --install` would take over a release that appeared after
+        // the caller looked; `install` is refused by Helm itself.
+        assert_eq!(a[0], "install");
+        assert!(!has("upgrade") && !has("--replace"));
         assert!(has("kubecost") && has("kubecost/cost-analyzer"));
         let at = a.iter().position(|x| x == "--version").unwrap();
         assert_eq!(a[at + 1], CHART_VERSION, "never the floating latest chart");
@@ -244,18 +252,21 @@ mod tests {
     }
 
     #[test]
-    fn the_removal_note_names_the_cluster_and_both_commands() {
-        let r = removal_commands("kind-x");
-        assert!(r.contains("helm uninstall kubecost") && r.contains("--kube-context kind-x"));
-        assert!(r.contains("delete namespace kubecost"));
-    }
-
-    #[test]
-    fn each_removal_step_is_a_whole_command() {
-        let [uninstall, delete] = removal_steps("kind-x");
-        assert!(uninstall.starts_with("helm uninstall kubecost") && uninstall.contains("--kube-context kind-x"));
-        assert!(delete.starts_with("kubectl --context kind-x delete namespace kubecost"));
-        assert_eq!(removal_commands("kind-x"), format!("{uninstall} && {delete}"));
+    fn each_removal_step_is_a_whole_command_for_the_right_cluster() {
+        assert_eq!(
+            removal_steps("kind-x", None),
+            [
+                "helm uninstall kubecost -n kubecost --kube-context 'kind-x'",
+                "kubectl delete namespace kubecost --context 'kind-x'",
+            ]
+        );
+        assert_eq!(
+            removal_steps("a b", Some(std::path::Path::new("/my files/kc"))),
+            [
+                "helm uninstall kubecost -n kubecost --kubeconfig '/my files/kc' --kube-context 'a b'",
+                "kubectl delete namespace kubecost --kubeconfig '/my files/kc' --context 'a b'",
+            ]
+        );
     }
 
     #[test]
@@ -288,7 +299,7 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!((log[0].0[0].as_str(), log[0].1), ("repo", Scope::Local));
         assert_eq!((log[1].0[1].as_str(), log[1].1), ("update", Scope::Local));
-        assert_eq!((log[2].0[0].as_str(), log[2].1), ("upgrade", Scope::Cluster));
+        assert_eq!((log[2].0[0].as_str(), log[2].1), ("install", Scope::Cluster));
     }
 
     #[tokio::test]
