@@ -763,3 +763,47 @@ fn a_jump_to_the_bottom_before_the_first_frame_still_scrolls_back_up() {
     st.scroll_up();
     assert_ne!(render(&st, 140, 12), bottom);
 }
+
+#[tokio::test]
+async fn an_unfocused_mux_dashboard_keeps_refreshing() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    app.contexts = vec![ctx("test-cluster"), ctx("staging")];
+    app.switch_view_to_kind(ResourceKind::Cost).await;
+    let first = cost_request(&app);
+    app.open_mux_split();
+    if let Some(picker) = app.mux_state.as_mut().and_then(|m| m.picker.as_mut()) {
+        picker.filter = "staging".into();
+        picker.selected_idx = 0;
+    }
+    app.activate_mux_right_context().await;
+    app.handle_cost_reply(first, "test-cluster", Ok(data()));
+
+    // About 30 seconds, the focused dashboard's own cadence.
+    for _ in 0..300 {
+        app.handle_tick();
+    }
+    app.switch_mux_focus();
+    match &app.active_view {
+        ActiveView::Cost(c) => {
+            assert!(c.is_loading && c.request != first, "a refresh was started");
+            assert!(c.data.is_some(), "the old figures stay until it lands");
+        }
+        _ => panic!("the first pane still shows the dashboard"),
+    }
+}
+
+#[tokio::test]
+async fn the_mouse_wheel_scrolls_the_dashboard() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    app.active_view = ActiveView::Cost(CostViewState::new("test-cluster"));
+    let scroll = |app: &srectl::app::App| match &app.active_view {
+        ActiveView::Cost(c) => c.scroll,
+        _ => panic!(),
+    };
+    app.handle_wheel(false);
+    assert_eq!(scroll(&app), 3);
+    app.handle_wheel(true);
+    assert_eq!(scroll(&app), 0);
+}

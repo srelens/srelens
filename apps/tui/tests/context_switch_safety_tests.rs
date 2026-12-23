@@ -144,3 +144,43 @@ async fn a_single_context_has_nowhere_to_switch_so_no_picker_opens() {
     app.handle_cluster_info_failure("connection refused");
     assert!(app.modal.is_none());
 }
+
+#[tokio::test]
+async fn the_picker_offer_waits_for_an_open_dialog_to_close() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    app.contexts = vec![ctx("test-cluster"), ctx("staging")];
+    app.connection_attempt_start = std::time::Instant::now() - std::time::Duration::from_secs(30);
+    // Any dialog will do; at startup it is the feature banner.
+    app.modal = Some(Modal::NodeSsh {
+        node_name: "n1".into(),
+        destination_input: String::new(),
+        cursor_pos: 0,
+    });
+
+    app.handle_tick();
+    assert!(app.cluster_unreachable);
+    assert!(matches!(app.modal, Some(Modal::NodeSsh { .. })), "the open dialog is left alone");
+
+    app.modal = None;
+    app.handle_tick();
+    assert!(matches!(app.modal, Some(Modal::ContextPicker { .. })), "offered once it closes");
+
+    app.modal = None;
+    app.handle_tick();
+    assert!(app.modal.is_none(), "and only once");
+}
+
+#[tokio::test]
+async fn a_picker_the_user_opened_counts_as_the_offer() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    app.contexts = vec![ctx("test-cluster"), ctx("staging")];
+    app.connection_attempt_start = std::time::Instant::now() - std::time::Duration::from_secs(30);
+    app.open_context_picker();
+    app.handle_tick();
+
+    app.modal = None;
+    app.handle_tick();
+    assert!(app.modal.is_none(), "not opened again right after they closed it");
+}

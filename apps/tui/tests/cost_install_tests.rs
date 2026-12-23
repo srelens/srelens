@@ -491,3 +491,17 @@ async fn the_install_note_scrolls_and_keeps_the_choice_visible_at_80x24() {
     assert!(matches!(app.modal, Some(Modal::KubecostInstall { .. })));
     assert_eq!(install_state(&app), InstallState::Idle);
 }
+
+#[tokio::test]
+async fn the_offer_waits_while_another_overlay_has_the_keys() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app().await;
+    on_cost(&mut app).await;
+    app.show_notifications = true;
+    app.handle_cost_result("test-cluster", Ok(data()));
+    assert!(app.modal.is_none(), "it would be drawn on top while the keys go to the overlay");
+
+    common::press(&mut app, common::key(KeyCode::Esc)).await;
+    app.handle_cost_result("test-cluster", Ok(data()));
+    assert!(matches!(app.modal, Some(Modal::KubecostInstall { .. })), "offered at the next refresh");
+}

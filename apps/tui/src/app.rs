@@ -807,6 +807,10 @@ impl App {
                     table.is_loading = false;
                 }
             }
+        }
+        // Every tick, not only the first: it waits for whatever is open over
+        // the screen (the startup banner, say) to close.
+        if self.cluster_unreachable {
             self.offer_context_picker_when_unreachable();
         }
 
@@ -904,6 +908,27 @@ impl App {
             (mux.parked_metrics_tick_counter % 40 == 1)
                 .then(|| (pane.context.clone(), pane.namespace.clone(), pods, nodes))
         });
+        // The same for a cost dashboard parked there, on the focused one's
+        // cadence: about 30 seconds, or 10 while Kubecost has no figures yet.
+        let parked_cost = self.mux_state.as_mut().and_then(|mux| {
+            let ActiveView::Cost(cost) = &mux.inactive_pane.as_ref()?.active_view else {
+                return None;
+            };
+            let waiting = cost.install
+                == cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::WaitingForData)
+                && cost.install_since.is_some_and(|t| t.elapsed() <= Duration::from_secs(15 * 60));
+            mux.parked_metrics_tick_counter = mux.parked_metrics_tick_counter.saturating_add(1);
+            let due = mux.parked_metrics_tick_counter.is_multiple_of(if waiting { 100 } else { 300 });
+            (due && !cost.is_loading).then(|| cost.context.clone())
+        });
+        if let Some(ctx) = parked_cost {
+            let request = self.spawn_cost_fetch(ctx);
+            let pane = self.mux_state.as_mut().and_then(|mux| mux.inactive_pane.as_mut());
+            if let Some(ActiveView::Cost(cost)) = pane.map(|p| &mut p.active_view) {
+                cost.start_reload();
+                cost.request = request;
+            }
+        }
         if let Some((ctx, ns, pods, nodes)) = parked_due {
             if pods {
                 self.refresh_pod_metrics_for(ctx.clone(), ns);
@@ -2850,17 +2875,34 @@ impl App {
         self.restart_active_watch().await;
     }
 
+    /// Whether a dialog the user did not ask for may open now. Not over another
+    /// dialog, not over an overlay that would keep the keys, and not while
+    /// they are typing.
+    fn can_open_dialog_unasked(&self) -> bool {
+        self.modal.is_none()
+            && !self.show_help
+            && !self.show_notifications
+            && self.input_mode == InputMode::Normal
+    }
+
     /// The active context timed out and there is somewhere else to go: open
     /// the context picker once, instead of leaving the user on "Connecting..."
     /// to discover `:ctx` themselves.
     fn offer_context_picker_when_unreachable(&mut self) {
         if self.contexts.len() < 2
-            || self.modal.is_some()
             || self.unreachable_offered_for.as_deref() == Some(self.active_context.as_str())
         {
             return;
         }
+        // One the user opened is the offer; do not open another when it closes.
+        let already_open = matches!(self.modal, Some(Modal::ContextPicker { .. }));
+        if !already_open && !self.can_open_dialog_unasked() {
+            return;
+        }
         self.unreachable_offered_for = Some(self.active_context.clone());
+        if already_open {
+            return;
+        }
         self.open_context_picker();
         self.set_toast(
             format!("'{}' is unreachable - pick a cluster", self.active_context),
@@ -9669,6 +9711,45 @@ impl App {
         );
     }
 
+    /// One step of the mouse wheel over the active view.
+    pub fn handle_wheel(&mut self, up: bool) {
+        // Scrolling moves content under a screen-anchored drag selection; drop
+        // the stale highlight.
+        self.screen_selection = None;
+        macro_rules! scroll {
+            ($view:expr) => {
+                if up {
+                    $view.scroll_up(3)
+                } else {
+                    $view.scroll_down(3)
+                }
+            };
+        }
+        match &mut self.active_view {
+            ActiveView::Assistant => scroll!(self.assistant_state),
+            ActiveView::Logs(logs) => scroll!(logs),
+            ActiveView::Describe(desc) => scroll!(desc),
+            ActiveView::Yaml(yaml) => scroll!(yaml),
+            ActiveView::Table(table) if up => table.select_prev(),
+            ActiveView::Table(table) => table.select_next(),
+            ActiveView::Helm(helm) if up => helm.select_prev(),
+            ActiveView::Helm(helm) => helm.select_next(),
+            ActiveView::HelmDetail(detail)
+                if detail.active_tab == crate::views::HelmDetailTab::Revisions =>
+            {
+                if up {
+                    detail.select_prev_revision()
+                } else {
+                    detail.select_next_revision()
+                }
+            }
+            ActiveView::HelmDetail(detail) => scroll!(detail),
+            ActiveView::Cost(cost) if up => cost.page_up(3),
+            ActiveView::Cost(cost) => cost.page_down(3),
+            _ => {}
+        }
+    }
+
     pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
 
@@ -10010,15 +10091,6 @@ impl App {
                 MouseEventKind::ScrollUp => {
                     tree.select_prev();
                 }
-                _ => {}
-            }
-        }
-
-        // Cost dashboard scrolling
-        if let ActiveView::Cost(cost) = &mut self.active_view {
-            match mouse.kind {
-                MouseEventKind::ScrollDown => cost.scroll_down(),
-                MouseEventKind::ScrollUp => cost.scroll_up(),
                 _ => {}
             }
         }
@@ -11579,7 +11651,7 @@ impl App {
             }
             ResourceKind::Cost => {
                 let mut state = cost_view::CostViewState::new(&self.active_context);
-                state.request = self.spawn_cost_fetch();
+                state.request = self.spawn_cost_fetch(self.active_context.clone());
                 if let Some((install, since)) = self.kubecost_installs.get(&self.active_context) {
                     state.install = install.clone();
                     state.install_since = *since;
@@ -13111,13 +13183,12 @@ impl App {
         }
     }
 
-    /// Start a cost fetch for the active cluster and return its number. Only a
+    /// Start a cost fetch for cluster `ctx` and return its number. Only a
     /// reply carrying the latest number is accepted, so an older, slower fetch
     /// can neither replace newer figures nor turn a good refresh into an error.
-    fn spawn_cost_fetch(&mut self) -> u64 {
+    fn spawn_cost_fetch(&mut self, ctx: String) -> u64 {
         self.cost_request_seq += 1;
         let request = self.cost_request_seq;
-        let ctx = self.active_context.clone();
         let cache = self.client_cache.clone();
         let event_tx = self.event_tx.clone();
         let rates = self.cost_rates();
@@ -13139,7 +13210,7 @@ impl App {
 
     pub fn reload_cost_view(&mut self) {
         if matches!(self.active_view, ActiveView::Cost(_)) {
-            let request = self.spawn_cost_fetch();
+            let request = self.spawn_cost_fetch(self.active_context.clone());
             if let ActiveView::Cost(cost) = &mut self.active_view {
                 cost.start_reload();
                 cost.request = request;
@@ -13253,7 +13324,8 @@ impl App {
             };
             self.set_toast(msg, Theme::status_ok());
         }
-        if offer && self.modal.is_none() && self.kubecost_offered.insert(context.to_string()) {
+        // If it cannot open now, the next refresh offers again.
+        if offer && self.can_open_dialog_unasked() && self.kubecost_offered.insert(context.to_string()) {
             self.modal = Some(Modal::KubecostInstall { context: context.to_string(), scroll: 0 });
         }
     }
