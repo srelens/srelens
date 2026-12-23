@@ -22,8 +22,9 @@ use srelens_capability::{Annotations, Capability, CapabilityError, Impact};
 use crate::client_cache::ClientCache;
 use crate::connect::request_timeout;
 
-/// The image kube-bench's own `job.yaml` uses.
-pub const DEFAULT_IMAGE: &str = "docker.io/aquasec/kube-bench:latest";
+/// The image kube-bench's own `job.yaml` uses. Not an input: the Job sees the
+/// host's processes and files, and what the person confirms is a benchmark.
+pub const IMAGE: &str = "docker.io/aquasec/kube-bench:latest";
 /// How long the capability waits for the benchmark by default, and at most.
 const DEFAULT_WAIT_SECS: u64 = 300;
 const MAX_WAIT_SECS: u64 = 900;
@@ -84,8 +85,6 @@ pub struct RunKubeBenchIn {
     /// Comma-separated kube-bench targets, e.g. `node,policies`. Default: all
     /// the benchmark applies to the node.
     pub targets: Option<String>,
-    /// kube-bench image. Defaults to the one kube-bench's own job.yaml uses.
-    pub image: Option<String>,
     /// How long to wait for the benchmark, in seconds (default 300, max 900).
     #[serde(rename = "timeoutSeconds")]
     pub timeout_seconds: Option<u64>,
@@ -129,7 +128,6 @@ pub struct KubeBenchOut {
 /// The Job: kube-bench's own `job.yaml` (host PID namespace, the config and
 /// data directories mounted read-only), with a TTL so it cleans itself up.
 pub fn build_job(name: &str, namespace: &str, input: &RunKubeBenchIn) -> Result<Job, String> {
-    let image = input.image.as_deref().unwrap_or(DEFAULT_IMAGE);
     let mut args = vec!["--json".to_string()];
     if let Some(targets) = input.targets.as_deref().filter(|t| !t.trim().is_empty()) {
         args.push("--targets".to_string());
@@ -173,7 +171,7 @@ pub fn build_job(name: &str, namespace: &str, input: &RunKubeBenchIn) -> Result<
         ],
         "containers": [{
             "name": "kube-bench",
-            "image": image,
+            "image": IMAGE,
             "command": ["kube-bench"],
             "args": args,
             "volumeMounts": volume_mounts,
@@ -607,23 +605,29 @@ mod tests {
     }
 
     #[test]
-    fn image_node_and_targets_are_honoured() {
+    fn node_and_targets_are_honoured() {
         let mut i = input();
-        i.image = Some("registry.example/kube-bench:v1".into());
         i.node = Some("worker-2".into());
         i.targets = Some("node,policies".into());
         let v = job_json(&build_job("j", "ns", &i).unwrap());
         let spec = &v["spec"]["template"]["spec"];
-        assert_eq!(spec["containers"][0]["image"], "registry.example/kube-bench:v1");
         assert_eq!(spec["nodeName"], "worker-2");
         assert_eq!(spec["containers"][0]["args"], json!(["--json", "--targets", "node,policies"]));
+    }
+
+    /// The Job gets the host's PID namespace and files, and the person confirms
+    /// "run kube-bench", so the caller must not be able to run something else.
+    #[test]
+    fn the_caller_cannot_choose_the_image() {
+        let picked = json!({ "context": "kind-x", "image": "registry.example/not-kube-bench:v1" });
+        assert!(serde_json::from_value::<RunKubeBenchIn>(picked).is_err());
     }
 
     #[test]
     fn defaults_use_the_official_image_json_output_and_no_node_pin() {
         let v = job_json(&build_job("j", "ns", &input()).unwrap());
         let spec = &v["spec"]["template"]["spec"];
-        assert_eq!(spec["containers"][0]["image"], DEFAULT_IMAGE);
+        assert_eq!(spec["containers"][0]["image"], IMAGE);
         assert_eq!(spec["containers"][0]["args"], json!(["--json"]));
         assert!(spec.get("nodeName").is_none());
     }
