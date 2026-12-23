@@ -325,11 +325,18 @@ impl std::fmt::Display for CostLookupError {
 /// did not answer, and says which; `Err(Discovery)` is that we could not tell.
 pub async fn fetch_costs(client: &kube::Client) -> Result<Option<ProviderCosts>, CostLookupError> {
     let api: Api<Service> = Api::all(client.clone());
-    let (services, _) = crate::list_cap::list_capped(&api, ListParams::default())
+    let (services, truncated) = crate::list_cap::list_capped(&api, ListParams::default())
         .await
         .map_err(|e| CostLookupError::Discovery(format!("Failed to list services: {e}")))?;
     let found = candidates(&services);
     if found.is_empty() {
+        // Services past the cap were never looked at, so one may be among them.
+        if truncated {
+            return Err(CostLookupError::Discovery(format!(
+                "only the first {} services were searched",
+                services.len()
+            )));
+        }
         return Ok(None);
     }
 
@@ -556,5 +563,26 @@ mod tests {
         ]});
         let c = parse_allocation(&b, Source::Kubecost, "x".into()).unwrap();
         assert!((c.namespaces[0].efficiency.unwrap() - (1.0 * 1.0 + 0.2 * 3.0) / 4.0).abs() < 1e-9);
+    }
+
+    fn service_page(services: Vec<Service>, more: Option<&str>) -> Value {
+        json!({"apiVersion": "v1", "kind": "ServiceList", "metadata": {"continue": more}, "items": services})
+    }
+
+    #[tokio::test]
+    async fn a_search_cut_short_without_a_match_is_unknown_not_none() {
+        let plain = || svc("default", "web", json!({}), &[80]);
+        let full = vec![service_page(
+            (0..crate::list_cap::APP_LIST_CAP).map(|_| plain()).collect(),
+            Some("more"),
+        )];
+        let (client, _) = crate::list_cap::test_support::mock_slow_pages(full, std::time::Duration::ZERO);
+        let err = fetch_costs(&client).await.expect_err("the rest was never looked at");
+        assert!(matches!(err, CostLookupError::Discovery(_)), "{err:?}");
+
+        // The whole list, without a match, is a real "none".
+        let whole = vec![service_page(vec![plain()], None)];
+        let (client, _) = crate::list_cap::test_support::mock_slow_pages(whole, std::time::Duration::ZERO);
+        assert_eq!(fetch_costs(&client).await, Ok(None));
     }
 }

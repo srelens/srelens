@@ -97,7 +97,8 @@ pub struct ClusterCompute {
     pub allocatable_mem_mib: i64,
     pub requested_cpu_m: i64,
     pub requested_mem_mib: i64,
-    /// Summed over the nodes that reported; `None` when none did.
+    /// Summed over the nodes; `None` unless every node reported, because a sum
+    /// over some of them would read as the rest being unused.
     pub usage_cpu_m: Option<i64>,
     pub usage_mem_mib: Option<i64>,
     /// What the nodes cost per hour.
@@ -107,7 +108,8 @@ pub struct ClusterCompute {
     pub requested_hourly: f64,
     /// The node or pod list hit the list limit, so these are partial.
     pub truncated: bool,
-    /// Why live usage is missing, when it is (metrics-server absent or slow).
+    /// Why the cluster's live usage is missing, when it is (metrics-server
+    /// absent or slow, or without a sample for some nodes).
     pub usage_note: Option<String>,
     /// Real spend from Kubecost or OpenCost, when one is installed and answered.
     pub provider: Option<crate::opencost::ProviderCosts>,
@@ -246,7 +248,10 @@ pub fn summarize(
             .then_with(|| a.namespace.cmp(&b.namespace))
     });
 
-    let reported: Vec<&NodeCompute> = node_rows.iter().filter(|n| n.usage_cpu_m.is_some()).collect();
+    let reported = node_rows.iter().filter(|n| n.usage_cpu_m.is_some()).count();
+    let all_reported = reported > 0 && reported == node_rows.len();
+    let usage_note = (reported > 0 && !all_reported)
+        .then(|| format!("metrics-server reported only {reported} of {} nodes", node_rows.len()));
     let requested_cpu_m: i64 = namespace_rows.iter().map(|n| n.requested_cpu_m).sum();
     let requested_mem_mib: i64 = namespace_rows.iter().map(|n| n.requested_mem_mib).sum();
 
@@ -257,12 +262,12 @@ pub fn summarize(
         allocatable_mem_mib: node_rows.iter().map(|n| n.allocatable_mem_mib).sum(),
         requested_cpu_m,
         requested_mem_mib,
-        usage_cpu_m: (!reported.is_empty()).then(|| reported.iter().filter_map(|n| n.usage_cpu_m).sum()),
-        usage_mem_mib: (!reported.is_empty()).then(|| reported.iter().filter_map(|n| n.usage_mem_mib).sum()),
+        usage_cpu_m: all_reported.then(|| node_rows.iter().filter_map(|n| n.usage_cpu_m).sum()),
+        usage_mem_mib: all_reported.then(|| node_rows.iter().filter_map(|n| n.usage_mem_mib).sum()),
         cluster_hourly: node_rows.iter().map(|n| n.hourly).sum(),
         requested_hourly: rates.hourly(requested_cpu_m, requested_mem_mib),
         truncated: false,
-        usage_note: None,
+        usage_note,
         provider: None,
         provider_note: None,
         discovery_note: None,
@@ -374,7 +379,9 @@ pub async fn fetch_compute(
     };
     let mut summary = summarize(&nodes, &pods, usage.as_deref(), rates);
     summary.truncated = nodes_cut || pods_cut;
-    summary.usage_note = usage_note;
+    if usage_note.is_some() {
+        summary.usage_note = usage_note;
+    }
     summary.provider = provider;
     summary.provider_note = provider_note;
     summary.discovery_note = discovery_note;
@@ -540,13 +547,25 @@ mod tests {
     }
 
     #[test]
-    fn live_usage_is_attached_by_node_and_summed_over_those_that_reported() {
+    fn live_usage_is_attached_by_node_and_summed_when_every_node_reported() {
+        let nodes = [node("a", "4", "16Gi", json!({})), node("b", "4", "16Gi", json!({}))];
+        let usage = [metric("a", 1500, 6000), metric("b", 500, 2000)];
+        let c = summarize(&nodes, &[], Some(&usage), R);
+        assert_eq!((c.nodes[0].usage_cpu_m, c.nodes[0].usage_mem_mib), (Some(1500), Some(6000)));
+        assert_eq!((c.usage_cpu_m, c.usage_mem_mib), (Some(2000), Some(8000)));
+        assert_eq!(c.usage_note, None);
+    }
+
+    #[test]
+    fn a_node_that_did_not_report_leaves_the_cluster_total_unknown_and_says_why() {
         let nodes = [node("a", "4", "16Gi", json!({})), node("b", "4", "16Gi", json!({}))];
         let usage = [metric("a", 1500, 6000)];
         let c = summarize(&nodes, &[], Some(&usage), R);
-        assert_eq!((c.nodes[0].usage_cpu_m, c.nodes[0].usage_mem_mib), (Some(1500), Some(6000)));
+        assert_eq!(c.nodes[0].usage_cpu_m, Some(1500), "what did report is kept");
         assert_eq!(c.nodes[1].usage_cpu_m, None, "b did not report, so it is unknown, not zero");
-        assert_eq!((c.usage_cpu_m, c.usage_mem_mib), (Some(1500), Some(6000)));
+        assert_eq!((c.usage_cpu_m, c.usage_mem_mib), (None, None), "a's usage is not the cluster's");
+        let note = c.usage_note.expect("says why");
+        assert!(note.contains("1 of 2 nodes"), "{note}");
     }
 
     #[test]
