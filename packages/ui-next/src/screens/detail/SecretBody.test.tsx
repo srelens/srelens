@@ -896,6 +896,21 @@ describe("an edited value behind the lock screen", () => {
     expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited-more`);
   });
 
+  it.each(["behind the second lock", "after the second unlock"])("says why a save failed %s, over what was typed between", async (when) => {
+    const { view, refuse } = await saving();
+    lock(view);
+    const again = mount();
+    await waitFor(() => expect(box()).not.toBeNull());
+    await userEvent.type(box()!, "-more");
+    lock(again);
+    if (when === "behind the second lock") await refuse();
+    mount();
+    await waitFor(() => expect(box()).not.toBeNull());
+    if (when === "after the second unlock") await refuse();
+    expect(await screen.findByText("Could not save token")).toBeTruthy();
+    expect(box()?.value).toBe(`${FIXTURE_VALUE}-edited-more`);
+  });
+
   it("still says why a save failed when the lock came after the answer", async () => {
     const { view, refuse } = await saving();
     await refuse();
