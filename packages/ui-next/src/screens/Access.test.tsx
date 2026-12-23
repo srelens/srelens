@@ -276,7 +276,7 @@ describe("Access", () => {
     core.subjectAccess.mockResolvedValue({
       access: access({
         grants: [], permissions: [],
-        unread: [{ kind: "ClusterRoleBinding", reason: "clusterrolebindings is forbidden" }],
+        unread: [{ kind: "ClusterRoleBinding", reason: "clusterrolebindings is forbidden", namespaces: [] }],
       }),
     });
     render(<Access route="/access" />);
@@ -307,7 +307,7 @@ describe("Access", () => {
   it("says when the subjects could not all be listed", async () => {
     core.rbacSubjects.mockResolvedValue({
       subjects: SUBJECTS,
-      unread: [{ kind: "ServiceAccount", reason: "serviceaccounts is forbidden" }],
+      unread: [{ kind: "ServiceAccount", reason: "serviceaccounts is forbidden", namespaces: [] }],
     });
     render(<Access route="/access" />);
     expect(await screen.findByText("Could not list ServiceAccounts, so some subjects are missing")).toBeDefined();
@@ -316,17 +316,17 @@ describe("Access", () => {
   });
 
   it("tells a kind that could not be listed from one no binding names", async () => {
-    core.rbacSubjects.mockResolvedValue({ subjects: [], unread: [{ kind: "RoleBinding", reason: "forbidden" }] });
+    core.rbacSubjects.mockResolvedValue({ subjects: [], unread: [{ kind: "RoleBinding", reason: "forbidden", namespaces: [] }] });
     const { unmount } = render(<Access route="/access" />);
     expect(await screen.findByText("No ServiceAccounts could be listed")).toBeDefined();
-    // Nothing to choose from, so nothing asks for a choice.
-    expect(screen.queryByRole("combobox", { name: "Subject" })).toBeNull();
+    // One can still be typed in, so the picker stays.
+    expect(screen.getByRole("combobox", { name: "Subject" }).textContent).toContain("Choose a ServiceAccount");
     unmount();
 
     core.rbacSubjects.mockResolvedValue({
       subjects: [SUBJECTS[0]],
       // Users are read from bindings alone, so this refusal hides none.
-      unread: [{ kind: "ServiceAccount", reason: "forbidden" }],
+      unread: [{ kind: "ServiceAccount", reason: "forbidden", namespaces: [] }],
     });
     render(<Access route="/access" />);
     await user.click(await screen.findByRole("radio", { name: "Users" }));
@@ -337,6 +337,76 @@ describe("Access", () => {
     core.rbacSubjects.mockResolvedValue({ error: "connection refused" });
     render(<Access route="/access" />);
     expect(await screen.findByText("Subjects could not be listed")).toBeDefined();
+  });
+
+  it("asks about a user that no binding names", async () => {
+    render(<Access route="/access" />);
+    await user.click(await screen.findByRole("radio", { name: "Users" }));
+    await user.click(screen.getByRole("combobox", { name: "Subject" }));
+    await user.keyboard("maria@example.com");
+    await user.click(await screen.findByRole("option", { name: "Use maria@example.com" }));
+    const maria = { kind: "User", name: "maria@example.com", namespace: null };
+    await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", maria, []));
+    expect(screen.getByRole("combobox", { name: "Subject" }).textContent).toContain("maria@example.com");
+  });
+
+  it("takes a ServiceAccount that is not listed as namespace/name, and nothing else", async () => {
+    core.rbacSubjects.mockResolvedValue({ subjects: [], unread: [{ kind: "ServiceAccount", reason: "forbidden", namespaces: [] }] });
+    render(<Access route="/access" />);
+    await user.click(await screen.findByRole("combobox", { name: "Subject" }));
+    expect(screen.getByPlaceholderText("Search, or type namespace/name")).toBeDefined();
+    await user.keyboard("web");
+    expect(screen.queryByRole("option")).toBeNull();
+    await user.keyboard("/runner");
+    await user.click(await screen.findByRole("option", { name: "Use web/runner" }));
+    const runner = { kind: "ServiceAccount", name: "runner", namespace: "web" };
+    await waitFor(() => expect(core.subjectAccess).toHaveBeenLastCalledWith("prod", runner, []));
+  });
+
+  // The tab's title and what the assistant is told both come from the route, so
+  // nothing here may move the page to another account.
+  it("stays on the ServiceAccount its route names, and offers the explorer for any other", async () => {
+    render(<Access route="/access/ci/builder" />);
+    await waitFor(() => expect(core.subjectAccess).toHaveBeenCalledExactlyOnceWith("prod", SUBJECTS[0], []));
+    expect(await screen.findByText("deployments")).toBeDefined();
+    expect(screen.getByText("ServiceAccount ci/builder")).toBeDefined();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(core.rbacSubjects).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Look up another account" }));
+    expect(tabs.openTab).toHaveBeenCalledExactlyOnceWith("/access", { clusterName: "prod" });
+  });
+
+  it("names the namespaces that could not be read, when the others were", async () => {
+    core.subjectAccess.mockResolvedValue({
+      access: access({
+        unread: [
+          { kind: "RoleBinding", reason: "forbidden", namespaces: ["prod"] },
+          { kind: "Role", reason: "forbidden", namespaces: ["a", "b", "c", "d", "e"] },
+          { kind: "ClusterRole", reason: "forbidden", namespaces: [] },
+        ],
+      }),
+    });
+    render(<Access route="/access/ci/builder" />);
+    expect(await screen.findByText(
+      "Could not list RoleBindings in prod; Roles in a, b, c and 2 more namespaces; ClusterRoles, so this answer is incomplete",
+    )).toBeDefined();
+  });
+
+  it("names the namespaces once for kinds refused in the same ones", async () => {
+    core.rbacSubjects.mockResolvedValue({
+      subjects: SUBJECTS,
+      unread: [
+        { kind: "ServiceAccount", reason: "forbidden", namespaces: ["prod", "web"] },
+        { kind: "RoleBinding", reason: "forbidden", namespaces: ["prod", "web"] },
+      ],
+    });
+    render(<Access route="/access" />);
+    const warning = "Could not list ServiceAccounts and RoleBindings in prod, web, so some subjects are missing";
+    expect(await screen.findByText(warning)).toBeDefined();
+    // Which subjects could be offered stops mattering once one is chosen.
+    await pick(/^ci\/builder/);
+    expect(screen.queryByText(warning)).toBeNull();
   });
 
   it("says this is RBAC only", async () => {
