@@ -521,7 +521,7 @@ where
     }
 }
 
-/// Where to read a namespaced kind that may not be listed across the cluster.
+/// Where to read a namespaced kind.
 struct Namespaces {
     /// The only namespace asked about, when there is one.
     only: Option<String>,
@@ -537,11 +537,8 @@ impl Namespaces {
         }
     }
 
-    /// Those to read, and why there may be others.
+    /// Those to read when the whole cluster may not be, and why there may be others.
     async fn to_read(&self, client: &kube::Client) -> (Vec<String>, Option<String>) {
-        if let Some(only) = &self.only {
-            return (vec![only.clone()], None);
-        }
         let all = self.all.get_or_init(|| async {
             let names = list(Api::<Namespace>::all(client.clone())).await;
             let names = names.map_err(|(reason, _)| reason)?.into_iter();
@@ -557,7 +554,8 @@ impl Namespaces {
     }
 }
 
-/// Every object of a namespaced kind. When RBAC refuses the list for the whole
+/// Every object of a namespaced kind, or those of the only namespace asked
+/// about. When RBAC refuses the list for the whole
 /// cluster, each namespace is asked instead: someone who runs a few namespaces
 /// may still read those.
 async fn list_namespaced<K>(client: kube::Client, namespaces: &Namespaces) -> Listed<K>
@@ -567,10 +565,14 @@ where
         + std::fmt::Debug
         + serde::de::DeserializeOwned,
 {
-    let refusal = match list(Api::all(client.clone())).await {
+    let api = match &namespaces.only {
+        Some(only) => Api::namespaced(client.clone(), only),
+        None => Api::all(client.clone()),
+    };
+    let refusal = match list(api).await {
         Ok(items) => return Listed { items, gap: None },
-        Err((reason, true)) => reason,
-        Err((reason, false)) => return Listed::failed(reason),
+        Err((reason, true)) if namespaces.only.is_none() => reason,
+        Err((reason, _)) => return Listed::failed(reason),
     };
     let (names, others) = namespaces.to_read(&client).await;
     // One limit for all of them, or a slow cluster with many namespaces would
@@ -1915,6 +1917,34 @@ mod tests {
         let out = (who_can_capability(cache).handler)(input).await.unwrap();
         assert_eq!(granted_in(&out), ["ci: found"]);
         assert_eq!(out["unread"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn who_can_in_one_namespace_never_lists_the_whole_cluster() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let cache = cluster(move |path| {
+            log.lock().unwrap().push(path.to_string());
+            Ok(json!([]))
+        })
+        .await;
+        cache.preload_discovery("prod", pods_only()).await;
+        let input = json!({
+            "context": "prod", "verb": "get", "resource": "pods", "namespace": "ci",
+        });
+        (who_can_capability(cache).handler)(input).await.unwrap();
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        let rbac = "/apis/rbac.authorization.k8s.io/v1";
+        assert_eq!(
+            asked,
+            [
+                format!("{rbac}/clusterrolebindings"),
+                format!("{rbac}/clusterroles"),
+                format!("{rbac}/namespaces/ci/rolebindings"),
+                format!("{rbac}/namespaces/ci/roles"),
+            ]
+        );
     }
 
     #[tokio::test]
