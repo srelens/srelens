@@ -182,6 +182,13 @@ describe("WhoCan", () => {
             matched: [{ kind: "ServiceAccount", name: "node-controller", namespace: "kube-system" }],
           },
           { ...wide, name: "system:kube-scheduler", roleName: "system:kube-scheduler", matched: [{ kind: "User", name: "system:kube-scheduler", namespace: null }] },
+          // Dressed as Kubernetes' own: a role nobody ships, and a binding of the wrong kind.
+          { ...wide, name: "system:custom-admin", roleName: "system:custom-admin", matched: [{ kind: "User", name: "system:kube-proxy", namespace: null }] },
+          {
+            ...wide, kind: "RoleBinding", namespace: "ci", name: "system:controller:cronjob-controller", roleName: "system:controller:cronjob-controller",
+            matched: [{ kind: "ServiceAccount", name: "cronjob-controller", namespace: "kube-system" }],
+          },
+          { ...wide, name: "system:volume-scheduler", roleName: "system:volume-scheduler", matched: [{ kind: "User", name: "system:kube-scheduler", namespace: null }] },
           // Not Kubernetes' own, for all that it lives beside them.
           { ...wide, name: "backup", roleName: "backup", matched: [{ kind: "ServiceAccount", name: "backup", namespace: "kube-system" }] },
         ],
@@ -191,8 +198,9 @@ describe("WhoCan", () => {
     await screen.findByText("Kubernetes' own components");
     const text = document.querySelector("tbody")!.textContent!;
     const order = [
-      "mallory", "system:anonymous", "system:unauthenticated", "kube-system/node-controller", "kube-system/backup",
-      "Kubernetes' own components", "kube-system/job-controller", "system:kube-scheduler",
+      "mallory", "system:anonymous", "system:unauthenticated", "kube-system/node-controller",
+      "system:kube-proxy", "kube-system/cronjob-controller", "kube-system/backup",
+      "Kubernetes' own components", "kube-system/job-controller", "system:kube-scheduler", "system:volume-scheduler",
     ];
     expect([...order].sort((a, b) => text.indexOf(a) - text.indexOf(b))).toEqual(order);
   });
@@ -230,5 +238,11 @@ describe("WhoCan", () => {
     await ask(/^delete$/, /^pods$/);
     expect(await screen.findByText("ci/builder")).toBeDefined();
     expect(screen.queryByRole("combobox", { name: "Namespace" })).toBeNull();
+    // Said, and not for good: the read may only have timed out.
+    expect(screen.getByText("Could not list namespaces, so this covers every one")).toBeDefined();
+    core.listNamespaces.mockResolvedValue({ namespaces: ["ci"] });
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("combobox", { name: "Namespace" })).toBeDefined();
+    expect(screen.queryByText(/Could not list namespaces/)).toBeNull();
   });
 });

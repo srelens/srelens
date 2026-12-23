@@ -71,8 +71,11 @@ export function WhoCan({ cluster, children }: { cluster: string; children: React
   const [chosen, setChosen] = useState("");
   const [namespace, setNamespace] = useState("");
   const kinds = useResource(() => listApiKinds(cluster), [cluster]);
-  // Refused, there is nothing to narrow by, and the answer covers every one.
-  const namespaces = useResource(async () => (await listNamespaces(cluster)).namespaces ?? [], [cluster]);
+  const namespaces = useResource(async () => {
+    const out = await listNamespaces(cluster);
+    if (!out.namespaces) throw new Error(out.error);
+    return out.namespaces;
+  }, [cluster]);
   const resources = useMemo(() => resourcesOf(kinds.data ?? []), [kinds.data]);
   const resource = resources.get(chosen);
   // A RoleBinding may refer to a ClusterRole, so `bind` can be allowed in one namespace.
@@ -118,6 +121,14 @@ export function WhoCan({ cluster, children }: { cluster: string; children: React
       <p className="rule-b shrink-0 px-3 py-2 text-[0.8125rem] text-muted">
         Who RBAC allows. A cloud IAM, a webhook or another authorizer can allow more. The cluster does not know who is in a group.
       </p>
+      {inNamespace && namespaces.status === "error" && (
+        <FailureAlert
+          title="Could not list namespaces, so this covers every one"
+          error={namespaces.error}
+          onRetry={namespaces.reload}
+          className="mx-3 my-2"
+        />
+      )}
       {kinds.status === "loading" ? (
         <LoadingState label="Listing resources" className="flex-1" />
       ) : kinds.status === "error" ? (
@@ -213,12 +224,20 @@ function Allowed({ cluster, answer, onRetry }: { cluster: string; answer: WhoCan
  * is anyone at all) stay with the rest.
  */
 const isBuiltIn = ({ subject, grant }: Row) =>
-  grant.roleName === grant.name
+  grant.kind === "ClusterRoleBinding"
+  && grant.roleKind === "ClusterRole"
+  && grant.roleName === grant.name
   && (subject.kind === "ServiceAccount"
     ? subject.namespace === "kube-system" && grant.name === `system:controller:${subject.name}`
-    : subject.kind === "User" && COMPONENT_USERS.includes(subject.name) && grant.name.startsWith("system:"));
+    : subject.kind === "User" && COMPONENT_BINDINGS.get(grant.name) === subject.name);
 
-const COMPONENT_USERS = ["system:kube-controller-manager", "system:kube-scheduler", "system:kube-proxy"];
+/** The user each of Kubernetes' own bindings names, by binding. */
+const COMPONENT_BINDINGS = new Map([
+  ["system:kube-controller-manager", "system:kube-controller-manager"],
+  ["system:kube-scheduler", "system:kube-scheduler"],
+  ["system:volume-scheduler", "system:kube-scheduler"],
+  ["system:node-proxier", "system:kube-proxy"],
+]);
 
 const subjectKey = (s: SubjectRef) => JSON.stringify([s.kind, s.namespace, s.name]);
 
