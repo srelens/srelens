@@ -369,12 +369,16 @@ fn excerpt(text: &str) -> String {
     }
 }
 
+/// The clock keeps two srelens processes apart, the counter two scans that this
+/// one starts together.
 fn unique_name() -> String {
-    let secs = std::time::SystemTime::now()
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("kube-bench-{secs:x}")
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("kube-bench-{nanos:x}-{seq:x}")
 }
 
 /// Why a pod that never finished is stuck, from its container states.
@@ -757,8 +761,9 @@ mod tests {
     }
 
     #[test]
-    fn names_are_unique_per_second_and_valid() {
+    fn names_are_unique_and_valid() {
         let n = unique_name();
+        assert_ne!(n, unique_name(), "two scans started together are two Jobs");
         assert!(n.starts_with("kube-bench-") && n.len() <= 63);
         assert!(n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
     }
