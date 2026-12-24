@@ -1418,6 +1418,22 @@ data:
       });
     });
 
+    it("offers no Download for a custom resource whose kind is Secret, and reads no Secret for it", async () => {
+      listCrds.mockResolvedValue({
+        crds: [{ name: "secrets.acme.io", group: "acme.io", version: "v1", kind: "Secret", plural: "secrets", namespaced: true }],
+      });
+      getObject.mockResolvedValue({
+        object: { kind: "Secret", apiVersion: "acme.io/v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" } },
+      });
+      getSecret.mockClear();
+      render(<ResourceDetailView context="ctx" kind="Secret" group="acme.io" namespace="default" name="web-tls" />);
+      await waitFor(() => expect(getObject).toHaveBeenCalled());
+      await screen.findByRole("button", { name: /^Edit/ });
+      expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+      // The core Secret of the same name is another object, with its own key.
+      expect(getSecret).not.toHaveBeenCalled();
+    });
+
     it("gives a CRD named like a built-in the custom pane, and reads its YAML in its own group", async () => {
       const deployments: CrdRef = {
         ...WIDGET_CRD,

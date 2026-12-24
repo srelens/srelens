@@ -215,6 +215,22 @@ describe("ResourceTabView — the full tab the design draws", () => {
     expect(await screen.findByRole("button", { name: "Download" })).toBeDefined();
   });
 
+  it("offers no Download for a custom resource whose kind is Secret, and reads no Secret for it", async () => {
+    listCrds.mockResolvedValue({
+      crds: [{ name: "secrets.acme.io", group: "acme.io", version: "v1", kind: "Secret", plural: "secrets", namespaced: true }],
+    });
+    getObject.mockResolvedValue({
+      object: { kind: "Secret", apiVersion: "acme.io/v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" } },
+    });
+    getSecret.mockClear();
+    render_(<ResourceTabView context="prod-eu" kind="Secret" group="acme.io" namespace="default" name="web-tls" />);
+    await waitFor(() => expect(getObject).toHaveBeenCalled());
+    await screen.findByRole("button", { name: /^Edit/ });
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+    // The core Secret of the same name is another object, with its own key.
+    expect(getSecret).not.toHaveBeenCalled();
+  });
+
   describe("a Secret's other surfaces follow its newest read (#1128)", () => {
     const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${btoa(body)}\n-----END CERTIFICATE-----\n`;
     const tabTo = (name: string) => userEvent.click(screen.getByRole("tab", { name }));

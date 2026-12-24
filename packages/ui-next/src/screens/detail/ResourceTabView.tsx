@@ -145,7 +145,7 @@ export function ResourceTabView({ context, kind, group, namespace, name }: Resou
     tiles,
     <>
       {/* A TLS Secret's file formats (#1128): nothing for any other kind. */}
-      {object.kind === "Secret" && <SecretDownloadMenu object={object} context={context} />}
+      {subject.isSecret && <SecretDownloadMenu object={object} context={context} />}
       <DetailActions
         host="tab"
         context={context}
