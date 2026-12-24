@@ -9779,6 +9779,13 @@ impl App {
             return;
         }
 
+        // Nor under the notification history or the help, which take every key
+        // too. Their text can still be dragged over to copy it.
+        if self.show_notifications || self.show_help {
+            self.drag_to_copy(mouse);
+            return;
+        }
+
         // 0. Check if clicking on Close Port Forward button in status bar
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             let clicked_close_pf = {
@@ -10214,44 +10221,50 @@ impl App {
             self.active_view,
             ActiveView::Assistant | ActiveView::Yaml(_)
         ) {
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    self.screen_selection =
-                        Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
-                    self.screen_selecting = true;
-                    self.screen_selection_text.borrow_mut().clear();
-                }
-                MouseEventKind::Drag(MouseButton::Left) => {
-                    if self.screen_selecting {
-                        if let Some(sel) = &mut self.screen_selection {
-                            sel.1 = (mouse.column, mouse.row);
-                        }
-                    }
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    if self.screen_selecting {
-                        self.screen_selecting = false;
-                        match self.screen_selection {
-                            Some((anchor, cursor)) if anchor != cursor => {
-                                let text = self.screen_selection_text.borrow().clone();
-                                if text.trim().is_empty() {
-                                    self.screen_selection = None;
-                                } else {
-                                    tokio::spawn(async move {
-                                        let _ = copy_to_clipboard(&text);
-                                    });
-                                    self.set_toast(
-                                        "✓ Copied selection to clipboard".to_string(),
-                                        Theme::status_ok(),
-                                    );
-                                }
-                            }
-                            _ => self.screen_selection = None,
-                        }
-                    }
-                }
-                _ => {}
+            self.drag_to_copy(mouse);
+        }
+    }
+
+    /// Select what is on screen with a left drag, and copy it on release.
+    fn drag_to_copy(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.screen_selection =
+                    Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
+                self.screen_selecting = true;
+                self.screen_selection_text.borrow_mut().clear();
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.screen_selecting {
+                    if let Some(sel) = &mut self.screen_selection {
+                        sel.1 = (mouse.column, mouse.row);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.screen_selecting {
+                    self.screen_selecting = false;
+                    match self.screen_selection {
+                        Some((anchor, cursor)) if anchor != cursor => {
+                            let text = self.screen_selection_text.borrow().clone();
+                            if text.trim().is_empty() {
+                                self.screen_selection = None;
+                            } else {
+                                tokio::spawn(async move {
+                                    let _ = copy_to_clipboard(&text);
+                                });
+                                self.set_toast(
+                                    "✓ Copied selection to clipboard".to_string(),
+                                    Theme::status_ok(),
+                                );
+                            }
+                        }
+                        _ => self.screen_selection = None,
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
