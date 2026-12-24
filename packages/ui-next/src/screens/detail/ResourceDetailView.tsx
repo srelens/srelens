@@ -208,7 +208,7 @@ export function ResourceDetailView({ context, kind, group, namespace, name, peek
       toolbar={
         <>
           {/* A TLS Secret's file formats (#1128): nothing for any other kind. */}
-          {object.kind === "Secret" && <SecretDownloadMenu object={object} context={context} />}
+          {subject.isSecret && <SecretDownloadMenu object={object} context={context} />}
           <DetailActions
             context={context}
             kind={kind}
