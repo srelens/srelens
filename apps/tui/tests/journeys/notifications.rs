@@ -3,9 +3,10 @@
 //! D1 input disorder, D3 late arrivals, D4 boundaries, D5 re-entry, D6
 //! truthfulness and D7 narrow screens apply. D2 (ambiguity) does not: there is
 //! one command with fixed aliases and no names to collide.
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
 use serde_json::{json, Value};
 use srectl::app::ActiveView;
+use srectl::commands::ResourceKind;
 use srectl::notifications::Level;
 use srectl::theme::Theme;
 use srectl::views::cost_view::CostViewState;
@@ -87,6 +88,82 @@ async fn journey_the_wheel_scrolls_the_history_and_not_the_view_behind_it() {
             ActiveView::Cost(cost) => assert_eq!(cost.scroll, 0, "the hidden dashboard stays put"),
             _ => panic!("the view behind the history changed"),
         }
+    }
+}
+
+/// D1, D5: a person clicks on an alert, or on the help, over a pod list. The pod
+/// picked underneath stays picked, dragging still copies the text on screen,
+/// and the list takes clicks again once the overlay is closed.
+#[tokio::test]
+async fn journey_a_click_on_an_overlay_does_not_reach_the_list_behind_it() {
+    let _settings = common::env::isolate_settings();
+    for (overlay, words) in [("notifications", "failure 2"), ("help", "GPU nodes list")] {
+        let (mut app, _rx) = common::app().await;
+        let mut table = srectl::views::ResourceTableState::new(ResourceKind::Pods);
+        table.set_items(
+            (0..20)
+                .map(|i| pod(&format!("web-{i}"), "Running"))
+                .collect(),
+            "",
+        );
+        table.is_loading = false;
+        app.active_view = ActiveView::Table(table);
+        for i in 0..8 {
+            app.notifications
+                .push(Level::Error, "x", format!("failure {i}"));
+        }
+        let selected = |app: &srectl::app::App| match &app.active_view {
+            ActiveView::Table(t) => (t.selected_idx, t.last_viewport_rect.get()),
+            _ => panic!("the list is gone"),
+        };
+        common::render_app(&mut app, 120, 40);
+        let (before, list) = selected(&app);
+
+        run_command(&mut app, overlay).await;
+        assert!(app.show_notifications || app.show_help, "{overlay} opened");
+        let screen = common::render_app(&mut app, 120, 40);
+        let (y, line) = screen
+            .lines()
+            .enumerate()
+            .skip(list.y as usize + 3)
+            .find(|(_, line)| line.contains(words))
+            .unwrap_or_else(|| panic!("{overlay}: no {words:?} in\n{screen}"));
+        let x = line[..line.find(words).unwrap()].chars().count() as u16;
+        let (y, end) = (y as u16, x + words.len() as u16 - 1);
+        let row = (y - list.y - 2) as usize;
+        assert!(row < 20, "{overlay}: a pod is behind the words");
+        app.handle_mouse(common::click(x, y)).await;
+        assert_eq!(
+            selected(&app).0,
+            before,
+            "{overlay}: the hidden list stays put"
+        );
+        app.handle_mouse(common::mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            end,
+            y,
+        ))
+        .await;
+        common::render_app(&mut app, 120, 40);
+        assert_eq!(app.screen_selection_text.borrow().as_str(), words);
+        app.handle_mouse(common::mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            end,
+            y,
+        ))
+        .await;
+        assert!(!app.screen_selecting, "{overlay}: the drag is over");
+        let (toast, _, _) = app.toast.clone().expect("a toast");
+        assert_eq!(toast, "✓ Copied selection to clipboard", "{overlay}");
+
+        press(&mut app, key(KeyCode::Esc)).await;
+        assert!(!app.show_notifications && !app.show_help);
+        app.handle_mouse(common::click(x, y)).await;
+        assert_eq!(
+            selected(&app).0,
+            row,
+            "{overlay}: closed, so the list is clickable"
+        );
     }
 }
 
