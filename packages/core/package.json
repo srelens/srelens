@@ -21,6 +21,8 @@
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-process": "^2.3.1",
     "ajv": "8.20.0",
+    "asn1js": "^3.0.10",
+    "pkijs": "^3.4.3",
     "reflect-metadata": "^0.2.2",
     "yaml": "^2.9.0"
   },
@@ -33,7 +35,7 @@
     "react": "19.2.7",
     "react-dom": "19.2.7",
     "typescript": "^7.0.2",
-    "vite": "^6.4.5",
+    "vite": "^6.4.6",
     "vitest": "^4.1.12"
   },
   "peerDependencies": {

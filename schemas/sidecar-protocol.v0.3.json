@@ -207,7 +207,7 @@
       "type": "object"
     },
     "HostConnectResult": {
-      "description": "The answer to `host/connect`: the pod the tunnel reaches (a service's resolves to one of its ready pods).",
+      "description": "The answer to `host/connect`: the pod the tunnel reaches (a service's resolves to one of its running pods, ready or not).",
       "properties": {
         "pod": {
           "type": "string"

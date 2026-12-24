@@ -214,7 +214,7 @@ fn an_update_keeps_only_the_settings_the_new_version_accepts() {
     // Rolling back reconciles against the restored version the same way.
     let restored = configure(
         &path,
-        json!({"action":"rollback","id":ID,"revision":revision,"grants":["k8s.listCustomResource"]}),
+        json!({"action":"rollback","id":ID,"revision":revision,"grants":["k8s.listCustomResource"],"downgradeFrom":"2.0.0"}),
     )
     .unwrap();
     assert_eq!(
@@ -338,6 +338,7 @@ fn try_refresh_app(
             manifest: value.to_string(),
             grants,
             reviewed_revision: None,
+            downgrade_from: None,
         },
     )?;
     Ok((core, state.plugins[0].revision))

@@ -14,6 +14,7 @@ import { saveOrDownload } from "../lib/saveOrDownload";
 import { ExtensionClusters } from "./ExtensionClusters";
 import { ExtensionNetwork } from "./ExtensionNetwork";
 import { ExtensionBindings } from "./ExtensionBindings";
+import { DowngradeWarning } from "./DowngradeWarning";
 import { describeGrant, installedOn, origin } from "./detailsText";
 import { networkReach, networkRequests, reachText } from "./networkText";
 import { ExtensionInspector } from "./ExtensionInspector";
@@ -57,6 +58,12 @@ export function ExtensionDetails({
   const [tab, setTab] = useState<DetailsTab>("overview");
   const [resetting, setResetting] = useState(false);
   const [rollback, setRollback] = useState<ExtensionPreviousVersion | null>(null);
+  /** Whether the reader accepted going back to an older version (#563), for the rollback reviewed now. */
+  const [downgradeAccepted, setDowngradeAccepted] = useState(false);
+  const reviewRollback = (version: ExtensionPreviousVersion | null) => {
+    setRollback(version);
+    setDowngradeAccepted(false);
+  };
   const { manifest } = plugin;
 
   // The web host keeps no app secrets yet (#522): an app there has none for a reset to
@@ -200,7 +207,7 @@ export function ExtensionDetails({
                   <span>
                     {version.manifest.version} · {origin(version)} · installed {installedOn(version.installedAt)}
                   </span>
-                  <Button variant="secondary" size="xs" disabled={busy} onClick={() => setRollback(version)}>
+                  <Button variant="secondary" size="xs" disabled={busy} onClick={() => reviewRollback(version)}>
                     Roll back to {version.manifest.version}
                   </Button>
                 </li>
@@ -225,22 +232,27 @@ export function ExtensionDetails({
                 Settings are kept, and the versions after it are discarded.
               </p>
               {changesRequests && <ExtensionBindings manifest={rollback.manifest} permissions={[NETWORK_HTTP]} />}
+              {rollback.downgradeFrom !== undefined && (
+                <DowngradeWarning version={rollback.manifest.version} from={rollback.downgradeFrom}
+                  accepted={downgradeAccepted} disabled={busy} onAccept={setDowngradeAccepted} />
+              )}
               <Button
-                disabled={busy}
+                disabled={busy || (rollback.downgradeFrom !== undefined && !downgradeAccepted)}
                 onClick={() =>
                   void change({
                     action: "rollback",
                     id: manifest.id,
                     revision: rollback.revision,
                     grants: requested,
+                    ...(rollback.downgradeFrom === undefined ? {} : { downgradeFrom: rollback.downgradeFrom }),
                   }).then((done) => {
-                    if (done) setRollback(null);
+                    if (done) reviewRollback(null);
                   })
                 }
               >
                 {changesGrants ? "Roll back and grant permissions" : "Roll back"}
               </Button>
-              <Button variant="secondary" onClick={() => setRollback(null)}>
+              <Button variant="secondary" onClick={() => reviewRollback(null)}>
                 Cancel
               </Button>
             </section>

@@ -59,7 +59,7 @@
     "shadcn": "^4.22.1",
     "tailwindcss": "^4.3.1",
     "typescript": "^7.0.2",
-    "vite": "^6.4.5",
+    "vite": "^6.4.6",
     "vitest": "^4.1.12"
   }
 }

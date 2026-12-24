@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { invokeMock, listenMock, relaunchMock, getVersionMock, onCloseRequestedMock, windowDestroyMock, windowCloseMock } = vi.hoisted(() => ({
+const { invokeMock, emitMock, listenMock, relaunchMock, getVersionMock, onCloseRequestedMock, windowDestroyMock, windowCloseMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
+  emitMock: vi.fn(),
   listenMock: vi.fn(),
   relaunchMock: vi.fn(),
   getVersionMock: vi.fn(),
@@ -10,7 +11,7 @@ const { invokeMock, listenMock, relaunchMock, getVersionMock, onCloseRequestedMo
   windowCloseMock: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
+vi.mock("@tauri-apps/api/event", () => ({ emit: emitMock, listen: listenMock }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: getVersionMock }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: relaunchMock }));
 vi.mock("@tauri-apps/api/window", () => ({
@@ -22,11 +23,12 @@ vi.mock("@tauri-apps/api/window", () => ({
   }),
 }));
 
-import { invokeCapability, invokeCommand, on, relaunchApp, appVersion, onWindowCloseRequested, currentWindowLabel, closeCurrentWindow, setWindowBlur } from "./tauriTransport";
-import { currentWindowLabel as webWindowLabel, closeCurrentWindow as webCloseCurrentWindow, setWindowBlur as webSetWindowBlur } from "./webTransport";
+import { broadcast, invokeCapability, invokeCommand, on, relaunchApp, appVersion, onWindowCloseRequested, currentWindowLabel, closeCurrentWindow, setWindowBlur } from "./tauriTransport";
+import { broadcast as webBroadcast, currentWindowLabel as webWindowLabel, closeCurrentWindow as webCloseCurrentWindow, setWindowBlur as webSetWindowBlur } from "./webTransport";
 
 beforeEach(() => {
   invokeMock.mockReset();
+  emitMock.mockReset();
   listenMock.mockReset();
   relaunchMock.mockReset();
   getVersionMock.mockReset();
@@ -71,6 +73,19 @@ async function closeInterceptor(
   expect(closeHandler).toBeDefined();
   return (event = { preventDefault: vi.fn() }) => closeHandler!(event);
 }
+
+describe("broadcast", () => {
+  it("sends the event to every window of the app", async () => {
+    emitMock.mockResolvedValue(undefined);
+    await broadcast("workspace-activity");
+    expect(emitMock).toHaveBeenCalledWith("workspace-activity");
+  });
+
+  it("sends nothing on the web, where a page has no other windows", async () => {
+    await webBroadcast("workspace-activity");
+    expect(emitMock).not.toHaveBeenCalled();
+  });
+});
 
 describe("transport", () => {
   it("invokeCapability forwards id+input to the tauri command", async () => {

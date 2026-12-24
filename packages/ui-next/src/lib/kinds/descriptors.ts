@@ -292,7 +292,7 @@ const TYPED: Partial<Record<ResourceKind, KindDescriptor<ListRow>>> = {
     columns: serviceAccountColumns as Column<ListRow>[],
     source: "watch",
     scope: "namespaced",
-    actions: {},
+    actions: { access: true },
   },
   roles: {
     k8sKind: "Role",

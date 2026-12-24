@@ -7,11 +7,11 @@ Everything this server exposes over MCP, generated from the live registry so it 
 
 ## Tools
 
-140 tools, grouped by area and then by how a call is gated. Argument schemas are not reproduced here — call `tools/list` for those, which cannot go stale.
+145 tools, grouped by area and then by how a call is gated. Argument schemas are not reproduced here — call `tools/list` for those, which cannot go stale.
 
 **Impact** is how much a successful call disturbs — `low`, `medium` or `high` — and is a different question from the section heading, which is how the call is gated. A capability that accepts several named operations carries the highest level any of them reaches; the per-operation level travels with the resource.
 
-### Kubernetes — read-only (66)
+### Kubernetes — read-only (70)
 
 | Tool | Impact | Summary |
 | --- | --- | --- |
@@ -19,6 +19,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.canI` | low | check whether the current user can perform actions (SelfSubjectAccessReview, batched) |
 | `k8s.clusterFacts` | low | report a cluster's provider, region and metrics-server availability |
 | `k8s.clusterInfo` | low | connect to a kube context and report server version and reachability |
+| `k8s.costOverview` | low | compute capacity, what pods request, idle compute and an estimated cost for a cluster, plus real per-namespace spend when Kubecost or OpenCost is installed |
 | `k8s.countResources` | low | how many objects of each kind there are, counted without listing them: one metadata-only request per kind (and per namespace) asking for a single object, plus the API server's remainingItemCount. Omit `namespaces` to count all namespaces; cluster-scoped kinds ignore it. For a custom resource pass `group`, `version`, `plural` and `namespaced` as well as `kind`. A kind that could not be counted (refused, timed out, or the server did not say) has `count: null` and an `error`, never 0. |
 | `k8s.diffManifest` | low | diff a manifest against the cluster via server dry-run apply (per document) |
 | `k8s.getCustomResource` | low | Inspect one custom resource and its events |
@@ -73,12 +74,15 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.prometheusDiscover` | low | find a Prometheus-compatible query API running in the cluster |
 | `k8s.prometheusQuery` | low | run a PromQL instant query against an in-cluster Prometheus |
 | `k8s.queryPodEndpoint` | low | Query an HTTP endpoint (such as /metrics, /healthz, or custom app endpoints) inside any running pod via an on-demand API port-forward tunnel. Automatically resolves pod by selector or name, auto-detects metric/service ports, and supports line filtering. |
+| `k8s.rbacSubjects` | low | list every ServiceAccount, and every User and Group that an RBAC binding names |
 | `k8s.resourceTree` | low | fetch relationship lineage tree (ancestors via ownerReferences and dependents) for any resource |
 | `k8s.serviceHealthProbe` | low | evaluates service port mapping, targetPort alignment with containerPorts, and EndpointSlice readiness |
+| `k8s.subjectAccess` | low | show what RBAC grants a ServiceAccount, User or Group across the cluster, and which bindings grant it |
 | `k8s.synthesizeClusterKubeconfig` | low | synthesize a one-context kubeconfig from Add-cluster form fields |
 | `k8s.testClusterConnection` | low | probe a kubeconfig context's server reachability (no exec plugins run) |
 | `k8s.topologyGraph` | low | graph the ingresses, services, workloads and dependencies of one or more namespaces |
 | `k8s.validateManifest` | low | validate a resource manifest against the API server (dry-run, strict) |
+| `k8s.whoCan` | low | list the ServiceAccounts, Users and Groups that RBAC allows a verb on a resource, and which bindings allow it |
 | `k8s.whyNotReady` | low | assembles structured root-cause evidence for unready or crashing pods (container states, exit codes, failing probes, warning events, and capped log tail) |
 | `k8s.whyPending` | low | diagnoses why a pod is stuck pending by evaluating scheduler node rejection counts, pod resource requests, unbound PVCs, and scheduling events |
 
@@ -94,7 +98,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.podConnections` | medium | read the established TCP connections of pods, from their own /proc/net/tcp |
 | `k8s.topologyProbe` | medium | the topology graph, plus each pod's open connections read over pods/exec (one exec per pod) |
 
-### Kubernetes — needs confirmation (14)
+### Kubernetes — needs confirmation (15)
 
 | Tool | Impact | Summary |
 | --- | --- | --- |
@@ -108,6 +112,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.requestRolloutRestart` | high | Request a rolling restart of the reviewed built-in workload; requires confirmation |
 | `k8s.rolloutRestart` | medium | trigger a rolling restart of a workload |
 | `k8s.rolloutUndo` | medium | roll a Deployment back to an earlier revision (kubectl rollout undo --to-revision) |
+| `k8s.runKubeBench` | high | run the CIS Kubernetes Benchmark (kube-bench) on a node as a one-off Job, wait for it, and return the failed and manual-review checks with their remediation |
 | `k8s.scale` | medium | set the replica count of a workload (Deployment/StatefulSet/ReplicaSet) |
 | `k8s.setFields` | medium | Set fixed spec fields on the reviewed resource, as an app's action declares them; requires confirmation |
 | `k8s.setStatusCondition` | medium | Write one status condition on the reviewed resource through the status subresource, as an app's action declares it; requires confirmation |
@@ -229,9 +234,10 @@ A tool's schema and its gate are the host's, never the app's. A reader takes `co
 | declared action | `k8s.requestRolloutRestart` | needs confirmation | high |
 | declared action | `k8s.requestCordonNode` | needs confirmation | medium |
 | sidecar operation, of an app that declares no action | its app's readers, through the broker | read-only | low |
+| sidecar operation, of an app that declares no action and binds `k8s.connectPod` | its app's readers, through the broker, and tunnels to the pods it is scoped to | needs confirmation | high |
 | sidecar operation, of an app that declares actions | its app's readers and declared actions, through the broker | needs confirmation | at least medium, and at least its highest action's |
 
-An executable app's sidecar reaches the host only through the broker ([#573](https://github.com/srelens/srelens/issues/573)): what its app's readers read, and its app's declared actions. So an operation of an app that declares none is not gated: it can change nothing outside its sandbox. One of an app that declares actions is gated as the strongest of them, and each write the sidecar then asks for is put to a person again, naming the app; where nobody can be asked, headless, it is refused. Either way an operation's arguments are the app's own vocabulary, so the audit log redacts them whole.
+An executable app's sidecar reaches the host only through the broker ([#573](https://github.com/srelens/srelens/issues/573)): what its app's readers read, and its app's declared actions. So an operation of an app that declares none is not gated, and it changes nothing outside its sandbox unless the app binds `k8s.connectPod`: a sidecar that connects to a pod can send it anything, so the app's operations are not read-only, are high impact, and an agent's call to one is confirmed per call; where nobody can be asked, headless, it is refused unless the process was started with `--mcp-allow-destructive` and the call says `_confirm`. The app's own pages run them without a prompt, on the grant given at install, and what the sidecar sends is never confirmed byte by byte. One of an app that declares actions, and binds it too, is never below high. One of an app that declares actions is gated as the strongest of them, and each write the sidecar then asks for is put to a person again, naming the app; where nobody can be asked, headless, it is refused. Either way an operation's arguments are the app's own vocabulary, so the audit log redacts them whole.
 
 ## Prompts
 

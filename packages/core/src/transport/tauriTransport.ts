@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -169,6 +169,11 @@ export async function subscribe(
     release();
     throw e;
   }
+}
+
+/** Send an event to every window of the app, this one included. */
+export async function broadcast(channel: string): Promise<void> {
+  await emit(channel);
 }
 
 /** Restart the app (used after an update is installed). */

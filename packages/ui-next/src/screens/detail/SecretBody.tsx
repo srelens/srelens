@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   absoluteTimestamp,
+  buildPkcs12,
   certificateHealth,
   certificateRows,
   decodeBase64,
@@ -10,12 +11,17 @@ import {
   getSecret,
   plural,
   str,
+  updateConfigData,
   type CertificateRow,
   type DockerRegistryRow,
   type K8sObject,
 } from "@srelens/core";
-import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Table, type Column } from "@srelens/ui-kit";
+import { Button, CopyButton, EmptyState, KV, LoadingState, StatusPill, Popover, Table, TextArea, TextInput, type Column } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
+import { Icons } from "../../lib/icons";
+import { useProtectedConfirm } from "../../lib/protectedConfirm";
+import { useLockState } from "../../lib/tabState";
+import { saveOrDownload } from "../../lib/saveOrDownload";
 import { Section } from "./Section";
 import { AnnotationLines, StringList } from "./sections";
 
@@ -122,33 +128,166 @@ const CERTIFICATE_COLUMNS: Column<CertificateRow>[] = [
  * rather than removed: the affordance is what says the value EXISTS and is
  * merely out of reach, and the label beside it says why.
  */
-function SecretEntry({ name, value, state }: { name: string; value: string; state: SecretDataState }) {
-  const [revealed, setRevealed] = useState(false);
+function SecretEntry({
+  id,
+  name,
+  value,
+  state,
+  save,
+  cluster,
+}: {
+  /** The Secret and the key, as one string: what a kept draft belongs to. */
+  id: string;
+  name: string;
+  value: string;
+  state: SecretDataState;
+  save?: SaveValue;
+  /** The cluster a save writes to; a protected one asks for its name first (#101). */
+  cluster: string;
+}) {
+  // The draft while editing; `null` when not. Edited in place, over the
+  // revealed value, and only there: Hide drops the draft with the value, and so
+  // does closing the pane. A lock does not. `from` is the value it was started
+  // over, because the values are read again after the unlock.
+  const [draft, setDraft] = useLockState<Draft | null>(`secret ${id}`, () => null);
+  const [revealed, setRevealed] = useState(draft !== null);
+  const [busy, setBusy] = useState(false);
+  // The save a lock interrupted. Its refusal went to the component the lock
+  // took away, so it is asked for again here. Another save or a closed editor
+  // replaces the draft it belongs to, and then it is old news.
+  const [interrupted] = useState(draft?.answer);
+  useEffect(() => {
+    void interrupted?.then((error) => {
+      if (error) setDraft((now) => (now?.answer === interrupted ? refused(now, error) : now));
+    });
+  }, [interrupted, setDraft]);
   const available = hasValues(state);
+  // A save still running when the workspace locked cannot close the editor
+  // that comes back. The values read after it can: the cluster holds this text.
+  if (available && !busy && draft?.saving && draft.text === decodeText(value)) {
+    setDraft(null);
+    setRevealed(false);
+  }
   const shown = available && revealed;
+  const editing = shown && draft !== null;
+  // A value that is not text cannot go back through `stringData` unchanged.
+  const editable = shown && !!save && isPlainText(value);
+  const typed = useProtectedConfirm(editing ? cluster : null);
+
+  function stopEditing() {
+    setDraft(null);
+    typed.reset();
+  }
+
+  async function commit() {
+    if (draft === null || !save || !typed.ready) return;
+    setBusy(true);
+    const answer = save(name, draft.text);
+    setDraft({ ...draft, answer, saving: true, error: undefined });
+    const error = await answer;
+    setBusy(false);
+    if (error) setDraft(refused(draft, error));
+    else stopEditing();
+  }
+
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
         <span className="font-mono text-[0.75rem] font-medium">{name}</span>
         <div className="flex items-center gap-2">
           {!available && <span className="text-[0.75rem] text-muted">{withheldReason(state)}</span>}
-          {shown && <CopyButton iconOnly label={`Copy ${name}`} text={() => decodeBase64(value)} />}
+          {shown && !editing && <CopyButton iconOnly label={`Copy ${name}`} text={() => decodeBase64(value)} />}
+          {editable && !editing && (
+            <Button type="button" variant="ghost" size="xs" aria-label={`Edit ${name}`} onClick={() => setDraft({ text: decodeText(value), from: value })}>
+              Edit
+            </Button>
+          )}
           <Button
             type="button"
             variant="ghost"
             size="xs"
-            disabled={!available}
-            onClick={() => setRevealed((r) => !r)}
+            disabled={!available || busy}
+            onClick={() => {
+              setRevealed((r) => !r);
+              stopEditing();
+            }}
           >
             {shown ? "Hide" : "Reveal"}
           </Button>
         </div>
       </div>
-      <pre className="whitespace-pre-wrap break-all font-mono text-[0.75rem] text-ink">
-        {shown ? decodeBase64(value) : "••••••••"}
-      </pre>
+      {editing ? (
+        <div className="flex flex-col gap-2">
+          <TextArea
+            aria-label={`Value for ${name}`}
+            value={draft.text}
+            onValueChange={(text) => setDraft({ ...draft, text, saving: false })}
+            rows={Math.min(12, Math.max(2, draft.text.split("\n").length))}
+            disabled={busy}
+          />
+          {value !== draft.from && draft.text !== decodeText(value) && !busy && (
+            <p className="text-[0.75rem] text-warn">
+              This value changed in the cluster since you started editing. Saving replaces it.
+            </p>
+          )}
+          {typed.field}
+          {draft.error && <FailureAlert title={`Could not save ${name}`} error={draft.error} />}
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="primary" size="xs" disabled={busy || !typed.ready} onClick={() => void commit()}>
+              {busy ? "Saving…" : "Save"}
+            </Button>
+            <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={stopEditing}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <pre className="whitespace-pre-wrap break-all font-mono text-[0.75rem] text-ink">
+          {shown ? decodeBase64(value) : "••••••••"}
+        </pre>
+      )}
     </div>
   );
+}
+
+/** One value being edited. */
+interface Draft {
+  text: string;
+  from: string;
+  /** The last save's answer, while it is still to come. Typing keeps it. */
+  answer?: ReturnType<SaveValue>;
+  /** Exactly this text is what is being saved. Typing ends that. */
+  saving?: boolean;
+  /** The last refusal. */
+  error?: string;
+}
+
+const refused = (draft: Draft, error: string): Draft => ({ ...draft, answer: undefined, saving: false, error });
+
+/** Write one key's new plaintext; resolves to the refusal, or nothing on success. */
+type SaveValue = (key: string, plaintext: string) => Promise<string | undefined>;
+
+/**
+ * Does this base64 value decode to text? `k8s.updateConfigData` writes through
+ * `stringData`, so a value that is not valid UTF-8 (a keystore, a DER blob)
+ * would come back altered. Those stay read-only here; the Edit screen's YAML
+ * is the way to change them.
+ */
+function isPlainText(base64: string): boolean {
+  try {
+    // A textarea turns every CR and CRLF into LF, so a value holding one
+    // cannot round-trip through the editor: it stays read-only.
+    return !decodeText(base64, true).includes("\r");
+  } catch {
+    return false;
+  }
+}
+
+/** A base64 value as text, byte-order mark kept: `decodeBase64` drops it, and
+ *  a draft seeded without it would save different bytes than it was given. */
+function decodeText(base64: string, fatal = false): string {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  return new TextDecoder("utf-8", { fatal, ignoreBOM: true }).decode(bytes);
 }
 
 /**
@@ -161,7 +300,18 @@ function SecretEntry({ name, value, state }: { name: string; value: string; stat
  * refusal intact — so this section is drawn in full either way, and only the
  * per-key value is withheld.
  */
-function SecretDataSection({ state }: { state: SecretDataState }) {
+function SecretDataSection({
+  id,
+  state,
+  save,
+  cluster,
+}: {
+  /** Which Secret this is. */
+  id: string;
+  state: SecretDataState;
+  save?: SaveValue;
+  cluster: string;
+}) {
   const keys = Object.keys(state.data);
   return (
     // Remembered as `Data`, not as `Data (3 keys)`: the heading counts what
@@ -173,7 +323,15 @@ function SecretDataSection({ state }: { state: SecretDataState }) {
       ) : (
         <div className="flex flex-col gap-4">
           {keys.map((key) => (
-            <SecretEntry key={key} name={key} value={str(state.data[key])} state={state} />
+            <SecretEntry
+              key={`${id} ${key}`}
+              id={`${id} ${key}`}
+              name={key}
+              value={str(state.data[key])}
+              state={state}
+              save={save}
+              cluster={cluster}
+            />
           ))}
         </div>
       )}
@@ -261,6 +419,165 @@ function TlsSection({ state }: { state: SecretDataState }) {
       )}
     </Section>
   );
+}
+
+/**
+ * A TLS Secret's Download menu, in the screen's header beside Edit and Delete
+ * (#1128): the chain and the key as PEM, both in one bundle, the leaf
+ * certificate as binary DER, and chain plus key as a passphrase-sealed PKCS#12
+ * (.pfx). Draws nothing for any other Secret.
+ *
+ * It reads the values itself, through the same `useSecretData` the Overview
+ * body uses; the two mount together, so the audit trail still records one
+ * `k8s.getSecret`. The trigger stays disabled until the values are on hand,
+ * as every fact in {@link TlsSection} is withheld until then.
+ */
+export function SecretDownloadMenu({ object, context }: { object: K8sObject; context: string }) {
+  if (str(object.type) !== "kubernetes.io/tls") return null;
+  return <TlsDownloadMenu object={object} context={context} />;
+}
+
+function TlsDownloadMenu({ object, context }: { object: K8sObject; context: string }) {
+  const meta = object.metadata ?? {};
+  const name = str(meta.name);
+  const state = useSecretData(context, str(meta.namespace), name, (object.data ?? {}) as Record<string, string>);
+  const certificate = decodeBase64(str(state.data["tls.crt"]));
+  const privateKey = decodeBase64(str(state.data["tls.key"]));
+  const ready = hasValues(state) && !!(certificate || privateKey);
+  const DownloadIcon = Icons.download;
+  return (
+    <Popover
+      label="Download"
+      align="end"
+      disabled={!ready}
+      className="min-w-[15rem] p-[2px]"
+      trigger={
+        <span className="btn" data-variant="secondary" data-size="sm" aria-disabled={!ready || undefined}>
+          <DownloadIcon size={12} aria-hidden="true" />
+          Download
+        </span>
+      }
+    >
+      {(close) => <TlsDownloads name={name} certificate={certificate} privateKey={privateKey} onSaved={close} />}
+    </Popover>
+  );
+}
+
+/** The menu's rows, and the .pfx passphrase they open in place. */
+function TlsDownloads({
+  name,
+  certificate,
+  privateKey,
+  onSaved,
+}: {
+  name: string;
+  certificate: string;
+  privateKey: string;
+  onSaved: () => void;
+}) {
+  const leaf = certificate && leafDer(certificate);
+  const files: [label: string, text: string, filename: string, content: string | Uint8Array][] = [];
+  if (certificate) files.push(["Download certificate (.crt)", "Certificate", `${name}.crt`, certificate]);
+  if (privateKey) files.push(["Download private key (.key)", "Private key", `${name}.key`, privateKey]);
+  if (certificate && privateKey)
+    files.push(["Download bundle (.pem)", "Certificate and key", `${name}.pem`, pemJoin(certificate, privateKey)]);
+  if (leaf) files.push(["Download certificate (.der)", "Certificate, binary", `${name}.der`, leaf]);
+  // The .pfx asks for its passphrase first: `null` while not asking.
+  const [passphrase, setPassphrase] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // Why the last download did not land: a .pfx that could not be built, or a
+  // file the host could not write.
+  const [error, setError] = useState("");
+
+  async function save(filename: string, content: () => Promise<string | Uint8Array>) {
+    setBusy(true);
+    setError("");
+    try {
+      await saveOrDownload(filename, await content());
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const row = "ns-row flex items-center justify-between gap-4 rounded-[5px] disabled:cursor-not-allowed disabled:opacity-50";
+  const ext = (filename: string) => (
+    <span className="font-mono text-[0.75rem] text-muted">{filename.slice(filename.lastIndexOf("."))}</span>
+  );
+  return (
+    <div className="flex flex-col">
+      {files.map(([label, text, filename, content]) => (
+        <button key={filename} type="button" className={row} aria-label={label} disabled={busy} onClick={() => void save(filename, async () => content)}>
+          {text}
+          {ext(filename)}
+        </button>
+      ))}
+      {certificate && privateKey && (
+        <button
+          type="button"
+          className={row}
+          aria-label="Download certificate and key (.pfx)"
+          aria-expanded={passphrase !== null}
+          disabled={busy}
+          onClick={() => setPassphrase((p) => (p === null ? "" : null))}
+        >
+          PKCS#12, with a passphrase
+          {ext(`${name}.pfx`)}
+        </button>
+      )}
+      {passphrase !== null && (
+        <div className="flex items-center gap-2 px-2 py-1.5">
+          <TextInput
+            type="password"
+            aria-label="Passphrase for the .pfx"
+            placeholder="Passphrase"
+            autoComplete="new-password"
+            autoFocus
+            value={passphrase}
+            onValueChange={setPassphrase}
+            onEnter={() => {
+              if (passphrase) void save(`${name}.pfx`, () => buildPkcs12(certificate, privateKey, passphrase));
+            }}
+            onEscape={() => setPassphrase(null)}
+            disabled={busy}
+          />
+          <Button
+            type="button"
+            variant="primary"
+            size="xs"
+            className="shrink-0"
+            disabled={busy || !passphrase}
+            onClick={() => void save(`${name}.pfx`, () => buildPkcs12(certificate, privateKey, passphrase))}
+          >
+            {busy ? "Saving…" : "Save .pfx"}
+          </Button>
+        </div>
+      )}
+      {error && (
+        <div className="px-2 py-1.5">
+          <FailureAlert title="Could not save the file" error={error} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Two PEM texts as one file, with the line break PEM needs between them. */
+function pemJoin(a: string, b: string): string {
+  return a.endsWith("\n") ? a + b : `${a}\n${b}`;
+}
+
+/** The first certificate of a PEM chain, as DER bytes; null if there is none to decode. */
+function leafDer(pem: string): Uint8Array | null {
+  const body = /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/.exec(pem)?.[1];
+  if (!body) return null;
+  try {
+    return Uint8Array.from(atob(body.replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+  } catch {
+    return null;
+  }
 }
 
 const DOCKER_COLUMNS: Column<DockerRegistryRow>[] = [
@@ -380,6 +697,35 @@ function readAgain(key: string): void {
   for (const listener of attemptListeners) listener();
 }
 
+/**
+ * How many times this Secret has been asked for again — after an inline save,
+ * or a Retry. The YAML pane reads the same Secret on its own and reloads when
+ * this moves, or it would go on showing the value as it was before the save.
+ */
+export function useSecretReadAgain(context: string, namespace: string, name: string): number {
+  const key = JSON.stringify([context, namespace, name]);
+  return useSyncExternalStore(subscribeAttempts, () => attempts.get(key) ?? 0);
+}
+
+type SecretRead = Awaited<ReturnType<typeof getSecret>>;
+/**
+ * The newest answer for each Secret that some surface has on screen, so a
+ * surface that stays mounted adopts a read another one made later: the
+ * header's Download menu outlives the Overview, which reads again each time
+ * it is opened, and a certificate rotated in between must not be the old one
+ * in the file. Held only while a surface for that Secret is mounted, so no
+ * value outlives the screen that showed it.
+ */
+let readSeq = 0;
+const newest = new Map<string, { read: SecretRead; seq: number }>();
+const holders = new Map<string, number>();
+/** Numbered when the read is ASKED, so one that answers late never counts as newer than a read asked after it. */
+function publishRead(key: string, read: SecretRead, seq: number): void {
+  if (!holders.has(key) || (newest.get(key)?.seq ?? 0) > seq) return;
+  newest.set(key, { read, seq });
+  for (const listener of attemptListeners) listener();
+}
+
 function useSecretData(
   context: string,
   namespace: string,
@@ -387,25 +733,43 @@ function useSecretData(
   redacted: Record<string, string>,
   blankedAnnotations: Record<string, string> = {},
 ): SecretDataState {
-  const [fetched, setFetched] = useState<Awaited<ReturnType<typeof getSecret>> | null>(null);
+  const [own, setOwn] = useState<{ read: SecretRead; seq: number } | null>(null);
   const key = JSON.stringify([context, namespace, name]);
   const attempt = useSyncExternalStore(subscribeAttempts, () => attempts.get(key) ?? 0);
+  const shared = useSyncExternalStore(subscribeAttempts, () => newest.get(key));
   useEffect(() => {
-    setFetched(null);
+    holders.set(key, (holders.get(key) ?? 0) + 1);
+    return () => {
+      const left = (holders.get(key) ?? 1) - 1;
+      if (left > 0) holders.set(key, left);
+      else {
+        holders.delete(key);
+        newest.delete(key);
+      }
+    };
+  }, [key]);
+  useEffect(() => {
+    setOwn(null);
     if (!context) return;
     let active = true;
-    readSecret(context, namespace, name).then(
-      (r) => {
-        if (active) setFetched(r);
-      },
-      (e: unknown) => {
-        if (active) setFetched({ error: e instanceof Error ? e.message : String(e) });
-      },
+    const seq = ++readSeq;
+    // A read whose surface has gone, or been asked again, is dropped: it
+    // neither shows nor publishes.
+    const settle = (read: SecretRead) => {
+      if (!active) return;
+      publishRead(key, read, seq);
+      setOwn({ read, seq });
+    };
+    readSecret(context, namespace, name).then(settle, (e: unknown) =>
+      settle({ error: e instanceof Error ? e.message : String(e) }),
     );
     return () => {
       active = false;
     };
-  }, [context, namespace, name, attempt]);
+  }, [context, namespace, name, key, attempt]);
+  // This surface's own read until it has one; after that, whichever read of
+  // this Secret is newest, its own or one another surface made since.
+  const fetched = own === null ? null : shared && shared.seq > own.seq ? shared.read : own.read;
 
   const blanked = { data: redacted, annotations: blankedAnnotations };
   if (!context) return { status: "ready", ...blanked };
@@ -458,15 +822,30 @@ export function SecretAnnotationsSection({
 /**
  * A Secret's Overview pane — classic's `SecretBody`: dispatches on `type` to
  * TLS material, Docker registries, or a general summary, then always shows
- * the Data section beneath. Editing (`ConfigDataEditor`'s Save/Copy) is not
- * wired here — ui-next's Overview panes are read-only, the same call every
- * other body in this table has made for its own write affordance.
+ * the Data section beneath. A revealed value can be edited in place and saved
+ * (#1128), classic `ConfigDataEditor`'s write; every other Overview pane here
+ * stays read-only.
  */
 export function SecretDetailsBody({ object, context }: { object: K8sObject; context: string }) {
   const meta = object.metadata ?? {};
   const type = str(object.type) || "Opaque";
   const redacted = (object.data ?? {}) as Record<string, string>;
-  const state = useSecretData(context, str(meta.namespace), str(meta.name), redacted);
+  const namespace = str(meta.namespace);
+  const name = str(meta.name);
+  const state = useSecretData(context, namespace, name, redacted);
+  const id = JSON.stringify([context, namespace, name]);
+  // In-place edit of one revealed value (#1128). Not on a static preview (no
+  // cluster to write to) nor an immutable Secret (the apiserver refuses).
+  // A saved value is read again for every surface, the TLS facts included.
+  const save: SaveValue | undefined =
+    context && object.immutable !== true
+      ? async (key, plaintext) => {
+          const out = await updateConfigData(context, "Secret", namespace, name, { [key]: plaintext });
+          if (out.error) return out.error;
+          readAgain(id);
+          return undefined;
+        }
+      : undefined;
   // An ALERT and not an error state: the object loaded, so the type, the key
   // names and the count below are real and must stay on screen. What failed is
   // one sub-read, and replacing the pane with a card would throw away the facts
@@ -481,7 +860,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       <>
         {refusal}
         <TlsSection state={state} />
-        <SecretDataSection state={state} />
+        <SecretDataSection id={id} state={state} save={save} cluster={context} />
       </>
     );
   }
@@ -490,7 +869,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       <>
         {refusal}
         <DockerSection state={state} type={type} />
-        <SecretDataSection state={state} />
+        <SecretDataSection id={id} state={state} save={save} cluster={context} />
       </>
     );
   }
@@ -500,7 +879,7 @@ export function SecretDetailsBody({ object, context }: { object: K8sObject; cont
       {/* `getObject` blanks the VALUES and keeps the KEYS, so the count is a
           fact on every path — including a refused one. */}
       <GeneralSection object={object} keyCount={Object.keys(state.data).length} />
-      <SecretDataSection state={state} />
+      <SecretDataSection id={id} state={state} save={save} cluster={context} />
     </>
   );
 }

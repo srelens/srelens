@@ -88,6 +88,8 @@ import { loadSectionFolds, setSectionOpen } from "../../lib/sectionFolds";
 import { __resetUsageHistoryForTests, recordUsage } from "../../lib/usageHistory";
 import { defaultState } from "../../lib/tabs";
 import * as tabsStore from "../../lib/tabsStore";
+import { TabScope } from "../../lib/tabScope";
+import { lockWorkspace, resetLock } from "../../shell/LockGate";
 import { detailFacts } from "./detailData";
 import { ResourceDetailView } from "./ResourceDetailView";
 import { ResourceTabView } from "./ResourceTabView";
@@ -1416,6 +1418,22 @@ data:
       });
     });
 
+    it("offers no Download for a custom resource whose kind is Secret, and reads no Secret for it", async () => {
+      listCrds.mockResolvedValue({
+        crds: [{ name: "secrets.acme.io", group: "acme.io", version: "v1", kind: "Secret", plural: "secrets", namespaced: true }],
+      });
+      getObject.mockResolvedValue({
+        object: { kind: "Secret", apiVersion: "acme.io/v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" } },
+      });
+      getSecret.mockClear();
+      render(<ResourceDetailView context="ctx" kind="Secret" group="acme.io" namespace="default" name="web-tls" />);
+      await waitFor(() => expect(getObject).toHaveBeenCalled());
+      await screen.findByRole("button", { name: /^Edit/ });
+      expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+      // The core Secret of the same name is another object, with its own key.
+      expect(getSecret).not.toHaveBeenCalled();
+    });
+
     it("gives a CRD named like a built-in the custom pane, and reads its YAML in its own group", async () => {
       const deployments: CrdRef = {
         ...WIDGET_CRD,
@@ -2139,5 +2157,83 @@ data:
       expect(cordoned).toContain("Drain");
       expect(cordoned).not.toContain("Cordon");
     });
+  });
+});
+
+/** A lock sets a Secret's edit aside for the pane it was in, and no other (#367). */
+describe("an edited Secret value set aside by a lock", () => {
+  const PLAIN = "fixture-only-not-a-real-secret";
+  const secret = (name: string): K8sObject => ({
+    kind: "Secret",
+    apiVersion: "v1",
+    type: "Opaque",
+    metadata: { name, namespace: "default" },
+    data: { token: "" },
+  });
+  const pane = (name: string) => (
+    <TabScope.Provider value={tabsStore.currentWorkspace().activeId}>
+      <ResourceDetailView context="kind-dev" kind="Secret" namespace="default" name={name} />
+    </TabScope.Provider>
+  );
+  const never = () => new Promise<{ object?: K8sObject }>(() => {});
+  const box = () => screen.queryByRole("textbox", { name: "Value for token" });
+  const masked = () => waitFor(() => expect(screen.getByRole("button", { name: "Reveal" })).toHaveProperty("disabled", false));
+
+  beforeEach(async () => {
+    resetLock();
+    tabsStore.setState(defaultState([]));
+    tabsStore.openTab("/k/secrets");
+    getSecret.mockResolvedValue({ data: { token: btoa(PLAIN) } });
+    getObject.mockResolvedValue({ object: secret("s-1") });
+    const view = render(pane("s-1"));
+    await masked();
+    await userEvent.click(screen.getByRole("button", { name: "Reveal" }));
+    await userEvent.click(screen.getByRole("button", { name: "Edit token" }));
+    await userEvent.type(box()!, "-edited");
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+  });
+  afterEach(() => {
+    resetLock();
+    getSecret.mockResolvedValue({ error: "refused" });
+  });
+
+  it("comes back in that pane", async () => {
+    render(pane("s-1"));
+    await waitFor(() => expect(box()).toHaveProperty("value", `${PLAIN}-edited`));
+  });
+
+  it("is dropped when the pane closes before the Secret has loaded", async () => {
+    getObject.mockImplementation(never);
+    render(pane("s-1")).unmount();
+    getObject.mockResolvedValue({ object: secret("s-1") });
+    render(pane("s-1"));
+    await masked();
+    expect(box()).toBeNull();
+  });
+
+  it("is dropped when the pane moves to another Secret before it has loaded", async () => {
+    getObject.mockImplementation(never);
+    const view = render(pane("s-1"));
+    getObject.mockResolvedValue({ object: secret("s-2") });
+    view.rerender(pane("s-2"));
+    await masked();
+    getObject.mockResolvedValue({ object: secret("s-1") });
+    view.rerender(pane("s-1"));
+    await waitFor(() => expect(getSecret).toHaveBeenLastCalledWith("kind-dev", "default", "s-1"));
+    await masked();
+    expect(box()).toBeNull();
+  });
+
+  it("survives a second lock that comes before the Secret has loaded", async () => {
+    getObject.mockImplementation(never);
+    const view = render(pane("s-1"));
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+    getObject.mockResolvedValue({ object: secret("s-1") });
+    render(pane("s-1"));
+    await waitFor(() => expect(box()).toHaveProperty("value", `${PLAIN}-edited`));
   });
 });

@@ -259,7 +259,7 @@ impl ClientCache {
 
     /// Discover all available API resources in the cluster (aggregated discovery
     /// with fallback to standard discovery, plus CRD inspection for aliases and short names).
-    async fn discover_cluster(&self, context: &str) -> Result<Arc<DiscoveryIndex>, String> {
+    pub(crate) async fn discover_cluster(&self, context: &str) -> Result<Arc<DiscoveryIndex>, String> {
         let start_global_gen = self.generation.load(Ordering::SeqCst);
         let start_ctx_gen = self.context_generation(context).await;
         let client = self.get(context).await?;

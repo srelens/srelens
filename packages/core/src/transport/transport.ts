@@ -15,6 +15,7 @@ if (isTauri()) tauri.resetWindowStreams().catch(() => {});
 
 export const invokeCapability = impl.invokeCapability;
 export const invokeCommand = impl.invokeCommand;
+export const broadcast = impl.broadcast;
 export const on = impl.on;
 export const subscribe = impl.subscribe;
 export const relaunchApp = impl.relaunchApp;

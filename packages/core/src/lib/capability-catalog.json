@@ -312,6 +312,15 @@
     "confirm": "Change scheduling[ on {resource}][ in cluster {cluster}]?"
   },
   {
+    "id": "k8s.costOverview",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.countResources",
     "readOnly": true,
     "destructive": false,
@@ -1060,6 +1069,15 @@
     "confirm": null
   },
   {
+    "id": "k8s.rbacSubjects",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.requestCordonNode",
     "readOnly": false,
     "destructive": false,
@@ -1105,6 +1123,15 @@
     "confirm": "Roll back Deployment[ {namespace}/{name}][ in cluster {cluster}] to an earlier revision?"
   },
   {
+    "id": "k8s.runKubeBench",
+    "readOnly": false,
+    "destructive": false,
+    "requiresConfirm": true,
+    "sensitive": false,
+    "impact": "high",
+    "confirm": "Run kube-bench, a Job with host PID access[ in namespace {namespace}][ in cluster {cluster}]?"
+  },
+  {
     "id": "k8s.scale",
     "readOnly": false,
     "destructive": false,
@@ -1139,6 +1166,15 @@
     "sensitive": false,
     "impact": "medium",
     "confirm": "Write the action's status condition[ on {resource}][ in cluster {cluster}]? The controller acts on it."
+  },
+  {
+    "id": "k8s.subjectAccess",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
   },
   {
     "id": "k8s.synthesizeClusterKubeconfig",
@@ -1187,6 +1223,15 @@
   },
   {
     "id": "k8s.validateManifest",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
+    "id": "k8s.whoCan",
     "readOnly": true,
     "destructive": false,
     "requiresConfirm": false,
