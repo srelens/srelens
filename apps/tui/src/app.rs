@@ -741,6 +741,11 @@ impl App {
     }
 
     pub fn handle_tick(&mut self) {
+        // An overlay takes the button's release, so end a drag in the chat
+        // behind it here, or the chat keeps scrolling.
+        if (self.show_notifications || self.show_help) && self.assistant_state.is_selecting {
+            self.assistant_state.clear_selection();
+        }
         if matches!(self.active_view, ActiveView::Assistant) {
             self.assistant_state.tick();
         } else {
