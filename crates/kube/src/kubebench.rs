@@ -24,7 +24,9 @@ use crate::connect::request_timeout;
 
 /// The image kube-bench's own `job.yaml` uses. Not an input: the Job sees the
 /// host's processes and files, and what the person confirms is a benchmark.
-pub const IMAGE: &str = "docker.io/aquasec/kube-bench:latest";
+/// Pinned to the digest of the multi-architecture index, so what runs there
+/// changes only with a srelens release. Move the tag and the digest together.
+pub const IMAGE: &str = "docker.io/aquasec/kube-bench:v0.17.0@sha256:6ec44f70a156bc2b622a421c6848b280bfd514fd28ae198d8e78ea1c943984ea";
 /// How long the capability waits for the benchmark by default, and at most.
 const DEFAULT_WAIT_SECS: u64 = 300;
 const MAX_WAIT_SECS: u64 = 900;
@@ -61,12 +63,23 @@ impl Drop for JobCleanup {
             let jobs = self.jobs.clone();
             let name = std::mem::take(&mut self.name);
             handle.spawn(async move {
-                let dp = DeleteParams { propagation_policy: Some(PropagationPolicy::Background), ..Default::default() };
-                let _ = tokio::time::timeout(request_timeout(), jobs.delete(&name, &dp)).await;
+                let _ = delete_job(&jobs, &name).await;
             });
         }
     }
 }
+
+/// Delete the Job and its pod. One that is already gone counts as deleted.
+async fn delete_job(jobs: &Api<Job>, name: &str) -> Result<(), String> {
+    let dp = DeleteParams { propagation_policy: Some(PropagationPolicy::Background), ..Default::default() };
+    match tokio::time::timeout(request_timeout(), jobs.delete(name, &dp)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(kube::Error::Api(status))) if status.code == 404 => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("the request timed out".to_string()),
+    }
+}
+
 /// A Job that outlives a crashed srectl removes itself after this long.
 const JOB_TTL_SECS: i64 = 600;
 /// Findings listed in full; the rest are counted.
@@ -120,9 +133,12 @@ pub struct KubeBenchOut {
     pub warnings: Vec<CheckOut>,
     /// More failures or warnings were found than are listed here.
     pub truncated: bool,
-    /// The Job was left in the cluster.
+    /// The Job was left in the cluster, as asked or because deleting it failed.
     #[serde(rename = "jobKept")]
     pub job_kept: bool,
+    /// Why the Job could not be deleted. Tell the user to remove it.
+    #[serde(rename = "cleanupError")]
+    pub cleanup_error: Option<String>,
 }
 
 /// The Job: kube-bench's own `job.yaml` (host PID namespace, the config and
@@ -415,6 +431,11 @@ pub fn run_kube_bench_capability(cache: Arc<ClientCache>) -> Capability {
 }
 
 async fn run(cache: Arc<ClientCache>, input: RunKubeBenchIn) -> Result<KubeBenchOut, CapabilityError> {
+    let client = cache.get(&input.context).await.map_err(CapabilityError::Handler)?;
+    run_on(client, input).await
+}
+
+async fn run_on(client: kube::Client, input: RunKubeBenchIn) -> Result<KubeBenchOut, CapabilityError> {
     let handler = |e: String| CapabilityError::Handler(e);
     let namespace = input.namespace.clone().unwrap_or_else(|| "default".to_string());
     let name = unique_name();
@@ -422,7 +443,6 @@ async fn run(cache: Arc<ClientCache>, input: RunKubeBenchIn) -> Result<KubeBench
     let keep = input.keep_job.unwrap_or(false);
     let wait = Duration::from_secs(wait_secs(&input));
 
-    let client = cache.get(&input.context).await.map_err(handler)?;
     let jobs: Api<Job> = crate::scoped_api(client.clone(), &namespace);
     let pods: Api<Pod> = crate::scoped_api(client, &namespace);
 
@@ -435,13 +455,17 @@ async fn run(cache: Arc<ClientCache>, input: RunKubeBenchIn) -> Result<KubeBench
     // this future being dropped mid-wait by a cancel or the watchdog.
     let mut cleanup = JobCleanup { jobs: jobs.clone(), name: name.clone(), armed: !keep };
     let outcome = wait_and_read(&jobs, &pods, &name, wait).await;
-    if !keep {
-        let dp = DeleteParams { propagation_policy: Some(PropagationPolicy::Background), ..Default::default() };
-        let _ = tokio::time::timeout(request_timeout(), jobs.delete(&name, &dp)).await;
+    let cleanup_error = if keep { None } else { delete_job(&jobs, &name).await.err() };
+    // A failed delete leaves the guard armed: it tries once more on the way out.
+    if cleanup_error.is_none() {
+        cleanup.disarm();
     }
-    cleanup.disarm();
-    let logs = outcome.map_err(handler)?;
-    let report = parse_report(&logs).map_err(handler)?;
+    let report = outcome.and_then(|logs| parse_report(&logs)).map_err(|e| {
+        handler(match &cleanup_error {
+            Some(why) => format!("{e} The Job {name} in namespace {namespace} could not be deleted: {why}"),
+            None => e,
+        })
+    })?;
     Ok(KubeBenchOut {
         job_name: name,
         namespace,
@@ -453,7 +477,8 @@ async fn run(cache: Arc<ClientCache>, input: RunKubeBenchIn) -> Result<KubeBench
         failures: report.failures,
         warnings: report.warnings,
         truncated: report.truncated,
-        job_kept: keep,
+        job_kept: keep || cleanup_error.is_some(),
+        cleanup_error,
     })
 }
 
@@ -617,6 +642,82 @@ mod tests {
         let spec = &v["spec"]["template"]["spec"];
         assert_eq!(spec["nodeName"], "worker-2");
         assert_eq!(spec["containers"][0]["args"], json!(["--json", "--targets", "node,policies"]));
+    }
+
+    /// A cluster where the scan ends with `log`, and deleting its Job answers
+    /// `delete_status`. Counts the deletes.
+    fn cluster(log: &str, delete_status: u16) -> (kube::Client, Arc<std::sync::atomic::AtomicUsize>) {
+        let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, log) = (deletes.clone(), log.to_string());
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let path = req.uri().path().to_string();
+            let (status, body) = if req.method() == http::Method::DELETE {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let message = "jobs.batch is forbidden";
+                let body = match delete_status {
+                    200 => json!({}),
+                    code => json!({ "kind": "Status", "status": "Failure", "message": message, "reason": "x", "code": code }),
+                };
+                (delete_status, body.to_string())
+            } else if path.ends_with("/log") {
+                (200, log.clone())
+            } else if path.ends_with("/pods") {
+                (200, json!({ "metadata": {}, "items": [{ "metadata": { "name": "p" } }] }).to_string())
+            } else {
+                (200, json!({ "status": { "succeeded": 1, "conditions": [{ "type": "Complete", "status": "True" }] } }).to_string())
+            };
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(body.into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        (kube::Client::new(service, "default"), deletes)
+    }
+
+    async fn settled(deletes: &std::sync::atomic::AtomicUsize) -> usize {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        deletes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_job_that_could_not_be_deleted_is_reported_and_tried_again() {
+        let (client, deletes) = cluster(&report().to_string(), 403);
+        let out = serde_json::to_value(run_on(client, input()).await.unwrap()).unwrap();
+        assert_eq!(out["jobKept"], true);
+        assert!(out["cleanupError"].as_str().unwrap().contains("forbidden"), "{out}");
+        assert_eq!(settled(&deletes).await, 2, "the cleanup guard stays armed");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_or_already_gone_job_is_not_reported() {
+        for status in [200, 404] {
+            let (client, deletes) = cluster(&report().to_string(), status);
+            let out = serde_json::to_value(run_on(client, input()).await.unwrap()).unwrap();
+            assert_eq!(out["jobKept"], false, "{status}");
+            assert!(out["cleanupError"].is_null(), "{status}: {out}");
+            assert_eq!(settled(&deletes).await, 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_scan_also_names_the_job_it_left_behind() {
+        let (client, _) = cluster("no report here", 403);
+        let error = run_on(client, input()).await.unwrap_err().to_string();
+        assert!(error.contains("no report here"), "{error}");
+        assert!(error.contains("kube-bench-") && error.contains("forbidden"), "{error}");
+    }
+
+    /// The scan reads the host, so an update of the tag must not change what
+    /// runs: only a srelens release does.
+    #[test]
+    fn the_image_is_pinned_to_a_digest() {
+        let digest = IMAGE.split_once("@sha256:").map(|(_, d)| d).unwrap_or_default();
+        assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "{IMAGE}");
     }
 
     /// The Job gets the host's PID namespace and files, and the person confirms

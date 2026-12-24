@@ -148,12 +148,19 @@ function SecretEntry({
   // The draft while editing; `null` when not. Edited in place, over the
   // revealed value, and only there: Hide drops the draft with the value, and so
   // does closing the pane. A lock does not. `from` is the value it was started
-  // over, because the values are read again after the unlock. `saving` is set
-  // while exactly this text is being saved.
-  const [draft, setDraft] = useLockState<{ text: string; from: string; saving?: boolean } | null>(`secret ${id}`, () => null);
+  // over, because the values are read again after the unlock.
+  const [draft, setDraft] = useLockState<Draft | null>(`secret ${id}`, () => null);
   const [revealed, setRevealed] = useState(draft !== null);
   const [busy, setBusy] = useState(false);
-  const [saveError, setSaveError] = useState("");
+  // The save a lock interrupted. Its refusal went to the component the lock
+  // took away, so it is asked for again here. Another save or a closed editor
+  // replaces the draft it belongs to, and then it is old news.
+  const [interrupted] = useState(draft?.answer);
+  useEffect(() => {
+    void interrupted?.then((error) => {
+      if (error) setDraft((now) => (now?.answer === interrupted ? refused(now, error) : now));
+    });
+  }, [interrupted, setDraft]);
   const available = hasValues(state);
   // A save still running when the workspace locked cannot close the editor
   // that comes back. The values read after it can: the cluster holds this text.
@@ -169,21 +176,18 @@ function SecretEntry({
 
   function stopEditing() {
     setDraft(null);
-    setSaveError("");
     typed.reset();
   }
 
   async function commit() {
     if (draft === null || !save || !typed.ready) return;
     setBusy(true);
-    setSaveError("");
-    setDraft({ ...draft, saving: true });
-    const error = await save(name, draft.text);
+    const answer = save(name, draft.text);
+    setDraft({ ...draft, answer, saving: true, error: undefined });
+    const error = await answer;
     setBusy(false);
-    if (error) {
-      setSaveError(error);
-      setDraft({ ...draft, saving: false });
-    } else stopEditing();
+    if (error) setDraft(refused(draft, error));
+    else stopEditing();
   }
 
   return (
@@ -217,7 +221,7 @@ function SecretEntry({
           <TextArea
             aria-label={`Value for ${name}`}
             value={draft.text}
-            onValueChange={(text) => setDraft({ text, from: draft.from })}
+            onValueChange={(text) => setDraft({ ...draft, text, saving: false })}
             rows={Math.min(12, Math.max(2, draft.text.split("\n").length))}
             disabled={busy}
           />
@@ -227,7 +231,7 @@ function SecretEntry({
             </p>
           )}
           {typed.field}
-          {saveError && <FailureAlert title={`Could not save ${name}`} error={saveError} />}
+          {draft.error && <FailureAlert title={`Could not save ${name}`} error={draft.error} />}
           <div className="flex items-center gap-2">
             <Button type="button" variant="primary" size="xs" disabled={busy || !typed.ready} onClick={() => void commit()}>
               {busy ? "Saving…" : "Save"}
@@ -245,6 +249,20 @@ function SecretEntry({
     </div>
   );
 }
+
+/** One value being edited. */
+interface Draft {
+  text: string;
+  from: string;
+  /** The last save's answer, while it is still to come. Typing keeps it. */
+  answer?: ReturnType<SaveValue>;
+  /** Exactly this text is what is being saved. Typing ends that. */
+  saving?: boolean;
+  /** The last refusal. */
+  error?: string;
+}
+
+const refused = (draft: Draft, error: string): Draft => ({ ...draft, answer: undefined, saving: false, error });
 
 /** Write one key's new plaintext; resolves to the refusal, or nothing on success. */
 type SaveValue = (key: string, plaintext: string) => Promise<string | undefined>;

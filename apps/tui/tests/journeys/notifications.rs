@@ -5,8 +5,10 @@
 //! one command with fixed aliases and no names to collide.
 use crossterm::event::KeyCode;
 use serde_json::{json, Value};
+use srectl::app::ActiveView;
 use srectl::notifications::Level;
 use srectl::theme::Theme;
+use srectl::views::cost_view::CostViewState;
 
 use crate::common::{self, ch, context_named, key, press, run_command};
 
@@ -40,6 +42,52 @@ async fn journey_alerts_overlay_survives_key_mashing_and_reopening() {
 
     run_command(&mut app, "notifications").await;
     assert!(app.show_notifications, "reopens straight after closing");
+}
+
+/// The `failure N` rows on screen, top to bottom. Not the whole screen: the
+/// header's unread badge counts down as rows are read.
+fn listed(app: &mut srectl::app::App, width: u16, height: u16) -> Vec<u32> {
+    common::render_app(app, width, height)
+        .split("failure ")
+        .skip(1)
+        .filter_map(|rest| rest.get(..3)?.parse().ok())
+        .collect()
+}
+
+/// D1, D4, D7: a person scrolls a long history with the wheel, on a wide and on
+/// a narrow screen. The list on screen moves, the dashboard hidden behind it
+/// does not, and the wheel stops where the End key does.
+#[tokio::test]
+async fn journey_the_wheel_scrolls_the_history_and_not_the_view_behind_it() {
+    let _settings = common::env::isolate_settings();
+    for (width, height) in [(120, 40), (80, 24)] {
+        let (mut app, _rx) = common::app().await;
+        app.active_view = ActiveView::Cost(CostViewState::new("test-cluster"));
+        for i in 100..200 {
+            app.notifications.push(Level::Error, "x", format!("failure {i}"));
+        }
+        run_command(&mut app, "notifications").await;
+        let top = listed(&mut app, width, height);
+        assert_eq!(top[0], 199, "newest first");
+
+        app.handle_wheel(false);
+        assert_eq!(listed(&mut app, width, height)[0], 196, "three rows down");
+        app.handle_wheel(true);
+        assert_eq!(listed(&mut app, width, height), top, "and back");
+
+        press(&mut app, key(KeyCode::End)).await;
+        let end = listed(&mut app, width, height);
+        assert_eq!(end.last(), Some(&100), "the oldest");
+        app.handle_wheel(false);
+        assert_eq!(listed(&mut app, width, height), end, "nothing past the end");
+        app.handle_wheel(true);
+        assert_eq!(listed(&mut app, width, height).last(), Some(&103), "one notch back moves at once");
+
+        match &app.active_view {
+            ActiveView::Cost(cost) => assert_eq!(cost.scroll, 0, "the hidden dashboard stays put"),
+            _ => panic!("the view behind the history changed"),
+        }
+    }
 }
 
 /// D3: a pod breaks while the overlay is open. It lands in the list at once,
