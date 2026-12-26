@@ -26,13 +26,15 @@ describe("one way to draw a button", () => {
         .filter(([file, found]) => found.length !== (kept[file] ?? 0)),
     );
 
-  it("puts no kit button class on an element by hand, but for the one kept on purpose", () => {
+  it("puts no kit button class on an element by hand, but for the ones kept on purpose", () => {
     expect(
       unexpected(/className=\{?["'`][^"'`]*(?<![\w-])(?:btn|text-btn|icon-btn|link-btn)(?![\w-])[^"'`]*["'`]/g, {
         // A Popover's trigger is the content of the Popover's own button, so
         // the look goes on a span inside it: a `Button` there would be a
         // button inside a button.
         "screens/Logs.tsx": 1,
+        // The TLS Secret Download menu's trigger, for the same reason (#1128).
+        "screens/detail/SecretBody.tsx": 1,
       }),
     ).toEqual({});
   });

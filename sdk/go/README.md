@@ -77,7 +77,7 @@ The module is `github.com/srelens/srelens/sdk/go`, with Go 1.25 or later. It use
   - When the `ctx` you pass ends first, the call returns `ctx.Err()`. If srelens had already seen it, it is sent a `$/cancelRequest`, and the slot stays taken until srelens answers.
   - srelens's refusals match `sidecar.ErrConsentDenied`, `ErrCapabilityFailed`, `ErrInvalidParams` and `ErrCallCancelled` through `errors.Is`. `errors.As` gives the `*sidecar.HostError` with its code and message. `ErrSessionEnded` means the session ended first.
 - **Pod connections** (API 0.3.0).
-  - `sidecar.HostFrom(ctx).Dial(ctx, cc, sidecar.PodTarget{Capability: …, Pod: …})` returns a `net.Conn` to a pod's port through srelens. Name a `Service` instead of a `Pod` to reach one of its ready pods, and `Object` for a binding that has a scope object. `cc` must name a namespace.
+  - `sidecar.HostFrom(ctx).Dial(ctx, cc, sidecar.PodTarget{Capability: …, Pod: …})` returns a `net.Conn` to a pod's port through srelens. Name a `Service` instead of a `Pod` to reach one of its running pods, ready or not, and `Object` for a binding that has a scope object. `cc` must name a namespace.
   - The conn supports deadlines, and `Read`, `Write` and `Close` may run concurrently. Its addresses are placeholders.
   - Close it. An open conn holds one of the sidecar's 16 tunnels until it is closed or the session ends.
   - When srelens closes the tunnel, the bytes already received are read first, then `Read` returns an error carrying srelens's message, or `io.EOF` when there was none.

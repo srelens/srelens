@@ -456,6 +456,17 @@ export interface ExtensionPreviousVersion {
   installedAt: number;
   /** The package this version was unpacked from, by its digest list's SHA-256 (#562). */
   package?: string;
+  /**
+   * The version restoring this one would go back from (#563), when it is older; the
+   * rollback sends it back as consent. Reported by `extensions.list` and never stored.
+   */
+  downgradeFrom?: string;
+}
+/** A catalog release newer than the installed version, as {@link reviewCatalogExtension} takes it. */
+export interface ExtensionUpdate {
+  version: string;
+  sha256: string;
+  prerelease: boolean;
 }
 export interface InstalledExtension {
   signatureProof?: ExtensionSignatureProof;
@@ -497,6 +508,11 @@ export interface InstalledExtension {
    * published the app, which the signature label does.
    */
   icon?: string;
+  /**
+   * The newer release of the app this host can install, from the catalog as last fetched
+   * (#563): reported by `extensions.list`, which never fetches it, and never stored.
+   */
+  update?: ExtensionUpdate;
 }
 export interface ExtensionInventory {
   /** Missing in older inventories means false. */
@@ -504,6 +520,8 @@ export interface ExtensionInventory {
   schemaVersion: number;
   nextRevision: number;
   plugins: InstalledExtension[];
+  /** The highest version of each app the host has verified a signature for (#563), by app ID. */
+  highestVersions?: Record<string, string>;
   /**
    * Whether the host can keep an app's secret now (#543), reported by
    * `extensions.list` and never stored. Absent from `extensions.configure`'s
@@ -550,19 +568,23 @@ export interface ExtensionSecretStoreState {
 }
 export type ExtensionChange =
   | { action: "unsignedApps"; allowUnsignedApps: boolean }
-  /** `keyId` is the key the signature names (#559), as the catalog review returned it. */
-  | { action: "install"; manifest: string; grants: string[]; signature?: number[]; keyId?: string; reviewedRevision?: number }
+  /**
+   * `keyId` is the key the signature names (#559), as the catalog review returned it.
+   * `downgradeFrom`, here and below, is consent to install an older version (#563): the
+   * version the host reported it goes back from.
+   */
+  | { action: "install"; manifest: string; grants: string[]; signature?: number[]; keyId?: string; reviewedRevision?: number; downgradeFrom?: string }
   /** Installs a package file (#562): native bytes or existing base64; the host verifies it again. */
-  | { action: "installPackage"; package: string | Uint8Array; grants: string[]; reviewedRevision?: number }
+  | { action: "installPackage"; package: string | Uint8Array; grants: string[]; reviewedRevision?: number; downgradeFrom?: string }
   /**
    * Installs a catalog release's package (#562), which the host downloads again. `sha256`
    * names the release; `packageSha256` is the package that was reviewed.
    */
-  | { action: "installCatalogPackage"; id: string; sha256: string; packageSha256: string; grants: string[]; reviewedRevision?: number }
+  | { action: "installCatalogPackage"; id: string; sha256: string; packageSha256: string; grants: string[]; reviewedRevision?: number; downgradeFrom?: string }
   | { action: "enable"; id: string; enabled: boolean }
   | { action: "remove"; id: string }
   /** Restores a kept version; `grants` are what the user reviewed and grants again. */
-  | { action: "rollback"; id: string; revision: number; grants: string[] }
+  | { action: "rollback"; id: string; revision: number; grants: string[]; downgradeFrom?: string }
   /** Limits the app to these stable context IDs, or with `null` allows every cluster. */
   | { action: "clusters"; id: string; contexts: string[] | null }
   /** Lets the app's `network.http` requests use plain HTTP to this computer, or stops them (#568). */
@@ -642,10 +664,11 @@ export interface ExtensionPermissionDiff {
  * Checks a manifest exactly as installing it with these grants would, without installing.
  * For a package's manifest, `digests` is its digest list as the review returned it, and
  * `signature` is over that list. `keyId` is the key the signature names (#559), and
- * `signedBy` in the answer names the publisher when the signature verified.
+ * `signedBy` in the answer names the publisher when the signature verified, and
+ * `downgradeFrom` the version installing this one would go back from, when it is older (#563).
  */
 export const validateExtension = (manifest: string, grants: string[], signature?: number[], digests?: string, keyId?: string) =>
-  invokeCapability<{ errors: ExtensionValidationError[]; permissionDiff?: ExtensionPermissionDiff; signedBy?: ExtensionSigner }>("extensions.validate", {
+  invokeCapability<{ errors: ExtensionValidationError[]; permissionDiff?: ExtensionPermissionDiff; signedBy?: ExtensionSigner; downgradeFrom?: string }>("extensions.validate", {
     manifest,
     grants,
     ...(signature ? { signature } : {}),

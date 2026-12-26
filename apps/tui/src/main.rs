@@ -81,6 +81,7 @@ impl Drop for TerminalCleanupGuard {
 
 mod agent;
 mod ai_config;
+mod ai_personas;
 mod ai_skills;
 mod app;
 mod cli;
@@ -89,6 +90,7 @@ mod consent;
 mod deep_link;
 mod event;
 mod mcp_server;
+mod notifications;
 mod model_list;
 mod mux;
 mod sink;
@@ -335,49 +337,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AppEvent::Mouse(mouse) => {
                     use crossterm::event::MouseEventKind;
                     match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            // Scrolling moves content under a screen-anchored
-                            // drag selection; drop the stale highlight.
-                            app.screen_selection = None;
-                            match &mut app.active_view {
-                                app::ActiveView::Assistant => app.assistant_state.scroll_up(3),
-                                app::ActiveView::Logs(logs) => logs.scroll_up(3),
-                                app::ActiveView::Describe(desc) => desc.scroll_up(3),
-                                app::ActiveView::Yaml(yaml) => yaml.scroll_up(3),
-                                app::ActiveView::Table(table) => table.select_prev(),
-                                app::ActiveView::Helm(helm) => helm.select_prev(),
-                                app::ActiveView::HelmDetail(detail) => {
-                                    if detail.active_tab == views::HelmDetailTab::Revisions {
-                                        detail.select_prev_revision();
-                                    } else {
-                                        detail.scroll_up(3);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        MouseEventKind::ScrollDown => {
-                            app.screen_selection = None;
-                            match &mut app.active_view {
-                                app::ActiveView::Assistant => app.assistant_state.scroll_down(3),
-                                app::ActiveView::Logs(logs) => logs.scroll_down(3),
-                                app::ActiveView::Describe(desc) => desc.scroll_down(3),
-                                app::ActiveView::Yaml(yaml) => yaml.scroll_down(3),
-                                app::ActiveView::Table(table) => table.select_next(),
-                                app::ActiveView::Helm(helm) => helm.select_next(),
-                                app::ActiveView::HelmDetail(detail) => {
-                                    if detail.active_tab == views::HelmDetailTab::Revisions {
-                                        detail.select_next_revision();
-                                    } else {
-                                        detail.scroll_down(3);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        _ => {
-                            app.handle_mouse(mouse).await;
-                        }
+                        MouseEventKind::ScrollUp => app.handle_wheel(true),
+                        MouseEventKind::ScrollDown => app.handle_wheel(false),
+                        _ => app.handle_mouse(mouse).await,
                     }
                 }
                 AppEvent::Paste(text) => {
@@ -530,6 +492,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 AppEvent::TopologyResult { context, namespaces, result } => {
                     app.handle_topology_result(&context, namespaces, result);
+                }
+                AppEvent::CostResult { request, context, result } => {
+                    app.handle_cost_reply(request, &context, result);
+                }
+                AppEvent::CostInstallStep { context, step } => {
+                    app.handle_cost_install_step(&context, step);
+                }
+                AppEvent::CostInstallDone { context, result } => {
+                    app.handle_cost_install_done(&context, result);
                 }
                 AppEvent::GpuInfoResult { context, result } => {
                     app.handle_gpu_info_result(&context, result);

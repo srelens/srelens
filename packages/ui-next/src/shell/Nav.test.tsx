@@ -445,7 +445,7 @@ describe("Nav arrangement", () => {
       "—",
       "Workloads", "Config", "Network", "Storage", "Access control", "Custom resources",
       "—",
-      "Flux", "Helm releases", "Port forwards", "Topology", "Incidents", "Agent",
+      "Flux", "Helm releases", "Port forwards", "Topology", "Access explorer", "Incidents", "Agent",
     ]);
     expect(screen.queryByRole("treeitem", { name: "Home" })).toBeNull();
   });

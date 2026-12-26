@@ -131,6 +131,68 @@ describe("Combobox", () => {
     expect(screen.getByPlaceholderText("Search scopes…")).toBeDefined();
   });
 
+  describe("with a custom value allowed", () => {
+    const custom = (typed: string) => (typed.includes(" ") ? null : `Use ${typed}`);
+
+    it("offers what was typed, after the options that match it", async () => {
+      const onValueChange = vi.fn();
+      open({ onValueChange, custom });
+      await userEvent.click(trigger());
+      expect(rows()).toEqual(["Everything", "alpha", "Beta service", "gamma"]);
+      await userEvent.type(screen.getByRole("combobox", { name: "" }), " a ");
+      expect(rows().at(-1)).toBe("Use a");
+      expect(rows().length).toBeGreaterThan(1);
+      // Enter takes a match before the text as typed.
+      expect(screen.getByRole("option", { name: "alpha" }).getAttribute("aria-selected")).toBe("true");
+      await userEvent.click(screen.getByRole("option", { name: "Use a" }));
+      expect(onValueChange).toHaveBeenCalledWith("a");
+      expect(screen.queryByRole("option")).toBeNull();
+    });
+
+    it("can be chosen from the keyboard when nothing matches", async () => {
+      const onValueChange = vi.fn();
+      open({ onValueChange, custom });
+      await userEvent.click(trigger());
+      await userEvent.keyboard("zed{Enter}");
+      expect(onValueChange).toHaveBeenCalledWith("zed");
+    });
+
+    it.each([
+      ["an empty list", []],
+      ["a list where nothing matches", [{ value: "alpha" }, { value: "gamma" }]],
+      ["a list whose matches run out", [{ value: "zebra" }, { value: "zeta" }]],
+    ])("keeps the typed row highlighted for Enter in %s", async (_, options) => {
+      const onValueChange = vi.fn();
+      open({ onValueChange, custom, options });
+      await userEvent.click(trigger());
+      for (const key of "zed@example") {
+        await userEvent.keyboard(key);
+        expect(document.querySelectorAll('[role="option"][aria-selected="true"]')).toHaveLength(1);
+      }
+      await userEvent.keyboard("{Enter}");
+      expect(onValueChange).toHaveBeenCalledWith("zed@example");
+    });
+
+    it("takes pasted text with Enter", async () => {
+      const onValueChange = vi.fn();
+      open({ onValueChange, custom, options: [] });
+      await userEvent.click(trigger());
+      await userEvent.paste("zed@example");
+      await userEvent.keyboard("{Enter}");
+      expect(onValueChange).toHaveBeenCalledWith("zed@example");
+    });
+
+    it("leaves an option's own value to the option, and refuses what the caller refuses", async () => {
+      open({ custom });
+      await userEvent.click(trigger());
+      await userEvent.keyboard("gamma");
+      expect(rows()).toEqual(["gamma"]);
+      await userEvent.keyboard(" ray");
+      expect(screen.queryByRole("option")).toBeNull();
+      expect(screen.getByText("No results")).toBeDefined();
+    });
+  });
+
   it("shows the empty state when there is nothing to choose from", async () => {
     open({ options: [] });
     await userEvent.click(trigger());

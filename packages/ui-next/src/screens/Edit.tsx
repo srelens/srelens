@@ -36,6 +36,7 @@ import { parseEditRoute, parseNewRoute, type EditRouteParts } from "../lib/detai
 import { FailureAlert } from "../lib/errorCopy";
 import { collapseDiff, diffCounts } from "../lib/diffCollapse";
 import { keysAt, schemaCompletions, useManifestSchema } from "../lib/manifestSchema";
+import { useTabState } from "../lib/tabState";
 import { useResource } from "../lib/useResource";
 import { EditAnalysis, ProblemsDot, type DryRunState } from "./EditAnalysis";
 import { NamespaceChoice, NoClusterScreen } from "./resourceShell";
@@ -98,9 +99,9 @@ export function EditResource({ route }: { route: string }) {
   // away, and made the gate see pinned === live — so Apply and Delete went to
   // the new cluster without the moved-cluster warning this screen promises.
   return parts ? (
-    <EditExisting key={route} context={context} parts={parts} />
+    <EditExisting key={route} route={route} context={context} parts={parts} />
   ) : (
-    <NewResource key={route} context={context} cluster={created?.cluster} />
+    <NewResource key={route} route={route} context={context} cluster={created?.cluster} />
   );
 }
 
@@ -444,12 +445,12 @@ function Changes({ docs, computing, error }: { docs: DiffDoc[] | null; computing
   );
 }
 
-function EditExisting({ context, parts }: { context: ClusterContext; parts: EditRouteParts }) {
+function EditExisting({ route, context, parts }: { route: string; context: ClusterContext; parts: EditRouteParts }) {
   // The cluster this tab is FOR: the one in the route, which is the one the
   // resource was picked on. Reads and writes go here, whatever the rail does
   // later. Only a route an earlier build persisted has no cluster in it, and
   // that one pins whatever the rail was on when the tab came back.
-  const [pinned] = useState(parts.cluster ?? context.name);
+  const [pinned] = useTabState(route, "pinned", () => parts.cluster ?? context.name);
   const { kind, namespace, name } = parts;
 
   // Custom when the route says so — a group is carried only for a custom
@@ -468,6 +469,10 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
    */
   const isSecret = !custom && kind === "Secret";
 
+  // Counts the applies that landed. Kept with the tab, so that one still
+  // running through a lock and an unlock makes the editor mounted NOW read the
+  // manifest again, not the one that sent it.
+  const [applies, setApplies] = useTabState(route, "applies", () => 0);
   const manifest = useResource(
     async () => {
       if (isSecret) {
@@ -487,7 +492,7 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
       if (out.error) throw new Error(out.error);
       return out.yaml ?? "";
     },
-    [pinned, kind, namespace, name],
+    [pinned, kind, namespace, name, applies],
     // An empty manifest is still a manifest that loaded.
     () => false,
   );
@@ -495,11 +500,22 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
 
   // `null` is "the reader has not typed": the editor shows the live manifest,
   // Apply is off, and a reload from the cluster is not a lost draft.
-  const [draft, setDraft] = useState<string | null>(null);
-  const yaml = draft ?? live ?? "";
-  const dirty = draft !== null && draft !== live;
+  //
+  // Kept with the tab, so a lock does not lose it — and with the
+  // resourceVersion it was typed over, because the manifest is read again
+  // after the unlock: compared with that newer read, an object that changed
+  // while the workspace was locked would pass for unchanged.
+  const [draft, setDraft] = useTabState<{ yaml: string; rv: string | null } | null>(route, "draft", () => null);
+  const yaml = draft?.yaml ?? live ?? "";
+  const dirty = draft !== null && draft.yaml !== live;
+  /**
+   * Drop the draft a finished write was about, and no other: after a lock and
+   * an unlock the reader can type on while that write is still running.
+   */
+  const settleDraft = () => setDraft((now) => (now?.yaml === draft?.yaml ? null : now));
   const analysis = useAnalysis(pinned, yaml);
-  const loadedRv = useMemo(() => parseResourceVersion(manifest.data ?? ""), [manifest.data]);
+  const liveRv = useMemo(() => parseResourceVersion(manifest.data ?? ""), [manifest.data]);
+  const loadedRv = draft ? draft.rv : liveRv;
 
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -516,12 +532,12 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
     onApplied: () => {
       // The live object is now what was typed; the draft has nothing left to
       // say and the next load is the new baseline for "changed elsewhere".
-      setDraft(null);
+      settleDraft();
       setConfirming(false);
       // The panel closes with the draft it was comparing; left open, the
       // button read "Hide changes" over no panel at all.
       setShowChanges(false);
-      manifest.reload();
+      setApplies((n) => n + 1);
     },
   });
 
@@ -595,6 +611,7 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
       setDeleteError(describeError(out.error).detail);
       return;
     }
+    settleDraft();
     setDeleting(false);
     setDeleted(true);
     notify.success(`Deleted ${kind} ${name}`);
@@ -699,7 +716,7 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
       <div className="flex h-full min-h-0 flex-col">
         <div className="flex flex-col gap-2 px-4 pt-3 empty:hidden">
           {manifest.status === "error" && (
-            <FailureAlert title={`Could not load ${kind} ${name}`} error={manifest.error} />
+            <FailureAlert title={`Could not load ${kind} ${name}`} error={manifest.error} onRetry={manifest.reload} />
           )}
           <Conflicts
             conflicts={editor.conflicts}
@@ -722,12 +739,14 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
               card floating in a design that has none. Prose still gets a
               gutter; a document does not. */}
           <div className="min-h-0 min-w-0 flex-1">
-            {manifest.status === "loading" ? (
+            {/* A draft is shown whatever the read says: after an unlock the
+                cluster may not answer, and the text is still the reader's. */}
+            {draft === null && manifest.status === "loading" ? (
               <LoadingState label="Loading the manifest" />
-            ) : manifest.status === "error" ? null : (
+            ) : draft === null && manifest.status === "error" ? null : (
               <CodeEditor
                 value={yaml}
-                onChange={setDraft}
+                onChange={(text) => setDraft((now) => ({ yaml: text, rv: now ? now.rv : liveRv }))}
                 language="yaml"
                 fill
                 flush
@@ -918,16 +937,18 @@ metadata:
 
 export const TEMPLATE_ORDER = ["Deployment", "Service", "ConfigMap", "Secret", "Ingress", "Namespace", "Blank"];
 
-function NewResource({ context, cluster }: { context: ClusterContext; cluster?: string }) {
+function NewResource({ route, context, cluster }: { route: string; context: ClusterContext; cluster?: string }) {
   // The cluster in the route — the one the reader pressed New on — or, on the
   // bare `/new`, whatever the rail is on now. See `newRoute`.
-  const [pinned] = useState(cluster ?? context.name);
+  const [pinned] = useTabState(route, "pinned", () => cluster ?? context.name);
   const { namespaces } = useNamespaceOptions(pinned, getKubeconfigFiles());
   const options = namespaces ?? [];
 
-  const [namespace, setNamespace] = useState("default");
-  const [template, setTemplate] = useState(TEMPLATE_ORDER[0]);
-  const [yaml, setYaml] = useState(() => TEMPLATES[TEMPLATE_ORDER[0]](namespace));
+  // All three kept with the tab, so a lock does not lose them: whether the
+  // draft is still the untouched template is read from them together.
+  const [namespace, setNamespace] = useTabState(route, "namespace", () => "default");
+  const [template, setTemplate] = useTabState(route, "template", () => TEMPLATE_ORDER[0]);
+  const [yaml, setYaml] = useTabState(route, "yaml", () => TEMPLATES[TEMPLATE_ORDER[0]](namespace));
   // Once the cluster's namespaces are known, a `default` that does not exist
   // there is swapped for one that does — but only while the draft is still
   // the untouched template, so a reader who has typed keeps what they typed.

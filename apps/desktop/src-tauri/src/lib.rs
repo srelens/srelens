@@ -49,7 +49,7 @@ use bridge::{invoke_capability, AppAudit, AppRegistry};
 use bundle_cmd::{bundle_export, bundle_import, bundle_pick_file, bundle_preview};
 use exec::{exec_close, exec_input, exec_resize, start_pod_exec};
 use external::open_external;
-use files::{pick_kubeconfig_files, save_pasted_kubeconfig, save_text_file};
+use files::{pick_kubeconfig_files, save_bytes_file, save_pasted_kubeconfig, save_text_file};
 use forward::{list_forwards, start_port_forward, stop_port_forward};
 use helm::{helm_op_close, start_helm_op};
 use logs::{export_log_spool, quit as quit_logs, read_log_spool, start_log_stream, stop_log_stream};
@@ -561,6 +561,7 @@ pub fn run() {
             read_log_spool,
             export_log_spool,
             save_text_file,
+            save_bytes_file,
             open_external,
             pick_kubeconfig_files,
             save_pasted_kubeconfig,
@@ -662,23 +663,6 @@ pub fn registry_for(
     secrets: std::sync::Arc<extension_secrets::VaultSecretStore>,
 ) -> srelens_capability::Registry {
     registry_and_app_streams_for(cache, kubeconfig_paths, settings_path, secrets).0
-}
-
-/// [`registry_for`], for an MCP server: the registry, and installed apps' operations as
-/// tools (#574) to serve beside it with `McpServer::with_app_tools`. `None` when there is
-/// no settings path, so no apps either.
-pub fn mcp_registry_for(
-    cache: std::sync::Arc<ClientCache>,
-    kubeconfig_paths: Vec<std::path::PathBuf>,
-    settings_path: Option<std::path::PathBuf>,
-    secrets: std::sync::Arc<extension_secrets::VaultSecretStore>,
-) -> (
-    srelens_capability::Registry,
-    Option<std::sync::Arc<srelens_registry::AppTools>>,
-) {
-    let (registry, streams) =
-        registry_and_app_streams_for(cache, kubeconfig_paths, settings_path, secrets);
-    (registry, streams.map(|streams| streams.app_tools()))
 }
 
 /// [`registry_for`], plus the app streams (#565) the GUI opens streams through.

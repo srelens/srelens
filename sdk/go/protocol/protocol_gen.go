@@ -117,7 +117,7 @@ type HostConnectParams struct {
 	Tunnel     uint64     `json:"tunnel"`
 }
 
-// HostConnectResult: The answer to `host/connect`: the pod the tunnel reaches (a service's resolves to one of its ready pods).
+// HostConnectResult: The answer to `host/connect`: the pod the tunnel reaches (a service's resolves to one of its running pods, ready or not).
 type HostConnectResult struct {
 	Pod string `json:"pod"`
 }

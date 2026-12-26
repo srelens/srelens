@@ -52,9 +52,13 @@ function subscribe(listener: () => void): () => void {
 // snapshots by identity and would re-render forever on a fresh number.
 const getSnapshot = () => now;
 
-/** The shared ticking clock, for anything else that must re-derive on time. */
-export function useNow(): number {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+/**
+ * The shared ticking clock, for anything else that must re-derive on time.
+ * With `stepMs` it moves, and re-renders its caller, only that often.
+ */
+export function useNow(stepMs = 1): number {
+  const snapshot = () => getSnapshot() - (getSnapshot() % stepMs);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 /**

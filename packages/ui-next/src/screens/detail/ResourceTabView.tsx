@@ -8,6 +8,7 @@ import { LoadingState } from "@srelens/ui-kit";
 import { FailureState } from "../../lib/errorCopy";
 import { CUSTOM_RESOURCE_ACTIONS } from "../../lib/kinds/custom";
 import { DetailActions } from "./DetailActions";
+import { SecretDownloadMenu } from "./SecretBody";
 import { factsBelow, useMetricTiles } from "./metricTiles";
 import { ResourceTabFrame, TabFacts, TabMetadata, type Tile } from "./ResourceFrame";
 import { SectionMemory } from "./Section";
@@ -142,24 +143,28 @@ export function ResourceTabView({ context, kind, group, namespace, name }: Resou
       {active === PANE_DETAILS && <ExtensionResourceSlot context={context} kind={object.kind ?? kind} group={object.apiVersion?.includes("/") ? object.apiVersion.split("/")[0] : ""} namespace={namespace} name={name} />}
     </>,
     tiles,
-    <DetailActions
-      host="tab"
-      context={context}
-      kind={kind}
-      group={group}
-      namespace={namespace}
-      name={name}
-      // A kind outside `K8S_KIND` has no descriptor at all — the
-      // custom-resource case — so it inherits `customDescriptor`'s own
-      // action set, Delete withheld and all.
-      actions={descriptor?.actions ?? CUSTOM_RESOURCE_ACTIONS}
-      flagged={statusLine?.flagged ?? false}
-      suspended={object.spec?.suspend === true}
-      unschedulable={object.spec?.unschedulable === true}
-      // Those two are read off this pane's object, so a write made from the
-      // bar has to bring a new one: without it a node cordoned from here
-      // went on being offered Cordon.
-      onChanged={subject.refresh}
-    />,
+    <>
+      {/* A TLS Secret's file formats (#1128): nothing for any other kind. */}
+      {subject.isSecret && <SecretDownloadMenu object={object} context={context} />}
+      <DetailActions
+        host="tab"
+        context={context}
+        kind={kind}
+        group={group}
+        namespace={namespace}
+        name={name}
+        // A kind outside `K8S_KIND` has no descriptor at all — the
+        // custom-resource case — so it inherits `customDescriptor`'s own
+        // action set, Delete withheld and all.
+        actions={descriptor?.actions ?? CUSTOM_RESOURCE_ACTIONS}
+        flagged={statusLine?.flagged ?? false}
+        suspended={object.spec?.suspend === true}
+        unschedulable={object.spec?.unschedulable === true}
+        // Those two are read off this pane's object, so a write made from the
+        // bar has to bring a new one: without it a node cordoned from here
+        // went on being offered Cordon.
+        onChanged={subject.refresh}
+      />
+    </>,
   );
 }

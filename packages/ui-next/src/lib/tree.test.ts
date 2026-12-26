@@ -78,14 +78,14 @@ describe("navNodes", () => {
     expect(ids(tree)).toEqual([
       "route:/overview", "route:/problems", "kind:nodes", "kind:namespaces", "kind:events",
       "workloads", "config", "network", "storage", "access", "crds",
-      "extension:flux", "route:/helm", "route:/forwards", "route:/topology", "route:/incidents", "route:/agent",
+      "extension:flux", "route:/helm", "route:/forwards", "route:/topology", "route:/access", "route:/incidents", "route:/agent",
     ]);
     expect(tree.map((n) => n.band)).toEqual([
       ...Array(5).fill("cluster"),
       ...Array(6).fill("resources"),
-      ...Array(6).fill("tools"),
+      ...Array(7).fill("tools"),
     ]);
-    expect(labels(tree.slice(11))).toEqual(["Flux", "Helm releases", "Port forwards", "Topology", "Incidents", "Agent"]);
+    expect(labels(tree.slice(11))).toEqual(["Flux", "Helm releases", "Port forwards", "Topology", "Access explorer", "Incidents", "Agent"]);
   });
 
   it("has no Home: that is a new tab's start screen, not a place in a cluster", () => {

@@ -16,6 +16,9 @@ vi.mock("../../lib/helmOps", async (orig) => ({
 }));
 
 import type { ClusterContext, HelmRevision } from "@srelens/core";
+import { TabScope } from "../../lib/tabScope";
+import * as tabs from "../../lib/tabsStore";
+import { lockWorkspace, resetLock } from "../../shell/LockGate";
 import { HelmOpDialog, helmArgv, helmCommand, releaseNameError } from "./HelmOpDialog";
 import { resetContexts, setContexts } from "../../lib/clusters";
 import { defaultState } from "../../lib/tabs";
@@ -897,5 +900,92 @@ describe("HelmOpDialog — on a protected cluster (#101)", () => {
 
     await userEvent.type(clusterField(), CONTEXT);
     expect(button("Uninstall").disabled).toBe(false);
+  });
+});
+
+/** The lock screen replaces the tabs, so a lock unmounts the dialog (#367). */
+describe("HelmOpDialog behind the lock screen", () => {
+  let tab: string;
+  beforeEach(() => {
+    resetLock();
+    tabs.setState(defaultState([]));
+    tabs.openTab("/helm");
+    tab = tabs.currentWorkspace().activeId;
+  });
+  afterEach(resetLock);
+
+  const mount = (props: Partial<Parameters<typeof HelmOpDialog>[0]>) =>
+    render(
+      <TabScope.Provider value={tab}>
+        <HelmOpDialog
+          kind="install" context={CONTEXT} namespace={NAMESPACE} release="" onClose={() => {}} {...props}
+        />
+      </TabScope.Provider>,
+    );
+  function lock(view: { unmount(): void }) {
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+  }
+  const value = (label: string | RegExp) => (screen.getByLabelText(label) as HTMLInputElement).value;
+
+  it("keeps an install as it was filled in, values included", async () => {
+    const view = mount({ values: "replicas: 7" });
+    await userEvent.type(field("Release name"), "shop");
+    await userEvent.type(field("Namespace"), "-two");
+    await userEvent.type(field("Chart"), "bitnami/nginx");
+    await userEvent.type(hintedField("Chart version"), "18.3.0");
+    await userEvent.click(screen.getByRole("switch", { name: /atomic/ }));
+    lock(view);
+    // The editor's text is the dialog's own by now, not what it opened on.
+    mount({ values: "replicas: 1" });
+    expect(value("Release name")).toBe("shop");
+    expect(value("Namespace")).toBe(`${NAMESPACE}-two`);
+    expect(value("Chart")).toBe("bitnami/nginx");
+    expect(value(/^Chart version/)).toBe("18.3.0");
+    expect(screen.getByRole("switch", { name: /atomic/ }).getAttribute("aria-checked")).toBe("true");
+    expect(document.querySelector(".cm-content")?.textContent).toContain("replicas: 7");
+  });
+
+  it("starts afresh after a cancel", async () => {
+    const view = mount({});
+    await userEvent.type(field("Release name"), "shop");
+    view.unmount();
+    mount({});
+    expect(value("Release name")).toBe("");
+  });
+
+  it("asks an uninstall's question again", async () => {
+    const view = mount({ kind: "uninstall", release: RELEASE });
+    await userEvent.type(field(`Type ${RELEASE} to confirm`), RELEASE);
+    expect(button("Uninstall").disabled).toBe(false);
+    lock(view);
+    mount({ kind: "uninstall", release: RELEASE });
+    expect(button("Uninstall").disabled).toBe(true);
+  });
+
+  it("asks a rollback's question again, for the revision that was typed", async () => {
+    const view = mount({ kind: "rollback", release: RELEASE });
+    await userEvent.type(hintedField("Target revision"), "3");
+    await userEvent.click(screen.getByRole("checkbox"));
+    expect(button("Roll back to 3").disabled).toBe(false);
+    lock(view);
+    mount({ kind: "rollback", release: RELEASE });
+    expect(button("Roll back to 3").disabled).toBe(true);
+  });
+});
+
+describe("HelmOpDialog on a release that has moved on", () => {
+  const moved = /is at revision 6 now/i;
+
+  it("says so on an upgrade, whose values are the older revision's", () => {
+    open({ kind: "upgrade", revision: 5, latestRevision: 6 });
+    expect(screen.getByText(moved)).toBeTruthy();
+  });
+
+  it("says nothing while the revision is the one it opened on, or is not known", () => {
+    open({ kind: "upgrade", revision: 6, latestRevision: 6 });
+    open({ kind: "upgrade", revision: 5 });
+    expect(screen.queryByText(moved)).toBeNull();
   });
 });

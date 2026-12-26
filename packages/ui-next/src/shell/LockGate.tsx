@@ -47,7 +47,8 @@ import { FailureAlert, friendly } from "../lib/errorCopy";
  *
  * **What this costs, said plainly.** Unmounting the children throws away DOM
  * state the tab bodies hold: a terminal's rendered scrollback, a table's scroll
- * position, an unsent form. Everything srelens treats as session state lives in
+ * position, an unsent form. (The manifest editor, the Helm dialog and a Secret's
+ * value being edited are put aside instead: `lib/tabState`.) Everything srelens treats as session state lives in
  * module-level stores instead (`tabsStore`, the forwards store, the sessions
  * store) and comes back when the cover lifts, and the backend keeps forwarding
  * and keeps its PTYs alive throughout. That trade is deliberate: the spec's
@@ -69,8 +70,8 @@ import { FailureAlert, friendly } from "../lib/errorCopy";
  * places a value can hide out of the visible text (a placeholder, a name, a
  * title, a pre-filled field).
  *
- * **Auto-lock is not built** (#367): no idle timer, and no `Lock on launch`
- * switch — no process carries the derived key across a launch, so the vault is
+ * **The idle lock is `useIdleLock`** (#367), and raises this same cover. There
+ * is no `Lock on launch` switch — no process carries the derived key across a launch, so the vault is
  * *always* sealed at launch and this gate always asks (for the passphrase, or
  * for the biometric skip where a copy of the key was put in the platform
  * store). That is not a missing preference; a switch for it would imply it

@@ -36,6 +36,7 @@ import { descriptorFor } from "../lib/kinds/descriptors";
 import { addNamespace, useRowRefocus, withNamespaceSelect } from "../lib/kinds/namespaceCell";
 import { withRowAffordances } from "../lib/kinds/rowAffordances";
 import { rowKey, type KindDescriptor, type ListRow } from "../lib/kinds/types";
+import { useLockState } from "../lib/tabState";
 import { clampPeekWidth, savePeekWidth, setPeekWidth, usePeekBounds, usePeekWidth } from "../lib/peekWidth";
 import { useResourceList } from "../lib/resourceList";
 import { describe, isBuiltInKind } from "../lib/routes";
@@ -294,8 +295,11 @@ function KindList({
   // change. `useObject` is keyed on the primitives below and would not refetch
   // either way, but a re-render per click of a list that already answers is
   // work nobody asked for, and holding the identity stable says so.
-  const [peek, setPeek] = useState<{ context: string; namespace: string | null; name: string } | null>(
-    null,
+  //
+  // Kept through a lock, because a Secret's value can be half edited in it.
+  const [peek, setPeek] = useLockState<{ context: string; namespace: string | null; name: string } | null>(
+    "peek",
+    () => null,
   );
 
   /**

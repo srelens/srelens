@@ -31,6 +31,7 @@ import { ROW_ACTION_LABEL } from "../lib/kinds/rowActions";
 import type { KindActions, ListRow } from "../lib/kinds/types";
 import { onSessionSettled, startLocalSession, startPodSession } from "../lib/sessions";
 import { openTab } from "../lib/tabsStore";
+import { accessRoute } from "../lib/accessRoute";
 import { openOnNamedCluster } from "../lib/openCluster";
 import { isContextPaused, useDismissOnPause } from "../lib/pausedContext";
 import { protectionFor } from "../lib/protection";
@@ -554,6 +555,14 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
           // rule `open` follows for every confirm. See {@link Forwarding}.
           setForwarding({ row, context });
         },
+      });
+    }
+    if (actions.access) {
+      list.push({
+        label: ROW_ACTION_LABEL.access,
+        icon: Icons.access,
+        // Like the logs: the explorer follows the rail.
+        onPick: () => openOnNamedCluster(context, accessRoute(ns, row.name)),
       });
     }
     list.push({

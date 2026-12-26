@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { fireEvent } from "@testing-library/react";
 import type { HostNotice } from "@srelens/core";
 import type { PendingClusterTerminal } from "../lib/clusterTerminal";
+import { __resetHelmOpsForTests, getHelmOps, startHelmOperation } from "../lib/helmOps";
 import { extensionClusterRoute, extensionOperationRoute, extensionRoute, notify, saveUpdateChannel, setNotifier } from "@srelens/core";
 
 // `vi.hoisted` because `vi.mock` is hoisted above every declaration in the
@@ -41,6 +42,7 @@ const {
   updateCheck,
   closeCurrentWindow,
   refreshSetting,
+  closeHelm,
   bus,
 } = vi.hoisted(() => ({
   listContexts: vi.fn(),
@@ -89,6 +91,8 @@ const {
   // Core's re-read of one settings key: a context window asks for main's
   // saved workspaces when it is focused (#101).
   refreshSetting: vi.fn<(key: string) => Promise<void>>(async () => {}),
+  // Closing a helm operation's handle kills helm (`lib/helmOps`).
+  closeHelm: vi.fn(),
   // The backend event bus, captured per channel so a test can emit exactly
   // what `mcp_confirm.rs` emits.
   //
@@ -115,6 +119,7 @@ vi.mock("@srelens/core", async (importOriginal) => {
     isApplePlatform: () => isApplePlatform(),
     isTauri: () => isTauri(),
     closeCurrentWindow: () => closeCurrentWindow(),
+    startHelmOp: async () => ({ close: closeHelm }),
     refreshSetting: (key: string) => refreshSetting(key),
     loadKubeconfigFiles: () => loadKubeconfigFiles(),
     vaultStatus: () => vaultStatus(),
@@ -136,6 +141,10 @@ vi.mock("@srelens/core", async (importOriginal) => {
     getObject: (...a: Parameters<typeof real.getObject>) => {
       getObjectSpy(...a);
       return real.getObject(...a);
+    },
+    // Tauri's `emit` reaches every listener, the sending window's included.
+    broadcast: async (channel: string) => {
+      for (const handler of bus.get(channel) ?? []) handler(null);
     },
     on: (channel: string, handler: (payload: unknown) => void) => {
       const handlers = bus.get(channel) ?? new Set<(payload: unknown) => void>();
@@ -1790,6 +1799,72 @@ describe("Window lock cover", () => {
     await waitFor(() => expect(vaultLock).toHaveBeenCalled());
     expect(screen.queryByText("Workspace locked")).toBeNull();
     expect(screen.getByRole("tablist")).toBeTruthy();
+  });
+
+  it("tells the reader when a lock is refused", async () => {
+    vaultLock.mockRejectedValue(new Error("there is no vault to lock"));
+    await booted();
+    fireEvent.keyDown(window, { key: "L", metaKey: true, shiftKey: true });
+    expect(await screen.findByText("The workspace could not be locked")).toBeTruthy();
+  });
+
+  it("seals and covers when the window has been idle, and keeps the tabs", async () => {
+    await booted();
+    act(() => store.openTab("/k/pods", { clusterName: "prod" }));
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      fireEvent.wheel(window);
+      expect(vaultLock).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText("Workspace locked")).toBeTruthy();
+      expect(store.currentWorkspace().tabs).toHaveLength(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("leaves a helm upgrade running behind an idle lock", async () => {
+    await booted();
+    act(() => store.openTab("/helm", { clusterName: "prod" }));
+    await act(async () => {
+      await startHelmOperation({ kind: "upgrade", release: "web", namespace: "default", context: "prod", args: ["upgrade", "web"] });
+    });
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      fireEvent.wheel(window);
+      expect(await screen.findByText("Workspace locked")).toBeTruthy();
+      expect(getHelmOps()).toMatchObject([{ release: "web", state: "running" }]);
+      expect(closeHelm).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+      __resetHelmOpsForTests();
+    }
+  });
+
+  it.each(["the lock chord", "the idle lock"])("brings a half-made manifest back after %s", async (how) => {
+    // jsdom has no layout, and the picker scrolls its list.
+    window.HTMLElement.prototype.scrollIntoView ??= () => {};
+    await booted();
+    act(() => store.openTab("/new/prod", { clusterName: "prod" }));
+    const template = () => screen.getByRole("combobox", { name: "Template" });
+    await userEvent.click(template());
+    await userEvent.click(await screen.findByRole("option", { name: "Service" }));
+    await waitFor(() => expect(template().textContent).toContain("Service"));
+
+    vaultStatus.mockResolvedValue(VAULT_SEALED);
+    if (how === "the idle lock") {
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+      fireEvent.wheel(window);
+      now.mockRestore();
+    } else {
+      fireEvent.keyDown(window, { key: "L", metaKey: true, shiftKey: true });
+    }
+    expect(await screen.findByText("Workspace locked")).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Template", hidden: true })).toBeNull();
+
+    await userEvent.type(screen.getByLabelText("Master passphrase"), "hunter2");
+    vaultStatus.mockResolvedValue(VAULT_OPEN);
+    await userEvent.click(screen.getByRole("button", { name: "Unlock workspace" }));
+    await waitFor(() => expect(template().textContent).toContain("Service"));
   });
 
   it("leaves the lock chord to the browser in web mode, where there is no vault", async () => {

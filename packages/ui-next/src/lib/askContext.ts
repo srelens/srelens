@@ -1,6 +1,7 @@
 import { K8S_KIND } from "@srelens/core";
 import { parseDetailRoute } from "./detailRoute";
 import { parseLogsRoute } from "../screens/Logs";
+import { parseAccessRoute } from "./accessRoute";
 import { isBuiltInKind } from "./routes";
 
 /** The agent screen's own route — the one tab that is not a subject. */
@@ -105,6 +106,8 @@ export function askContextFor(route: string, cluster: string, namespaces: string
   if (logs) {
     return { cluster, namespace: logs.namespace, kind: logs.kind, name: logs.name, surface: "logs" };
   }
+  const access = parseAccessRoute(route);
+  if (access) return { cluster, ...access };
   const detail = parseDetailRoute(route);
   if (detail) {
     // `namespace` is `null` for a cluster-scoped kind — a Node, a

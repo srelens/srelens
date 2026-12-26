@@ -1018,6 +1018,17 @@
         },
         "source": {
           "$ref": "#/definitions/Source"
+        },
+        "update": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Update"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The catalog's newer release of the app (#563), as `extensions.list` reports it from the cached catalog. Recomputed for every list, ignored when read from disk and never written there."
         }
       },
       "required": [
@@ -1585,6 +1596,13 @@
       "additionalProperties": false,
       "description": "A version an update replaced, kept so it can be restored.",
       "properties": {
+        "downgradeFrom": {
+          "description": "The version restoring this one would go back from (#563), when it is older. Recomputed for every list, as [`Installed`]'s `update` is, and never saved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "grants": {
           "items": {
             "type": "string"
@@ -2135,12 +2153,39 @@
         "title"
       ],
       "type": "object"
+    },
+    "Update": {
+      "description": "A catalog release newer than the installed version of its app (#563): what `extensions.catalogManifest` takes to review it.",
+      "properties": {
+        "prerelease": {
+          "type": "boolean"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prerelease",
+        "sha256",
+        "version"
+      ],
+      "type": "object"
     }
   },
   "properties": {
     "allowUnsignedApps": {
       "default": false,
       "type": "boolean"
+    },
+    "highestVersions": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The highest version of each app this host has verified a publisher signature for (#563), by app ID, kept when the app is removed. Written only when it holds one, so an inventory with no signed app stays readable by earlier hosts.",
+      "type": "object"
     },
     "nextRevision": {
       "format": "uint64",

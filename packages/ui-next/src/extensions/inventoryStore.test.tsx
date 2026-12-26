@@ -54,6 +54,22 @@ describe("the app inventory store (#566)", () => {
     expect(result.current.data?.nextRevision).toBe(2);
   });
 
+  it("a reload during an earlier read settles only once its own read has", async () => {
+    const answers: ((data: unknown) => void)[] = [];
+    core.listExtensions.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    const { result } = renderHook(() => useExtensions());
+    let settled = false;
+    void result.current.reload().then(() => { settled = true; });
+    answers[0](inventory(1));
+    await settle();
+    expect(answers).toHaveLength(2);
+    expect(settled).toBe(false);
+    answers[1](inventory(2));
+    await settle();
+    expect(settled).toBe(true);
+    expect(result.current.data?.nextRevision).toBe(2);
+  });
+
   it("stops listening when the last consumer leaves", async () => {
     const { unmount } = renderHook(() => useExtensions());
     await settle();

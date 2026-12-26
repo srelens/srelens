@@ -89,6 +89,7 @@ export const TOOLS: ReadonlyArray<{ id: string; label: string; route: string }> 
   { id: "helmreleases", label: navLabel(RESOURCE_LABELS.helmreleases), route: "/helm" },
   { id: "portforwards", label: navLabel(RESOURCE_LABELS.portforwards), route: "/forwards" },
   { id: "topology", label: "Topology", route: "/topology" },
+  { id: "access", label: "Access explorer", route: "/access" },
   { id: "incidents", label: "Incidents", route: "/incidents" },
   { id: "agent", label: "Agent", route: "/agent" },
 ];
@@ -156,7 +157,7 @@ export interface NavInput {
  * The whole sidebar, in three unlabelled bands (#1001): the cluster itself
  * (Overview, Problems, Nodes, Namespaces, Events), its resources (the kind groups, then
  * Custom resources), then apps and tools (each app, Helm releases, Port
- * forwards, Topology, Incidents, Agent). Apps follow the built-ins, as they do
+ * forwards, Topology, Access explorer, Incidents, Agent). Apps follow the built-ins, as they do
  * in Lens. The kit draws a rule where the band changes.
  */
 export function navNodes({ counts, apps = [], crds, gateway = [], agent }: NavInput): ResourceNode[] {

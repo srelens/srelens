@@ -187,23 +187,14 @@ export interface TableProps<T> {
    * table's own (uncontrolled), which no caller can see. A heading that
    * silently became wrong under sort is worse than no heading at all.
    *
-   * **Known limit: headings and virtualization drift, and this comment is the
-   * only guard there is.** Both facts below are invisible to jsdom — every
-   * rect is zeroed there and the table renders every row — so no test in this
-   * kit can hold them.
+   * **Known limit: headings and virtualization drift.** `topPad`/`bottomPad`
+   * are `count * rowHeight` (see {@link rowPitch}), and a rendered heading's
+   * height is outside that arithmetic. So the scrollTop-to-index mapping drifts
+   * by roughly one heading per group above the window: two groups is a few
+   * pixels and nobody sees it, twenty groups over a long list walks the window
+   * away from the scrollbar.
    *
-   * 1. `topPad`/`bottomPad` are `count * rowHeight` (see {@link rowPitch}), and
-   *    a rendered heading's height is outside that arithmetic. So the
-   *    scrollTop-to-index mapping drifts by roughly one heading per group above
-   *    the window: two groups is a few pixels and nobody sees it, twenty groups
-   *    over a long list walks the window away from the scrollbar.
-   * 2. `rowPitch` samples the first three `tr.tbl-row`, and a heading row is
-   *    not one — but it still occupies space between them. A first group of one
-   *    or two rows therefore puts a heading inside the measured distance and
-   *    the pitch comes out too large, which scales into `scrollHeight` exactly
-   *    the way the short-first-row bug did.
-   *
-   * Neither bites `/connections`: it has two groups and virtualizes only above
+   * It does not bite `/connections`: it has two groups and virtualizes only above
    * 60 rows. A future consumer with many small groups over a long list should
    * expect to fix the padding arithmetic to account for headings rather than
    * assume this works.
@@ -569,8 +560,10 @@ export function Table<T>({
     const measure = () => {
       // Three rects, not one: `rowPitch` needs two interior tops, and three is
       // as many forced layouts as this is allowed to cost on a scroll tick.
-      const sample = Array.from(root.querySelectorAll<HTMLElement>("tbody tr.tbl-row"))
-        .slice(0, 3)
+      const rows = Array.from(root.querySelectorAll<HTMLElement>("tbody tr.tbl-row"));
+      // Two neighbours with no group heading between them, past the first row.
+      const at = rows.findIndex((row, i) => i > 0 && row.nextElementSibling === rows[i + 1]);
+      const sample = (at > 0 ? rows.slice(at - 1, at + 2) : rows.slice(0, 1))
         .map((row) => row.getBoundingClientRect());
       setMetrics({
         scrollTop: parent.scrollTop,

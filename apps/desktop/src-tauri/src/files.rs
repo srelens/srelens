@@ -17,7 +17,22 @@ pub async fn save_text_file<R: Runtime>(
     filename: String,
     content: String,
 ) -> Result<Option<String>, String> {
-    let picked = app.dialog().file().set_file_name(&filename).blocking_save_file();
+    save_with_dialog(&app, &filename, content.as_bytes())
+}
+
+/// [`save_text_file`] for binary content (a DER certificate, #1128), which a
+/// JS string cannot carry intact.
+#[tauri::command]
+pub async fn save_bytes_file<R: Runtime>(
+    app: AppHandle<R>,
+    filename: String,
+    content: Vec<u8>,
+) -> Result<Option<String>, String> {
+    save_with_dialog(&app, &filename, &content)
+}
+
+fn save_with_dialog<R: Runtime>(app: &AppHandle<R>, filename: &str, content: &[u8]) -> Result<Option<String>, String> {
+    let picked = app.dialog().file().set_file_name(filename).blocking_save_file();
     let Some(file) = picked else {
         return Ok(None);
     };

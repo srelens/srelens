@@ -380,7 +380,7 @@ impl<'de> Deserialize<'de> for HostConnectParams {
 }
 
 /// The answer to `host/connect`: the pod the tunnel reaches (a service's
-/// resolves to one of its ready pods).
+/// resolves to one of its running pods, ready or not).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct HostConnectResult {

@@ -206,6 +206,30 @@ pub fn classify_output(out: &HelmRunOut) -> Result<String, String> {
     Err(format!("helm exited with code {}: {}", out.code, detail))
 }
 
+/// Helm's own cluster settings, each of which beats the kubeconfig: inherited
+/// from the user's shell, one would aim the command at another API server or
+/// change who it runs as.
+const HELM_CLUSTER_ENV: [&str; 8] = [
+    "HELM_KUBEAPISERVER",
+    "HELM_KUBEASGROUPS",
+    "HELM_KUBEASUSER",
+    "HELM_KUBECAFILE",
+    "HELM_KUBECONTEXT",
+    "HELM_KUBEINSECURE_SKIP_TLS_VERIFY",
+    "HELM_KUBETLS_SERVER_NAME",
+    "HELM_KUBETOKEN",
+];
+
+/// `helm` against the cluster in `kubeconfig` and no other.
+fn scoped_helm(bin: &std::path::Path, args: &[String], kubeconfig: &std::path::Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args).env("KUBECONFIG", kubeconfig).kill_on_drop(true);
+    for name in HELM_CLUSTER_ENV {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 /// Run the user's `helm` with `args` scoped to `context`, collecting output.
 /// Writes a temp 0600 kubeconfig for `--kubeconfig`/`KUBECONFIG`, removed via
 /// `TempFile`'s `Drop` on every exit path (success, error, or timeout).
@@ -221,11 +245,7 @@ pub async fn run_helm(
     )?);
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(HELM_TIMEOUT_SECS),
-        tokio::process::Command::new(&bin)
-            .args(args)
-            .env("KUBECONFIG", kc.path())
-            .kill_on_drop(true)
-            .output(),
+        scoped_helm(&bin, args, kc.path()).output(),
     )
     .await
     .map_err(|_| format!("helm timed out after {HELM_TIMEOUT_SECS}s"))?
@@ -691,6 +711,26 @@ pub fn helm_search_repo_capability(_cache: Arc<ClientCache>) -> Capability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cluster_scoped_helm_ignores_the_shells_own_cluster_settings() {
+        let cmd = scoped_helm("helm".as_ref(), &["list".to_string()], "/tmp/kc".as_ref());
+        let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        assert_eq!(envs.get("KUBECONFIG".as_ref() as &std::ffi::OsStr), Some(&Some("/tmp/kc".as_ref())));
+        // Spelled out rather than read from the constant, which could lose one.
+        for name in [
+            "HELM_KUBEAPISERVER",
+            "HELM_KUBEASGROUPS",
+            "HELM_KUBEASUSER",
+            "HELM_KUBECAFILE",
+            "HELM_KUBECONTEXT",
+            "HELM_KUBEINSECURE_SKIP_TLS_VERIFY",
+            "HELM_KUBETLS_SERVER_NAME",
+            "HELM_KUBETOKEN",
+        ] {
+            assert_eq!(envs.get(name.as_ref() as &std::ffi::OsStr), Some(&None), "{name} must be removed");
+        }
+    }
     use crate::client_cache::ClientCache;
     use std::sync::Arc;
 

@@ -24,6 +24,7 @@ export const ROW_ACTION_LABEL = {
   logs: "Follow logs",
   shell: "Open shell",
   forward: "Port forward",
+  access: "Show access",
   edit: "Edit",
   copy: "Copy as kubectl",
   suspend: "Suspend",

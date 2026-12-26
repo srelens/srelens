@@ -268,6 +268,7 @@ mod tests {
                 manifest: source.to_string(),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: None,
+                downgrade_from: None,
             },
         )
         .unwrap();
@@ -341,6 +342,7 @@ mod tests {
                 manifest: super::super::tests::manifest_with_status().to_string(),
                 grants: vec!["k8s.listCustomResource".into()],
                 reviewed_revision: None,
+                downgrade_from: None,
             },
         )
         .unwrap()
@@ -402,6 +404,7 @@ mod tests {
                     "k8s.mergePatch".into(),
                 ],
                 reviewed_revision: None,
+                downgrade_from: None,
             },
         )
         .unwrap();

@@ -27,9 +27,9 @@ written for a supported API line. The reinstall goes through permission review a
 lifts the quarantine. It keeps what an update keeps ([below](#updating-an-installed-app)):
 the app's cluster selection and its **Allow plain HTTP to this computer** choice, and a
 saved setting only if the new release still declares it. The current Flux and Argo CD
-releases declare none, so any settings saved under 0.15.0 are dropped. Until there is an
-Updates view ([#563](https://github.com/srelens/srelens/issues/563)), srelens does not
-look for new releases or offer them, so the reinstall is by hand.
+releases declare none, so any settings saved under 0.15.0 are dropped. **Settings → Apps →
+Updates** offers new releases ([distribution.md](distribution.md#updates-and-older-versions)),
+but installs none by itself, so the reinstall is by hand.
 
 API 0.1 and 0.2 are retired without the window that applies from API 1.0
 ([specification.md](specification.md#versioning)).
@@ -58,6 +58,9 @@ versions** restores one:
   review again. One with the same permissions asks for confirmation.
 - The restored version is checked as installing it now would be: against its publisher
   signature, if it had one, and against this host's rules.
+- One older than the installed version, or than the highest version of the app whose
+  signature this host has verified, says so and needs a separate confirmation
+  ([#563](https://github.com/srelens/srelens/issues/563)).
 - Settings are kept as an update keeps them: only those the restored version declares.
   The versions after the restored one are discarded, so going forward again means
   installing the newer release.
@@ -142,7 +145,10 @@ Inventory changes are one-way. A host older than #511 cannot read an inventory w
 by #511 or later, because `developerMode` was removed and `signatureProof` added, and
 older hosts reject both. Since #534 every installed app also records `source`,
 `installedAt` and `history`, so an inventory saved before #534 is not readable either;
-move it aside and reinstall the apps. After such a downgrade, Settings → Apps reports the inventory as
+move it aside and reinstall the apps. Since [#563](https://github.com/srelens/srelens/issues/563)
+the inventory also records the highest verified version of each signed app as
+`highestVersions`, once there is one, and an older host cannot read an inventory that has
+it. After such a downgrade, Settings → Apps reports the inventory as
 unreadable. Upgrade again, or move `settings.extensions.json` aside to start with no
 apps.
 

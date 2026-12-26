@@ -15,6 +15,7 @@ const core = vi.hoisted(() => ({
   listDeployments: vi.fn(),
   listStatefulSets: vi.fn(),
   listDaemonSets: vi.fn(),
+  listEvents: vi.fn(),
   clusterFacts: vi.fn(),
   podCount: vi.fn(),
   cordonNode: vi.fn(),
@@ -62,6 +63,7 @@ import {
   type ClusterFacts,
   type DaemonSetSummary,
   type DeploymentSummary,
+  type EventSummary,
   type K8sObject,
   type NodeSummary,
   type PodOverview,
@@ -73,6 +75,8 @@ import { Overview } from "./Overview";
 import { CACHE_TTL_MS, clearResourceCache } from "../lib/cachedResource";
 import { ConsoleProvider } from "../console";
 import { setClusterAssistant } from "../lib/assistant";
+import type { EventRow } from "../lib/kinds/events";
+import { deriveProblems } from "../lib/problems";
 import { defaultState } from "../lib/tabs";
 import * as store from "../lib/tabsStore";
 import { resetContexts, setContexts, setKubeconfigFiles } from "../lib/clusters";
@@ -157,6 +161,10 @@ function anOverview(pods: PodSummary[], over: Partial<PodOverview> = {}): PodOve
     total: pods.length,
     byNode: [...byNode].map(([node, count]) => ({ node, pods: count })),
     unsettled: pods.filter((p) => p.phase !== "Running" || shortOfReady(p.ready)),
+    // Fully ready and running, so in no list above: only how often it restarted.
+    readyRestarts: pods
+      .filter((p) => p.phase === "Running" && !shortOfReady(p.ready) && p.restarts > 0)
+      .map((p) => p.restarts),
     truncated: false,
     ...over,
   };
@@ -211,6 +219,7 @@ function quiet() {
   core.listDeployments.mockResolvedValue({ deployments: [] });
   core.listStatefulSets.mockResolvedValue({ statefulsets: [] });
   core.listDaemonSets.mockResolvedValue({ daemonsets: [] });
+  core.listEvents.mockResolvedValue({ events: [] });
   core.clusterFacts.mockResolvedValue(NO_FACTS);
   core.podCount.mockResolvedValue({ counts: { running: 4, total: 4 } });
   core.cordonNode.mockResolvedValue({ ok: true });
@@ -264,6 +273,157 @@ const headers = () =>
   Array.from(document.querySelectorAll("thead th")).map((th) => th.textContent?.trim() ?? "");
 const cells = (row: HTMLElement) => Array.from(row.querySelectorAll("td")).map((td) => td.textContent?.trim() ?? "");
 const dialog = () => document.querySelector('[data-slot="dialog-content"]') as HTMLElement | null;
+
+/** A warning event about `object`, `minutesAgo` old. */
+function aWarning(object: string, reason: string, minutesAgo = 5, namespace = "default"): EventSummary {
+  const created = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  return {
+    name: `${namespace}/${object}.${reason}`,
+    namespace,
+    type: "Warning",
+    reason,
+    object,
+    message: `${reason} happened`,
+    created,
+    age: `${minutesAgo}m`,
+    count: 1,
+  } as EventSummary;
+}
+
+describe("Overview — the problem count", () => {
+  it("counts unhealthy pods, nodes and recent warnings, and says how many are critical", async () => {
+    core.listNodes.mockResolvedValue({ nodes: [aNode("n1"), aNode("n2", { unschedulable: true }), aNode("n3")] });
+    core.listEvents.mockResolvedValue({
+      events: [aWarning("Deployment/api", "FailedCreate"), aWarning("Deployment/old", "FailedCreate", 90)],
+    });
+    open();
+
+    // The crash-looping pod, the cordoned node, and the one warning from the last
+    // hour. Core grades a Warning event as danger, so only the node is not critical.
+    await waitFor(() => expect(value("Problems")).toBe("3"));
+    expect(caption("Problems")).toBe("2 critical");
+    expect(tone("Problems")).toBe("sev");
+    expect(core.listEvents).toHaveBeenCalledWith("prod-eu", null);
+  });
+
+  it("agrees with the Problems screen about the same pods", async () => {
+    const pods = [
+      ...PODS,
+      aPod("restarty", "n1", { restarts: 12 }),
+      aPod("settled", "n1", { restarts: 2 }),
+      aPod("unready", "n2", { ready: "0/1" }),
+      aPod("done", "n2", { phase: "Succeeded", ready: "0/1", restarts: 20 }),
+      aPod("starting", "n2", { phase: "Pending", ready: "0/1" }),
+      aPod("stuck", "", { phase: "Pending", ready: "0/1" }),
+    ];
+    const events = [aWarning("Pod/stuck", "FailedScheduling")];
+    core.podOverview.mockResolvedValue({ pods: anOverview(pods) });
+    core.listEvents.mockResolvedValue({ events });
+    open();
+
+    const listed = deriveProblems({ pods, nodes: NODES, events: events as unknown as EventRow[] });
+    expect(listed.map((row) => row.name).sort()).toEqual(["restarty", "stuck", "stuck", "unready", "worker-1"]);
+    await waitFor(() => expect(value("Problems")).toBe(String(listed.length)));
+  });
+
+  it("says none are critical when they are all warnings", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1", { restarts: 30 })]) });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("1"));
+    expect(caption("Problems")).toBe("none critical");
+    expect(tone("Problems")).toBe("warn");
+  });
+
+  it("says none were detected once every source has answered", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")]) });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("0"));
+    expect(caption("Problems")).toBe("none detected");
+    expect(tone("Problems")).toBe("ok");
+  });
+
+  it("gives no figure while a source has still to answer", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")]) });
+    core.listEvents.mockReturnValue(new Promise(() => {}));
+    open();
+
+    await waitFor(() => expect(value("Pods")).toBe("1"));
+    await waitFor(() => expect(value("Nodes")).toBe("3"));
+    expect(value("Problems")).toBe("No reading");
+    expect(caption("Problems")).toBeNull();
+  });
+
+  it("never reads a refused source as no problems", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")]) });
+    core.listEvents.mockResolvedValue({ error: "events is forbidden" });
+    open();
+
+    await waitFor(() => expect(caption("Problems")).toBe("events not checked"));
+    expect(value("Problems")).toBe("No reading");
+    expect(tone("Problems")).toBe("warn");
+  });
+
+  it("counts what it could check as a minimum, and says what it could not", async () => {
+    core.listNodes.mockResolvedValue({ error: "nodes is forbidden" });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("1+"));
+    expect(caption("Problems")).toBe("1 critical · nodes not checked");
+    expect(tone("Problems")).toBe("sev");
+  });
+
+  it("does not call a list that was cut short the whole count", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")], { truncated: true }) });
+    core.listEvents.mockResolvedValue({ events: [aWarning("Deployment/api", "FailedCreate")], truncated: true });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("1+"));
+    expect(caption("Problems")).toBe("1 critical · not everything checked");
+  });
+
+  it("drops a warning once it is an hour old, without being reopened", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      core.listEvents.mockResolvedValue({ events: [aWarning("Deployment/api", "FailedCreate", 59)] });
+      open();
+      await waitFor(() => expect(value("Problems")).toBe("2"));
+
+      act(() => void vi.advanceTimersByTime(120_000));
+
+      expect(value("Problems")).toBe("1");
+      expect(core.listEvents).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says why events were not checked, and checks them again on request", async () => {
+    core.listEvents.mockResolvedValueOnce({ error: "events is forbidden" });
+    open();
+
+    const why = await waitFor(() => screen.getByText(/Could not check events/));
+    expect(why.textContent).toContain("events is forbidden");
+    expect(value("Problems")).toBe("1+");
+
+    await userEvent.click(screen.getByRole("button", { name: "Check events again" }));
+
+    await waitFor(() => expect(value("Problems")).toBe("1"));
+    expect(screen.queryByText(/Could not check events/)).toBeNull();
+  });
+
+  it("opens the Problems screen on this cluster", async () => {
+    const openTab = vi.spyOn(store, "openTab");
+    open();
+    await waitFor(() => expect(value("Problems")).toBe("1"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Problems: 1, 1 critical. Open the list" }));
+
+    expect(openTab).toHaveBeenLastCalledWith("/problems", { clusterName: "prod-eu" });
+    openTab.mockRestore();
+  });
+});
 
 describe("Overview — the capacity strip", () => {
   it("counts the cluster, and says in the caption what is wrong with it", async () => {
@@ -531,6 +691,11 @@ describe("Overview — the nodes table", () => {
     const folded = document.querySelector('[data-slot="raw"]') as HTMLDetailsElement;
     expect(folded.open).toBe(false);
     expect(folded.textContent).toContain("nodes is forbidden");
+
+    // And a way out of it, without leaving the screen.
+    core.listNodes.mockResolvedValue({ nodes: NODES });
+    await userEvent.click(screen.getByRole("button", { name: "Refresh the Overview" }));
+    await waitFor(() => expect(screen.queryByText(/no longer refreshing/i)).toBeNull());
     clock.mockRestore();
   });
 
@@ -1569,6 +1734,7 @@ describe("Overview — a cluster too big to list", () => {
       aPod("crash-0", "worker-000", { namespace: "checkout", ready: "0/1", waitingReason: "CrashLoopBackOff" }),
       aPod("done-0", "worker-001", { namespace: "ops", phase: "Succeeded", ready: "0/1" }),
     ],
+    readyRestarts: [],
     truncated: false,
   };
 
