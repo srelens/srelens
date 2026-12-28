@@ -3,6 +3,7 @@ import { cleanup, render, screen, waitFor, act, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { fireEvent } from "@testing-library/react";
 import type { HostNotice } from "@srelens/core";
+import { setAssistantEnabled } from "../lib/assistant";
 import type { PendingClusterTerminal } from "../lib/clusterTerminal";
 import { __resetHelmOpsForTests, getHelmOps, startHelmOperation } from "../lib/helmOps";
 import { extensionClusterRoute, extensionOperationRoute, extensionRoute, notify, saveUpdateChannel, setNotifier } from "@srelens/core";
@@ -444,6 +445,25 @@ describe("Window boot", () => {
     expect(screen.getByRole("textbox", { name: "Console prompt" })).toBeDefined();
     act(() => { store.setClusterPaused(store.currentWorkspace().id, "prod", true); });
     expect(screen.getByRole("textbox", { name: "Console prompt" })).toBeDefined();
+  });
+
+  it("keeps the command bar on the agent screen where that screen has no agent to ask", async () => {
+    isTauri.mockReturnValue(false);
+    await booted();
+    act(() => { store.openTab("/agent", { clusterName: "prod" }); });
+    expect(screen.getByTestId("agent-desktop-only")).toBeDefined();
+    expect(screen.getAllByRole("textbox", { name: "Console prompt" })).toHaveLength(1);
+  });
+
+  it("keeps the command bar on the agent screen where the assistant is off", async () => {
+    setAssistantEnabled(false);
+    try {
+      await booted();
+      act(() => { store.openTab("/agent", { clusterName: "prod" }); });
+      expect(screen.getAllByRole("textbox", { name: "Console prompt" })).toHaveLength(1);
+    } finally {
+      setAssistantEnabled(true);
+    }
   });
 
   it("does not contact configured clusters until the reader opens one", async () => {

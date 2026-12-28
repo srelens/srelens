@@ -15,7 +15,7 @@ import { logsRoute } from "../screens/Logs";
 import * as tabsStore from "../lib/tabsStore";
 import { setNamespaces } from "../lib/workspace";
 import { lockWorkspace, resetLock, __setKnownVaultMode } from "./LockGate";
-import { extensionClusterResourceRoute, extensionClusterRoute, extensionRoute, type ClusterContext } from "@srelens/core";
+import { describeError, extensionClusterResourceRoute, extensionClusterRoute, extensionRoute, type ClusterContext } from "@srelens/core";
 
 const {
   useAgentRun,
@@ -2074,12 +2074,62 @@ describe("search by name in the palette (#305)", () => {
     expect(prompt().value).toBe("/nginx");
   });
 
-  it("names the kinds it could not search", async () => {
-    listResource.mockImplementation(async (_c: string, kind: string) => (kind === "Secret" ? { error: "forbidden" } : { items: [] }));
+  it("names the kinds it could not search and why, and tries again without losing the query", async () => {
+    listResource.mockImplementation(async (_c: string, kind: string) =>
+      (kind === "Secret" || kind === "Node" ? { error: "connection refused" } : { items: [] }));
     const user = userEvent.setup();
     setup();
-    await user.type(prompt(), "/zzzz");
-    expect(await screen.findByText("Not searched on prod-eu: Secrets")).toBeTruthy();
+    await user.type(prompt(), "/web");
+    const why = describeError("connection refused").detail;
+    expect(await screen.findByText(`Not searched on prod-eu: Secrets, Nodes. ${why}`)).toBeTruthy();
+
+    listResource.mockImplementation(async (_c: string, kind: string) =>
+      ({ items: kind === "Node" ? [{ name: "web-node", namespace: "", age: "1d" }] : [] }));
+    await user.click(screen.getByRole("button", { name: "Search again" }));
+    expect(await screen.findByText("web-node")).toBeTruthy();
+    expect(screen.queryByText(/Not searched/)).toBeNull();
+    expect(prompt().value).toBe("/web");
+  });
+
+  it("opens Settings by name with no cluster in focus", async () => {
+    setContexts([]);
+    tabsStore.setState(defaultState([]));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/settings{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/settings");
+    expect(listResource).not.toHaveBeenCalled();
+  });
+
+  it("runs the command it lists when the slash has a space before it", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "  /deployments");
+    expect(screen.getByRole("button", { name: /^Deployments/ }).getAttribute("aria-current")).toBe("true");
+    await user.keyboard("{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/k/deployments");
+  });
+
+  it("moves the arrows through the rows in the order they are drawn", async () => {
+    installed.plugins = [{ manifest: fluxManifest, enabled: true, revision: 1, grants: [], settings: {}, source: "local", installedAt: 0, history: [] }];
+    try {
+      // An app's page and its action, which the command list builds the other way round.
+      tabsStore.openTab(extensionClusterResourceRoute("prod-eu-id", fluxManifest.id, "helmreleases", "team", "web"));
+      const user = userEvent.setup();
+      setup();
+      await user.type(prompt(), "/helm");
+      const rows = () => screen.getAllByRole("button").filter((b) => b.className.includes("justify-between"));
+      expect(screen.getByText("Apps")).toBeTruthy();
+      expect(screen.getByText("Action")).toBeTruthy();
+      const walked: number[] = [];
+      for (let i = 0; i < rows().length; i++) {
+        walked.push(rows().findIndex((b) => b.getAttribute("aria-current") === "true"));
+        await user.keyboard("{ArrowDown}");
+      }
+      expect(walked).toEqual(rows().map((_, i) => i));
+    } finally {
+      installed.plugins = [];
+    }
   });
 
   it("never offers one cluster's objects under another", async () => {

@@ -65,6 +65,24 @@ const NO_COMMAND_MATCH = "Nothing matches. Press ⏎ to ask the agent instead.";
 /** Where the AI Assistant is off (#968) there is no agent to fall back to. */
 const NO_COMMAND_ONLY = "Nothing matches.";
 
+/**
+ * What a search could not read, one line per reason. A reason worded for each
+ * kind ("no permission to list secrets") is shortened to its title when several
+ * kinds share it.
+ */
+function unsearched(failed: ClusterIndex["failed"]): string[] {
+  const byTitle = new Map<string, { labels: string[]; details: Set<string> }>();
+  for (const { label, error } of failed) {
+    const { title, detail } = describeError(error);
+    const group = byTitle.get(title) ?? { labels: [], details: new Set() };
+    group.labels.push(label);
+    group.details.add(detail);
+    byTitle.set(title, group);
+  }
+  return [...byTitle].map(([title, { labels, details }]) =>
+    `${labels.join(", ")}. ${details.size === 1 ? [...details][0] : title}`);
+}
+
 /** Command palette mode: the matched commands under their
  *  headings — a group with nothing in it draws no heading at all, which is
  *  what lets `Action`/`Go` vanish on a route with no resource for free. */
@@ -464,12 +482,16 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
   // Names on the cluster (#305), read when a search starts and dropped when it
   // ends, so the next search is of the cluster as it is then. Not for a bare
   // slash, which is the command list alone.
-  const query = value.startsWith("/") ? value.slice(1) : "";
+  // Read as it will be submitted: `ConsoleDock` trims before it calls `onSubmit`.
+  const draft = value.trimStart();
+  const commandMode = draft.startsWith("/");
+  const query = commandMode ? draft.slice(1) : "";
   const searchable = context !== "" && !sealed && query.trim() !== "";
   const clusterPaused = isContextPaused(context);
   const clusterLabel = useContextLabel(context, activeCtx?.stableId);
   const chosen = useNamespaces(activeCtx?.stableId);
   const chosenNamespaces = selectsNothing(chosen) ? "" : chosen.join(",");
+  const [searchAttempt, setSearchAttempt] = useState(0);
   const [indexed, setIndexed] = useState<(ClusterIndex & { context: string }) | null>(null);
   useEffect(() => {
     if (!searchable || clusterPaused) return;
@@ -481,17 +503,19 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
       current = false;
       setIndexed(null);
     };
-  }, [searchable, clusterPaused, context, chosenNamespaces]);
+  }, [searchable, clusterPaused, context, chosenNamespaces, searchAttempt]);
   // Checked against the cluster in focus as well: the render that follows a
   // cluster switch comes before the effect above has dropped the old answer.
   const index = indexed?.context === context ? indexed : null;
   const searching = searchable && !clusterPaused && index === null;
   const objects = objectCommands({ context, openTab }, index?.objects ?? [], query);
-  const matched = [
-    ...(context === "" ? [] : screenCommands({ context, openTab, crds: index?.crds ?? [], agent: assistantOn }, query)),
+  const found = [
+    ...screenCommands({ context, openTab, crds: index?.crds ?? [], agent: assistantOn }, query),
     ...matchCommands(commands, query),
     ...objects.commands,
   ];
+  // In the order they are drawn, which is the order the arrows walk.
+  const matched = GROUPS.flatMap((group) => found.filter((c) => c.group === group));
   // The row Enter runs: the first, until the arrows choose another. Held by id
   // and with the query it was chosen under, so rows arriving do not move it and
   // another search starts from its own first row.
@@ -503,7 +527,7 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
     clusterPaused && `${clusterLabel} is paused, so its objects are not searched.`,
     searching && `Searching ${clusterLabel}…`,
     objects.more > 0 && `${objects.more} more match. Type more of the name to narrow it.`,
-    index !== null && index.failed.length > 0 && `Not searched on ${clusterLabel}: ${index.failed.join(", ")}`,
+    ...unsearched(index?.failed ?? []).map((why) => `Not searched on ${clusterLabel}: ${why}`),
   ].filter((note) => note !== false);
 
   /**
@@ -671,7 +695,6 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
   // It used to mount a bespoke `Composer` there, which is what put two input
   // boxes on that screen and made one of them look like a different product.
 
-  const commandMode = value.startsWith("/");
   const exchanges = turns.filter((t) => t.role === "user").length;
 
   let children: ReactNode;
@@ -695,6 +718,13 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
         {notes.map((note) => (
           <p key={note} className="min-w-0 break-words text-xs text-muted">{note}</p>
         ))}
+        {searchable && index !== null && index.failed.length > 0 && (
+          <div>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setSearchAttempt((n) => n + 1)}>
+              Search again
+            </Button>
+          </div>
+        )}
       </div>
     );
   } else if (!desktop) {

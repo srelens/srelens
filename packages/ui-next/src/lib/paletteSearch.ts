@@ -40,8 +40,8 @@ export interface FoundObject {
 export interface ClusterIndex {
   objects: FoundObject[];
   crds: CrdRef[];
-  /** What could not be listed, as the sidebar names it. */
-  failed: string[];
+  /** What could not be listed, as the sidebar names it, and the error it gave. */
+  failed: { label: string; error: string }[];
 }
 
 type SearchDeps = Pick<CommandDeps, "context" | "openTab">;
@@ -55,7 +55,10 @@ function byName<T>(q: string, nameOf: (item: T) => string) {
 const leaves = (nodes: readonly ResourceNode[]): ResourceNode[] =>
   nodes.flatMap((n) => (n.children ? leaves(n.children) : [n]));
 
-/** Every screen the sidebar offers, plus the three it does not list, matched by label. */
+/**
+ * Every screen the sidebar offers, plus the three it does not list, matched by
+ * label. With no cluster in focus, only the ones that need none.
+ */
 export function screenCommands(
   { context, openTab, crds, agent }: SearchDeps & { crds: CrdRef[]; agent: boolean },
   query: string,
@@ -74,7 +77,7 @@ export function screenCommands(
     { id: "route:/settings", label: "Settings", route: "/settings", hint: "", tab: undefined },
   ];
   return screens
-    .filter((s) => s.id === named || s.label.toLowerCase().includes(q))
+    .filter((s) => (context !== "" || s.tab === undefined) && (s.id === named || s.label.toLowerCase().includes(q)))
     .sort((a, b) => Number(b.id === named) - Number(a.id === named) || byName<{ label: string }>(q, (s) => s.label)(a, b))
     .flatMap(({ id, label, route, hint, tab }) =>
       route === null ? [] : [{ id, group: "Open" as const, label, hint, run: () => openTab(route, tab) }]);
@@ -123,8 +126,11 @@ export async function indexCluster(context: string, namespaces: readonly string[
       answers.flatMap((a) => a.items ?? []).map(({ name, namespace }) => ({ kind: SEARCH_KINDS[i], namespace, name }))),
     crds: custom.crds ?? [],
     failed: [
-      ...SEARCH_KINDS.filter((_, i) => kinds[i].some((a) => a.error)).map((k) => navLabel(RESOURCE_LABELS[k])),
-      ...(custom.error ? ["Custom resources"] : []),
+      ...SEARCH_KINDS.flatMap((k, i) => {
+        const error = kinds[i].find((a) => a.error)?.error;
+        return error ? [{ label: navLabel(RESOURCE_LABELS[k]), error }] : [];
+      }),
+      ...(custom.error ? [{ label: "Custom resources", error: custom.error }] : []),
     ],
   };
 }

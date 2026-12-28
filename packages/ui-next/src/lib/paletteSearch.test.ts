@@ -110,6 +110,15 @@ describe("objectCommands", () => {
   });
 });
 
+describe("with no cluster in focus", () => {
+  it("offers only the screens that need none", () => {
+    const labels = (query: string) => screenCommands({ ...deps, context: "", crds: [], agent: true }, query).map((c) => c.label);
+    expect(labels("settings")).toEqual(["Settings"]);
+    expect(labels("home")).toEqual(["Home"]);
+    expect(labels("pods")).toEqual([]);
+  });
+});
+
 describe("indexCluster", () => {
   it("keeps what could be listed, and names what could not", async () => {
     listResource.mockImplementation(async (_c: string, kind: string) =>
@@ -117,7 +126,7 @@ describe("indexCluster", () => {
     listCrds.mockResolvedValue({ error: "forbidden" });
     const index = await indexCluster("prod-eu", []);
     expect(index.objects).toEqual([{ kind: "pods", namespace: "a", name: "web" }]);
-    expect(index.failed).toEqual(["Secrets", "Custom resources"]);
+    expect(index.failed).toEqual([{ label: "Secrets", error: "forbidden" }, { label: "Custom resources", error: "forbidden" }]);
     expect(index.crds).toEqual([]);
   });
 
