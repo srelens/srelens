@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
 import {
+  describeError,
   listChanges,
   plural,
-  rowInSelection,
   selectsNothing,
   type ChangesReport,
   type ClusterContext,
@@ -89,22 +89,18 @@ function ClusterIncidents({ title, context }: { title: string; context: ClusterC
   const [filter, setFilter] = useState("");
 
   const emptyScope = selectsNothing(selection);
-  // The check takes one namespace or all of them. One is asked for by name, so
-  // it works for a reader who may not list the whole cluster.
-  const namespace = selection.length === 1 ? selection[0] : "";
   const changes = useCachedResource(
-    ["incidents", name, since, emptyScope ? "nothing" : `in:${namespace}`].join("\u0000"),
-    () => (emptyScope ? Promise.resolve(NOTHING) : listChanges(name, { since, namespace })),
+    ["incidents", name, since, emptyScope ? "nothing" : `in:${[...selection].sort().join(",")}`].join("\u0000"),
+    () => (emptyScope ? Promise.resolve(NOTHING) : checkNamespaces(name, since, selection)),
     () => false,
   );
   const report = changes.data;
 
   const rows = useMemo(
-    () => (report?.deployments ?? [])
-      .filter((row) => rowInSelection(row.namespace, selection))
+    () => [...(report?.deployments ?? [])]
       // Stable, so the report's own order holds within each half.
       .sort((a, b) => Number(isFailing(b)) - Number(isFailing(a))),
-    [report, selection],
+    [report],
   );
   const failing = rows.filter(isFailing).length;
   const omitted = report?.omitted ?? [];
@@ -150,7 +146,7 @@ function ClusterIncidents({ title, context }: { title: string; context: ClusterC
       )}
       {omitted.length > 0 && (
         <Alert tone="warn" title="Not everything could be checked" className="mx-3 mt-3">
-          {omitted.map((o) => <div key={o.kind}>{o.kind}: {o.reason}</div>)}
+          {omitted.map((o) => <div key={`${o.kind} ${o.reason}`}>{o.kind}: {o.reason}</div>)}
         </Alert>
       )}
       {report && report.argo.state !== "complete" && report.argo.state !== "none" && (
@@ -191,6 +187,25 @@ function ClusterIncidents({ title, context }: { title: string; context: ClusterC
   );
 }
 
+/**
+ * One check for the whole cluster, or one for each namespace in scope: a reader
+ * who may list those namespaces may still be refused the cluster.
+ */
+async function checkNamespaces(context: string, since: string, selection: readonly string[]): Promise<ChangesReport> {
+  if (selection.length <= 1) return listChanges(context, { since, namespace: selection[0] ?? "" });
+  const checks = await Promise.allSettled(selection.map((namespace) => listChanges(context, { since, namespace })));
+  const reports = checks.flatMap((check) => check.status === "fulfilled" ? [check.value] : []);
+  if (reports.length === 0) throw (checks[0] as PromiseRejectedResult).reason;
+  return {
+    deployments: reports.flatMap((report) => report.deployments),
+    omitted: checks.flatMap((check, i) => check.status === "fulfilled"
+      ? check.value.omitted.map((o) => ({ ...o, kind: `${o.kind} in ${selection[i]}` }))
+      : [{ kind: selection[i], reason: describeError(check.reason).detail }]),
+    // They all ask the same Argo CD, so any that fell short speaks for it.
+    argo: (reports.find((r) => r.argo.state !== "complete" && r.argo.state !== "none") ?? reports[0]).argo,
+  };
+}
+
 function isFailing(row: WorkloadChange): boolean {
   return STATUS[row.incidentStatus]?.failing === true;
 }
@@ -200,17 +215,26 @@ function openWorkload(row: WorkloadChange, context: string) {
 }
 
 function changeLine(row: WorkloadChange): string {
-  if (row.changeKind === "failing") return `No change, last rollout ${row.deployedAge} ago`;
+  if (row.changeKind === "failing") return `No rollout or scale, last rollout ${row.deployedAge} ago`;
   // `scaled` with no detail is the report's word for "something happened to it in
   // the period", which for a CronJob is a run.
   return `${row.changeKind === "scaled" ? row.changeDetail || "Last event" : "Rollout"} ${row.changedAge} ago`;
+}
+
+/** The sync that rolled this workload out, or why none can be named. */
+function argoCause({ gitops, gitopsUnresolved }: WorkloadChange): string | null {
+  if (!gitops) return gitopsUnresolved;
+  const { appName, rollout, rolloutUnmatched } = gitops;
+  if (!rollout) return rolloutUnmatched && `Argo CD ${appName}: ${rolloutUnmatched}`;
+  const revision = rollout.isChart ? rollout.revision : rollout.revision.slice(0, 7);
+  return `Argo CD ${appName} ${rollout.approximate ? "probably " : ""}synced ${revision}`;
 }
 
 function changeCauses(row: WorkloadChange): string {
   return [
     row.imageDiff,
     row.localCause,
-    row.gitops && `Argo CD ${row.gitops.appName} at ${row.gitops.syncRevision}`,
+    argoCause(row),
     ...row.configChanges.map((c) => `${c.kind} ${c.name} changed ${c.age} ago`),
   ].filter(Boolean).join(" · ");
 }

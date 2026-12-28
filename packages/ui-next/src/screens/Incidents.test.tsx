@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SELECTS_NOTHING, type ClusterContext, type WorkloadChange } from "@srelens/core";
+import { SELECTS_NOTHING, describeError, type ClusterContext, type WorkloadChange } from "@srelens/core";
 
 const context: ClusterContext = {
   stableId: "prod-id",
@@ -63,6 +63,7 @@ const change = (appName: string, over: Partial<WorkloadChange> = {}): WorkloadCh
   incidentStatus: "healthy",
   failureDetail: "",
   gitops: null,
+  gitopsUnresolved: null,
   localCause: null,
   errorLogSnippet: null,
   errorLogPod: null,
@@ -115,20 +116,18 @@ describe("Incidents", () => {
     expect(screen.getByText("Changed, not failing")).toBeTruthy();
   });
 
-  it("says when a failing workload did not change, and names config and Argo changes when they did", async () => {
+  it("says when a failing workload did not change, and names config changes when there are any", async () => {
     answer([
       change("old", { incidentStatus: "oomKilled", changeKind: "failing", deployedAge: "64d" }),
       change("cfg", {
         incidentStatus: "configError",
         configChanges: [{ kind: "ConfigMap", name: "settings", age: "3m" }],
-        gitops: { appName: "shop", syncRevision: "abc1234" },
       }),
     ]);
     render(<Incidents route="/incidents" />);
 
-    expect(await screen.findByText("No change, last rollout 64d ago")).toBeTruthy();
+    expect(await screen.findByText("No rollout or scale, last rollout 64d ago")).toBeTruthy();
     expect(screen.getByText(/ConfigMap settings changed 3m ago/)).toBeTruthy();
-    expect(screen.getByText(/Argo CD shop at abc1234/)).toBeTruthy();
   });
 
   it("does not call it scaled when the report names only an event, as for a CronJob that ran", async () => {
@@ -166,7 +165,7 @@ describe("Incidents", () => {
     await waitFor(() => expect(mocks.listChanges).toHaveBeenCalledTimes(3));
   });
 
-  it("asks for the one namespace in scope, and narrows to several itself", async () => {
+  it("asks for each namespace in scope by name, never for the whole cluster instead", async () => {
     mocks.namespaces.mockReturnValue(["payments"]);
     answer([crashing]);
     const { unmount } = render(<Incidents route="/incidents" />);
@@ -175,11 +174,47 @@ describe("Incidents", () => {
     unmount();
 
     mocks.namespaces.mockReturnValue(["payments", "checkout"]);
-    answer([crashing, change("elsewhere", { namespace: "kube-system" })]);
+    mocks.listChanges.mockClear();
+    mocks.listChanges.mockImplementation(async (_: string, { namespace }: { namespace: string }) => ({
+      deployments: [change(`${namespace}-app`, { namespace })],
+      omitted: [],
+      argo: { state: namespace === "checkout" ? "partial" : "none", error: null },
+    }));
     render(<Incidents route="/incidents" />);
-    await screen.findByText("ledger");
-    expect(mocks.listChanges).toHaveBeenLastCalledWith("prod", { since: "1h", namespace: "" });
-    expect(screen.queryByText("elsewhere")).toBeNull();
+    await screen.findByText("payments-app");
+    expect(screen.getByText("checkout-app")).toBeTruthy();
+    expect(mocks.listChanges.mock.calls.map((call) => call[1].namespace).sort()).toEqual(["checkout", "payments"]);
+    // What one of them could not read is still said.
+    expect(screen.getByText(/Argo CD could not be read in full/)).toBeTruthy();
+  });
+
+  it("keeps the namespaces it could check when another is refused, and says which was not", async () => {
+    mocks.namespaces.mockReturnValue(["payments", "checkout"]);
+    mocks.listChanges.mockImplementation(async (_: string, { namespace }: { namespace: string }) => {
+      if (namespace === "checkout") throw new Error("deployments.apps is forbidden");
+      return { deployments: [crashing], omitted: [], argo: { state: "none", error: null } };
+    });
+    render(<Incidents route="/incidents" />);
+    expect(await screen.findByText("ledger")).toBeTruthy();
+    expect(screen.getByText(`checkout: ${describeError("deployments.apps is forbidden").detail}`)).toBeTruthy();
+    expect(screen.getByText("At least 1 failing workload")).toBeTruthy();
+  });
+
+  it("names the Argo sync behind the rollout, not whatever the app is at now", async () => {
+    const app = { appName: "shop", syncRevision: "9999999", rollout: null, rolloutUnmatched: null };
+    const sync = { revision: "abc1234def5678", isChart: false, approximate: false };
+    answer([
+      change("matched", { gitops: { ...app, rollout: sync } }),
+      change("chart", { gitops: { ...app, rollout: { revision: "18.3.0-rc.1", isChart: true, approximate: true } } }),
+      change("unmatched", { gitops: { ...app, rolloutUnmatched: "every recorded sync is older than the rollout" } }),
+      change("unread", { gitopsUnresolved: "Argo CD app billing could not be read" }),
+    ]);
+    render(<Incidents route="/incidents" />);
+    expect(await screen.findByText(/Argo CD shop synced abc1234$/)).toBeTruthy();
+    expect(screen.getByText(/Argo CD shop probably synced 18\.3\.0-rc\.1$/)).toBeTruthy();
+    expect(screen.getByText(/Argo CD shop: every recorded sync is older than the rollout/)).toBeTruthy();
+    expect(screen.getByText(/Argo CD app billing could not be read/)).toBeTruthy();
+    expect(screen.queryByText(/9999999/)).toBeNull();
   });
 
   it("says nothing is failing only when everything was checked", async () => {

@@ -13,7 +13,15 @@ export interface WorkloadChange {
   namespace: string;
   incidentStatus: IncidentStatus;
   failureDetail: string;
-  gitops: { appName: string; syncRevision: string } | null;
+  gitops: {
+    appName: string;
+    /** The sync behind the workload's current rollout: not always the app's latest. */
+    rollout: { revision: string; isChart: boolean; approximate: boolean } | null;
+    /** Why no sync could be named, when `rollout` is null. */
+    rolloutUnmatched: string | null;
+  } | null;
+  /** Argo CD manages this workload, but its app could not be read. */
+  gitopsUnresolved: string | null;
   /** A cause the cluster itself records, such as a rollout restart. */
   localCause: string | null;
   errorLogSnippet: string[] | null;
