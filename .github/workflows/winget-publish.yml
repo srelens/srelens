@@ -1,8 +1,9 @@
 name: Publish winget
 
 # Opens pull requests against microsoft/winget-pkgs adding srelens.srectl (the
-# CLI) and srelens.srelens (the desktop app) at a published version. Called by the release workflow after a stable release goes
-# public, and runnable BY HAND for any already published version.
+# CLI) and srelens.srelens (the desktop app) at a published version. Called by
+# the release workflow after a stable release goes public, and runnable BY HAND
+# for any already published version.
 #
 # Split out for the same reason `homebrew-publish.yml` and `aur-publish.yml`
 # are: welded to the release pipeline, a failed submission could only be
@@ -73,10 +74,10 @@ jobs:
           fi
           echo "publish=true" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.gate.outputs.publish == 'true'
         with:
-          node-version: 22
+          node-version-file: .nvmrc
 
       # A manual run may omit the version, meaning "whatever the newest stable
       # release is". Resolved here rather than defaulted in the input, so the
@@ -187,7 +188,9 @@ jobs:
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
           PACKAGES: ${{ steps.resolve.outputs.packages }}
-          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          # The variable wingetcreate reads for itself. Its docs warn that a token
+          # passed as an argument can end up in a log.
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           # One pull request per package. A failure does not stop the other:
           # the run fails at the end naming what was not submitted, and a
@@ -200,8 +203,8 @@ jobs:
             # account and pushes a branch there; nothing is written to this
             # repository.
             ./wingetcreate.exe submit `
-              --token $env:WINGET_TOKEN `
-              --prtitle "New version: srelens.$p version $env:VERSION" `
+              --no-open `
+              --prtitle "Update: srelens.$p to $env:VERSION" `
               $dir
             if ($LASTEXITCODE -ne 0) {
               Write-Output "::error::wingetcreate submit failed for srelens.$p"

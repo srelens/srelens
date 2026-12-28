@@ -136,7 +136,14 @@ async function main() {
     let text = readTemplate(name);
 
     // Strip the template banner (every leading comment line) and replace it.
-    text = text.replace(/^(#[^\n]*\n)+/, GENERATED);
+    // `winget validate` warns about a manifest without the schema line.
+    const type = /^ManifestType: (\w+)$/m.exec(text)?.[1];
+    const schema = /^ManifestVersion: (\S+)$/m.exec(text)?.[1];
+    if (!type || !schema) die(`${name} does not say which schema it follows`);
+    text = text.replace(
+      /^(#[^\n]*\n)+/,
+      () => `${GENERATED}# yaml-language-server: $schema=https://aka.ms/winget-manifest.${type}.${schema}.schema.json\n\n`
+    );
 
     const before = text;
     text = text.split("0.0.0").join(version);

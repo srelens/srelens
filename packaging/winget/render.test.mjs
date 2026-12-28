@@ -86,6 +86,21 @@ const FILES = {
   ],
 };
 
+test("every manifest names the schema it follows", () => {
+  const { out } = render([VERSION], BOTH);
+  for (const name of ["srectl", "srelens"]) {
+    for (const file of FILES[name]) {
+      const text = read(out, name, file);
+      const type = text.match(/^ManifestType: (\w+)$/m)[1];
+      const version = text.match(/^ManifestVersion: (\S+)$/m)[1];
+      assert.ok(
+        text.includes(`# yaml-language-server: $schema=https://aka.ms/winget-manifest.${type}.${version}.schema.json\n`),
+        file
+      );
+    }
+  }
+});
+
 test("renders srectl as a portable zip with the archive's checksum", () => {
   const { status, out } = render([VERSION], BOTH);
   assert.equal(status, 0);

@@ -45,15 +45,17 @@ automatic, but the one that creates a package is worth doing where you can
 watch it:
 
 ```bash
-node packaging/winget/render.mjs 0.16.0 --out winget-out
+node packaging/winget/render.mjs 0.20.0 --out winget-out
 ```
 
 then, on a Windows machine with wingetcreate:
 
 ```powershell
-wingetcreate submit --token <pat> winget-out/manifests/s/srelens/srectl/0.16.0
-wingetcreate submit --token <pat> winget-out/manifests/s/srelens/srelens/0.16.0
+wingetcreate submit --prtitle "New package: srelens.srectl version 0.20.0" winget-out/manifests/s/srelens/srectl/0.20.0
+wingetcreate submit --prtitle "New package: srelens.srelens version 0.20.0" winget-out/manifests/s/srelens/srelens/0.20.0
 ```
+
+wingetcreate asks you to sign in to GitHub the first time.
 
 Expect review comments on a new package that a version bump never gets: the
 identifier, the description, the tags. Once both exist in the catalogue, the
@@ -93,7 +95,7 @@ cannot vouch for the desktop installer; for the srectl archive the two agree.
 node --test packaging/winget/render.test.mjs
 ```
 
-Eleven cases, all offline: they pass `--release` with a release written by the
+Twelve cases, all offline: they pass `--release` with a release written by the
 test, so nothing depends on a release existing or on GitHub being reachable.
 They cover a full render of each package, ASCII-only output, and the
 refusals -- a pre-release version, a release missing either asset (and
@@ -107,8 +109,8 @@ The rendered manifests are ordinary winget manifests, and the client validates
 them:
 
 ```powershell
-winget validate --manifest winget-out\manifests\s\srelens\srectl\0.16.0
-winget validate --manifest winget-out\manifests\s\srelens\srelens\0.16.0
+winget validate --manifest winget-out\manifests\s\srelens\srectl\0.20.0
+winget validate --manifest winget-out\manifests\s\srelens\srelens\0.20.0
 ```
 
 Installing from them locally needs `winget settings --enable LocalManifestFiles`,
