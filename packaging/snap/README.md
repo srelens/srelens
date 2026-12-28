@@ -12,7 +12,8 @@ Not in the store yet: see [Setting it up](#setting-it-up).
 | `launch.sh` | What the snap runs to start srelens. |
 | `build.sh` | Packs a release's AppImage with the two files above. |
 | `test.sh` | Tests for them over a stand-in AppImage. |
-| `smoke.sh` | Installs a built snap and checks that it opens its window. Meant for a throwaway machine. |
+| `smoke.sh` | Installs a built snap and checks that its window shows srelens. Meant for a throwaway machine. |
+| `shows-ui.sh` | Reads the text of a screenshot for `smoke.sh`. |
 
 ## Design notes
 
@@ -47,7 +48,7 @@ install, and the `srelens` command it links for MCP clients is
 `.github/workflows/snap-publish.yml` runs after a **stable** release is
 published. It downloads the release's AppImage, checks it against the sha256
 digest GitHub records for it, packs it, installs the result, starts it, and
-uploads it to the `stable` channel. A snap that does not open its window is not
+uploads it to the `stable` channel. A snap whose window does not show srelens is not
 uploaded.
 
 It can also be run by hand for any published stable version, and on a pull
