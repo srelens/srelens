@@ -336,6 +336,15 @@ describe("Overview — the problem count", () => {
     expect(caption("Problems")).toBe("none detected");
   });
 
+  it("still counts a warning about a pod or node it could not look for", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")], { truncated: true }) });
+    core.listNodes.mockResolvedValue({ error: "nodes is forbidden" });
+    core.listEvents.mockResolvedValue({ events: [aWarning("Pod/beyond-the-cut", "BackOff"), aWarning("Node/n9", "NodeNotReady")] });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("2+"));
+  });
+
   it("says none are critical when they are all warnings", async () => {
     core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1", { restarts: 30 })]) });
     open();
