@@ -232,7 +232,7 @@ function ProblemFailure<Row>({ noun, list }: { noun: string; list: ResourceList<
 
 /** Whether a row missing from this list means the object is not there. */
 function readWhole<Row>(list: ResourceList<Row>): boolean {
-  return !list.error && !list.stale && list.namespaceFailures.length === 0 && (list.fresh || list.rows.length > 0);
+  return !list.error && !list.stale && list.watch === "live" && list.namespaceFailures.length === 0 && (list.fresh || list.rows.length > 0);
 }
 
 function capital(text: string): string {

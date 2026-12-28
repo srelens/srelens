@@ -182,6 +182,14 @@ describe("Problems", () => {
     expect(screen.getByText("web-7d4b")).toBeTruthy();
   });
 
+  it("does not call a pod gone while the pods are only last-known", () => {
+    lists.pods = listed([pod("healthy", "Running", { ready: "1/1" })], { watch: "reconnecting", fresh: false, refreshing: true }) as ResourceList<never>;
+    lists.events = listed([event("Pod/started-since", { reason: "BackOff" })]) as ResourceList<never>;
+    draw();
+    expect(screen.queryByText("Earlier warnings, healthy or gone now")).toBeNull();
+    expect(screen.getByText("started-since")).toBeTruthy();
+  });
+
   it("finds a broken pod by the warning on its row, under Warnings too", async () => {
     lists.events = listed([event("Pod/web-7d4b", { reason: "BackOff" })]) as ResourceList<never>;
     draw();

@@ -312,8 +312,10 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
       nodes: nodeRows.map((row) => row.node),
       events: warnings?.rows ?? [],
       now,
-      podsKnown: unsettled !== undefined && !truncated,
-      nodesKnown: nodesAnswered,
+      // Not from a list whose refresh failed: it says nothing about an object
+      // that has appeared since.
+      podsKnown: unsettled !== undefined && !truncated && !pods.error,
+      nodesKnown: nodesAnswered && !nodes.error,
     }).filter((row) => row.severity !== "past");
     const count = rows.length + (readyRestarts ?? []).filter((n) => n >= HIGH_RESTART_COUNT).length;
     return {
@@ -322,7 +324,7 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
       unchecked,
       truncated: short,
     };
-  }, [pending, unsettled, readyRestarts, truncated, nodeRows, nodesAnswered, warnings, now]);
+  }, [pending, unsettled, readyRestarts, truncated, pods.error, nodeRows, nodesAnswered, nodes.error, warnings, now]);
 
   return { ...counted, error: events.error, stale: events.stale, reload: events.reload };
 }

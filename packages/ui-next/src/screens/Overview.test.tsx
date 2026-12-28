@@ -345,6 +345,28 @@ describe("Overview — the problem count", () => {
     await waitFor(() => expect(value("Problems")).toBe("2+"));
   });
 
+  it.each([
+    ["pods", "Pod/new", () => core.podOverview.mockResolvedValue({ error: "pods timed out" })],
+    ["nodes", "Node/new", () => core.listNodes.mockResolvedValue({ error: "nodes timed out" })],
+  ])("counts a new warning while the %s it might clear are from an earlier read", async (_, object, refuse) => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")]) });
+    const first = open();
+    await waitFor(() => expect(value("Problems")).toBe("0"));
+    first.unmount();
+
+    // Later, the list cannot be read again, so the old one is still on screen.
+    // It was taken before this object existed.
+    refuse();
+    core.listEvents.mockResolvedValue({ events: [aWarning(object, "Failed")] });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + CACHE_TTL_MS + 1);
+    try {
+      open();
+      await waitFor(() => expect(value("Problems")).toBe("1"));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("says none are critical when they are all warnings", async () => {
     core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1", { restarts: 30 })]) });
     open();
