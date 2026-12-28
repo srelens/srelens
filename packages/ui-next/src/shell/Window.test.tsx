@@ -951,9 +951,10 @@ describe("Window strip", () => {
       </ConsoleProvider>,
     );
     await waitFor(() => expect(screen.getByRole("tablist", { name: "Open tabs" })).toBeDefined());
-    act(() => store.openTab("/incidents"));
+    // A route no screen answers: only a tab persisted long ago still has it.
+    act(() => store.openTab("/resources/web-1/forward"));
     await userEvent.click(screen.getByRole("button", { name: /open in classic/i }));
-    expect(onOpenInClassic).toHaveBeenCalledWith("/incidents", "prod");
+    expect(onOpenInClassic).toHaveBeenCalledWith("/resources/web-1/forward", "prod");
   });
 
   /**

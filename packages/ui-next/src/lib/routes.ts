@@ -23,6 +23,7 @@ import { EditResource } from "../screens/Edit";
 import { Settings } from "../screens/Settings";
 import { Terminals } from "../screens/Terminals";
 import { Toolbox } from "../screens/Toolbox";
+import { Incidents } from "../screens/Incidents";
 import { Topology } from "../screens/Topology";
 import { Workloads } from "../screens/Workloads";
 
@@ -326,6 +327,8 @@ const SCREENS: Record<string, ScreenComponent> = Object.assign(Object.create(nul
   "/events": Events,
   "/overview": Overview,
   "/problems": Problems,
+  // Cluster-scoped: the failing workloads, and what changed before they failed.
+  "/incidents": Incidents,
   // The bare route. Its deeper `/logs/<kind>/<namespace>/<name>` shape reaches
   // the same screen through `parseLogsRoute` in `screenFor` — one screen, two
   // shapes, because telling them apart is the screen's own job.

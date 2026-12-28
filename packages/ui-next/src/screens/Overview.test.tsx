@@ -1359,16 +1359,13 @@ describe("Overview — the rail's object counts", () => {
 });
 
 describe("Overview — the rail's incidents and node versions", () => {
-  it("names the incidents section rather than leaving a hole", async () => {
+  it("leads to this cluster's Incidents screen", async () => {
+    const openTab = vi.spyOn(store, "openTab");
     open();
     const incidents = await waitFor(() => section("Open incidents"));
-
-    // A silent absence reads as a bug. This one says what it is: no
-    // Kubernetes API returns an incident's title, severity or trend, and
-    // Incidents is scheduled as its own feature.
-    expect(incidents.textContent).toMatch(/incident/i);
-    expect(incidents.textContent).toMatch(/srelens/);
-    expect(incidents.textContent).not.toMatch(/SEV-\d/);
+    await userEvent.click(within(incidents).getByRole("button", { name: "Open Incidents" }));
+    expect(openTab).toHaveBeenLastCalledWith("/incidents", { clusterName: "prod-eu" });
+    openTab.mockRestore();
   });
 
   it("shows versions from this cluster without querying other workspace clusters", async () => {

@@ -35,6 +35,9 @@ if (!("ResizeObserver" in globalThis)) {
 import { NextApp } from "./index";
 import { openTab, currentWorkspace } from "./lib/tabsStore";
 
+/** A route no screen answers: a shape only a tab persisted long ago still has. */
+const UNPORTED = "/resources/web-1/forward";
+
 describe("NextApp", () => {
   // jsdom keeps one window.location for the whole file, so a test that
   // navigates hands the next one a gallery instead of the window.
@@ -54,7 +57,7 @@ describe("NextApp", () => {
     const onExit = vi.fn(() => null);
     render(<NextApp onExit={onExit} />);
     await screen.findByRole("tablist");
-    act(() => openTab("/incidents"));
+    act(() => openTab(UNPORTED));
     await userEvent.click(screen.getByRole("button", { name: /open in classic/i }));
     expect(onExit).toHaveBeenCalledTimes(1);
   });
@@ -64,7 +67,7 @@ describe("NextApp", () => {
     // the window's toasts are alerts too, and boot in jsdom raises one.
     render(<NextApp onExit={() => "storage refused the preference"} />);
     await screen.findByRole("tablist");
-    act(() => openTab("/incidents"));
+    act(() => openTab(UNPORTED));
     await userEvent.click(screen.getByRole("button", { name: /open in classic/i }));
     expect(screen.getByText(/storage refused/).closest("[role]")?.getAttribute("role")).toBe("alert");
   });
@@ -77,7 +80,7 @@ describe("NextApp", () => {
     // structure that prevents it is what gets pinned here.
     render(<NextApp onExit={() => "storage refused the preference"} />);
     await screen.findByRole("tablist");
-    act(() => openTab("/incidents"));
+    act(() => openTab(UNPORTED));
     await userEvent.click(screen.getByRole("button", { name: /open in classic/i }));
 
     const alert = screen.getByText(/storage refused/).closest('[role="alert"]') as HTMLElement;
@@ -102,7 +105,7 @@ describe("NextApp", () => {
     // on passing after the way in was deleted.
     render(<NextApp onExit={() => null} />);
     await screen.findByRole("tablist");
-    act(() => openTab("/incidents"));
+    act(() => openTab(UNPORTED));
     await userEvent.click(screen.getByRole("button", { name: /component gallery/i }));
     expect(await screen.findByRole("heading", { name: /design system/i })).toBeDefined();
     // The gallery replaces the window rather than rendering inside it. Asked
@@ -191,8 +194,8 @@ describe("NextApp", () => {
     });
     render(<NextApp onExit={onExit} />);
     await screen.findByRole("tablist");
-    act(() => openTab("/incidents"));
+    act(() => openTab(UNPORTED));
     await userEvent.click(screen.getByRole("button", { name: /open in classic/i }));
-    expect(onExit).toHaveBeenCalledWith("/incidents", "prod");
+    expect(onExit).toHaveBeenCalledWith(UNPORTED, "prod");
   });
 });

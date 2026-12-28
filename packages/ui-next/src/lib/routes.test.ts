@@ -26,6 +26,7 @@ import { ResourceDetailScreen, Resources } from "../screens/Resources";
 import { Settings } from "../screens/Settings";
 import { accessRoute, parseAccessRoute } from "./accessRoute";
 import { Access } from "../screens/Access";
+import { Incidents } from "../screens/Incidents";
 import { Topology } from "../screens/Topology";
 import { Terminals } from "../screens/Terminals";
 import { Helm } from "../screens/Helm";
@@ -403,10 +404,8 @@ suite("screenFor", () => {
     expect(screenFor("/topology")).toBe(Topology);
   });
 
-  it("gives a route with no screen a placeholder", () => {
-    for (const route of ["/incidents"]) {
-      expect(screenFor(route), route).toBeNull();
-    }
+  it("resolves the incidents screen, which the sidebar opens", () => {
+    expect(screenFor("/incidents")).toBe(Incidents);
   });
 
   it("resolves a built-in kind's list route", () => {
