@@ -42,9 +42,11 @@ The first `pnpm dev` compiles the full Rust dependency tree and takes a few minu
 | `cd sdk/go && go test ./...` | The Go sidecar SDK (CI adds `-race`, which needs cgo and a C compiler) |
 | `cd sdk/go && go generate ./...` | Regenerate `protocol/protocol_gen.go` after the protocol schema changes |
 | `go build -C sdk/examples/hello-world/go -o "$PWD/target/hello-world-go" .`, then `SRELENS_HELLO_WORLD_GO="$PWD/target/hello-world-go" cargo test -p srelens-sidecar-hello-world --test supervised -- --ignored` | The Go example under the supervisor; add `--test sandboxed` and the sandbox variables in the next row to run both examples in the sandbox too (on Windows, the binary ends `.exe` and the path must be a Windows one, such as `$(pwd -W)` in Git Bash) |
+| `go build -C sdk/examples/pod-connect/go -o "$PWD/target/pod-connect" .`, then `SRELENS_LIVE_CONTEXT=kind-x SRELENS_LIVE_SIDECAR="$PWD/target/pod-connect" SRELENS_LIVE_CALLS='[{"operation":"fetch","input":{"cluster":"kind-x","namespace":"team","object":"web","pod":"<a pod of web>"},"expect":"HTTP/1."}]' cargo test -p srelens-registry --lib live_pod_connect -- --ignored --nocapture` | An executable app's pod tunnels against a live cluster: installs the manifest (`SRELENS_LIVE_MANIFEST`, default the Go pod-connect example's) with that binary in a temporary inventory, runs each call through `extensions.callOperation` under the supervisor without the sandbox, and prints the `k8s.connectPod` audit records; a call may say `expectError` instead of `expect`. Only the kubeconfig is read (on Windows, the binary ends `.exe` and the path must be a Windows one) |
 | `cargo build -p srelens-plugin-host --bin srelens-sandbox-launch`, then `SRELENS_SANDBOX_LAUNCHER="$PWD/target/debug/srelens-sandbox-launch" SRELENS_HELLO_WORLD_GO="$PWD/target/hello-world-go" cargo test -p srelens-sidecar-hello-world --test sandboxed --test supervised -- --ignored --test-threads=1` | The example inside the OS sandbox, run from the workspace root (Linux needs the launcher built first and passed as an absolute path; it asks the systemd user manager for a delegated scope, and without a user session needs `SRELENS_SANDBOX_CGROUP_ROOT`; on Windows neither variable is needed) |
 | `PROPTEST_RNG_SEED=7 PROPTEST_CASES=10000 cargo test -p srelens-registry --lib fuzzing` | Run the extension parser property tests past their fixed cases |
 | `cargo +nightly fuzz run manifest` | Fuzz an extension parser (Linux or macOS, nightly); setup in [docs/extensions/testing.md](extensions/testing.md#fuzzing) |
+| `osv-scanner scan source --config=osv-scanner.toml --recursive .` | Run a local Cargo, pnpm and Go dependency audit with the repository's reviewed, expiry-bound dispositions |
 
 Live-cluster suites are `#[ignore]`d and need an explicit run — see [Testing standards](#testing-standards).
 
@@ -135,6 +137,7 @@ Four invariants are enforced by tests rather than by review, so "everything is e
 | --- | --- |
 | `every_capability_is_mcp_exposed` (`crates/registry`) | The registry and the MCP tool list match exactly, except for UI-only capabilities (`Capability::ui_only`), which must not be tools. `app_logs_and_metrics_never_leave_through_mcp_or_the_audit_trail` pins that set to `extensions.inspect`, `extensions.logs` and `extensions.callOperation`, the native app surfaces ([#575](https://github.com/srelens/srelens/issues/575)). |
 | `assert_mutating_capabilities_are_gated` (`crates/mcp/src/completeness.rs`) | Every capability that is not `read_only` is `requires_confirm`. Note the predicate is *mutating*, not *destructive* — a non-destructive capability can still need consent. |
+| `every_listed_tool_has_an_object_input_schema` (`crates/registry`) | Every tool `tools/list` serves has an `inputSchema` the MCP TypeScript SDK accepts: `type: "object"` at the root and an object for every property. `every_installed_apps_operation_is_mcp_exposed` holds installed apps' tools to the same check. Cursor drops the whole list when one fails ([#920](https://github.com/srelens/srelens/issues/920)), so `tools/list` adds the root type a tagged enum's `oneOf` lacks and writes a `serde_json::Value` field's `true` as `{}`. |
 | `capability_catalog_json_is_in_sync` (`crates/registry`) | The committed `packages/core/src/lib/capability-catalog.json` equals the live registry, so the frontend palette audit can cross-check without linking Rust. Regenerate with `UPDATE_CATALOG=1 cargo test -p srelens-registry`. |
 | `committed_manifest_schema_matches_the_contract` (`crates/plugin-host/tests/schema.rs`) | The committed `schemas/extension-manifest.v0.8.json` (the newest supported API line) equals `Manifest::schema()`, and Vitest validates every example manifest against it. An older line's file stays as it was when the next line was cut, and `a_field_missing_from_an_older_lines_schema_is_gated_in_api_fields` fails when the contract has a field that file lacks and `API_FIELDS` does not list. Regenerate with `UPDATE_CATALOG=1 cargo test -p srelens-plugin-host --test schema`. |
 | `committed_protocol_schema_matches_the_types` (`sdk/protocol/tests/schema.rs`) | The committed `schemas/sidecar-protocol.v0.2.json` (the newest sidecar API line) equals `srelens_sidecar_protocol::schema()`, generated from the types srelens builds its sidecar messages from. The fixtures in `sdk/protocol/tests/messages/` validate against it, `everything_srelens_writes_is_a_host_message_in_the_protocol_schema` holds what the host writes to it, and the broker's conformance test holds its `host/*` shapes to it. Regenerate with `UPDATE_CATALOG=1 cargo test -p srelens-sidecar-protocol --test schema`. |
@@ -339,6 +342,43 @@ All must be green.
 `.github/workflows/extension-catalog.yml` runs the `#[ignore]`d live extension catalog check daily, and on pull requests that change anything its verdict depends on: the extension module (`crates/registry/src/extensions.rs` and `extensions/`), `crates/plugin-host`, the reader capabilities app bindings are checked against (`crates/kube/src/crds.rs` and `events.rs`, with `gitops.rs` beside them), their registration in `crates/registry/src/lib.rs`, and `crates/capability`, which derives their schemas: every release in the public catalog must download, match its checksum and publisher signature, and validate on this host. A re-uploaded release asset or a bad signature breaks installs without any commit here, so a schedule is what catches it.
 
 A separate Fuzz workflow (`.github/workflows/fuzz.yml`) runs the extension parsers' cargo-fuzz targets on nightly: for a minute each on a pull request that touches those parsers, their fixtures or `Cargo.lock`, and for fifteen minutes each night. It is not a required check. See [docs/extensions/testing.md](extensions/testing.md#fuzzing).
+
+The macOS watchdog workflow (`.github/workflows/macos-watchdog.yml`) holds a real process to the extension sidecar memory and CPU limits on a macOS runner. It runs on every push to `dev`, `main` or `feat/ui-next`, and on pull requests that change `crates/plugin-host`, the workspace crates it ships with (`crates/capability`, `sdk/protocol`), `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml`. It is not a required check.
+
+The separate Dependency audit workflow (`.github/workflows/dependency-audit.yml`)
+uses OSV-Scanner over every Cargo/pnpm lockfile and Go manifest. On a pull
+request it compares primary OSV ID occurrence counts in the target branch and
+the proposed merge. If a count increases, OSV Reporter annotates the
+source/package diff and fails for a called or unanalyzed group. Cargo and pnpm
+findings have no default call analysis and therefore fail; a Go finding proven
+uncalled is annotated but does not fail. Moving a lockfile or swapping packages
+without increasing an ID's total occurrence count does not fail. The job has
+read-only repository access, keeps scan results outside both checkouts, builds
+OSV Reporter from the exact scanner release commit, and does not publish SARIF.
+Both modes scan tracked files even when `.gitignore` lists them and reject
+symbolic-link dependency inputs, so repository metadata cannot silently remove
+inputs from the audit. Every tracked lockfile or Go manifest is passed to the
+scanner explicitly, which makes an extraction failure fatal instead of silently
+omitting that input. Because OSV v2.7 audits Go modules rather than Go workspace
+overlays, the audit rejects tracked `go.work` and `go.work.sum` files. Before
+coverage, the backend CI job runs Cargo's built-in `metadata --locked` for the
+root workspace and the independent sidecar sandbox workspace; a repository
+alias cannot shadow that command, so a tracked Cargo manifest change cannot
+pass CI by leaving its `Cargo.lock` stale.
+Weekly and manual full inventories publish all current findings to the
+repository's Code scanning dashboard. Those inventories are informational
+because newly disclosed advisories can make an unchanged lockfile vulnerable;
+scanner failures still fail the run. CI intentionally uses an empty
+configuration for raw results.
+`osv-scanner.toml` remains the reasoned, expiry-bound ledger for local triage and
+the OSSF Scorecard scan.
+
+Like every repository-local `pull_request` workflow, a proposed change can also
+change this workflow's own merge-ref definition. Maintainers must review changes
+to `.github/workflows/dependency-audit.yml`. To make the result merge-blocking,
+configure `newly introduced vulnerabilities` as a required status check. Where
+available, separately protect this workflow through a trusted required-workflow
+or review ruleset.
 
 A separate Release workflow (`.github/workflows/release.yml`) publishes on pushes to `main` — Conventional-Commit-driven stable releases. Rolling `dev` pre-releases are **not** cut on every push: they come from a daily 18:00 UTC cron, or on demand via *Run workflow*. AUR publishing is split into `.github/workflows/aur-publish.yml` so it can also be run by hand.
 

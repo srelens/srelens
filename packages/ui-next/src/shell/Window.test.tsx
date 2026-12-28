@@ -3,7 +3,9 @@ import { cleanup, render, screen, waitFor, act, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { fireEvent } from "@testing-library/react";
 import type { HostNotice } from "@srelens/core";
-import { notify, saveUpdateChannel, setNotifier } from "@srelens/core";
+import type { PendingClusterTerminal } from "../lib/clusterTerminal";
+import { __resetHelmOpsForTests, getHelmOps, startHelmOperation } from "../lib/helmOps";
+import { extensionClusterRoute, extensionOperationRoute, extensionRoute, notify, saveUpdateChannel, setNotifier } from "@srelens/core";
 
 // `vi.hoisted` because `vi.mock` is hoisted above every declaration in the
 // file, and the tabsPersist factory reads these the moment `./Window` imports
@@ -39,6 +41,8 @@ const {
   getObjectSpy,
   updateCheck,
   closeCurrentWindow,
+  refreshSetting,
+  closeHelm,
   bus,
 } = vi.hoisted(() => ({
   listContexts: vi.fn(),
@@ -84,6 +88,11 @@ const {
   // so the window's cadence and the core helper's dedupe both run for real.
   updateCheck: vi.fn<(channel: string) => Promise<{ version: string } | null>>(),
   closeCurrentWindow: vi.fn<() => Promise<void>>(async () => {}),
+  // Core's re-read of one settings key: a context window asks for main's
+  // saved workspaces when it is focused (#101).
+  refreshSetting: vi.fn<(key: string) => Promise<void>>(async () => {}),
+  // Closing a helm operation's handle kills helm (`lib/helmOps`).
+  closeHelm: vi.fn(),
   // The backend event bus, captured per channel so a test can emit exactly
   // what `mcp_confirm.rs` emits.
   //
@@ -110,6 +119,8 @@ vi.mock("@srelens/core", async (importOriginal) => {
     isApplePlatform: () => isApplePlatform(),
     isTauri: () => isTauri(),
     closeCurrentWindow: () => closeCurrentWindow(),
+    startHelmOp: async () => ({ close: closeHelm }),
+    refreshSetting: (key: string) => refreshSetting(key),
     loadKubeconfigFiles: () => loadKubeconfigFiles(),
     vaultStatus: () => vaultStatus(),
     vaultLock: () => vaultLock(),
@@ -130,6 +141,10 @@ vi.mock("@srelens/core", async (importOriginal) => {
     getObject: (...a: Parameters<typeof real.getObject>) => {
       getObjectSpy(...a);
       return real.getObject(...a);
+    },
+    // Tauri's `emit` reaches every listener, the sending window's included.
+    broadcast: async (channel: string) => {
+      for (const handler of bus.get(channel) ?? []) handler(null);
     },
     on: (channel: string, handler: (payload: unknown) => void) => {
       const handlers = bus.get(channel) ?? new Set<(payload: unknown) => void>();
@@ -160,11 +175,26 @@ vi.mock("@srelens/core", async (importOriginal) => {
 });
 
 // The terminal chord's two halves — may one be opened, and opening it — are
-// `lib/clusterTerminal`'s and tested there; here they are the boundary.
-const clusterTerminal = vi.hoisted(() => ({ can: true, open: vi.fn() }));
+// `lib/clusterTerminal`'s and tested there; here they are the boundary. So is
+// the shell it holds for a typed name (#101): nothing, unless a test says so.
+const clusterTerminal = vi.hoisted(() => ({
+  can: true,
+  open: vi.fn(),
+  pending: null as PendingClusterTerminal | null,
+  listeners: new Set<() => void>(),
+}));
 vi.mock("../lib/clusterTerminal", () => ({
   canOpenClusterTerminal: (cluster: unknown) => cluster !== undefined && clusterTerminal.can,
   openClusterTerminal: clusterTerminal.open,
+  pendingClusterTerminal: () => clusterTerminal.pending,
+  onClusterTerminalPending: (listener: () => void) => {
+    clusterTerminal.listeners.add(listener);
+    return () => {
+      clusterTerminal.listeners.delete(listener);
+    };
+  },
+  answerClusterTerminal: vi.fn(),
+  localShellCanBeReadOnly: () => true,
 }));
 
 // The star button's start-up acts reach GitHub; a test of the window must not.
@@ -175,7 +205,15 @@ vi.mock("../lib/starOnGitHub", async (importOriginal) => ({
   useStarCountRefresh: starOnGitHub.useStarCountRefresh,
 }));
 
-vi.mock("../lib/tabsPersist", () => ({ loadTabsState, scheduleSave, installFlushOnUnload, flushSave }));
+// `getStorageKey` is the real one: protection names main's saved workspaces
+// by it when a context window is focused (#101).
+vi.mock("../lib/tabsPersist", async (importOriginal) => ({
+  getStorageKey: (await importOriginal<typeof import("../lib/tabsPersist")>()).getStorageKey,
+  loadTabsState,
+  scheduleSave,
+  installFlushOnUnload,
+  flushSave,
+}));
 
 // The zoom helper lives in Chrome (shared with its buttons); spied rather than
 // replaced outright so Chrome itself still renders for real.
@@ -317,6 +355,7 @@ beforeEach(() => {
   // sit in front of every notice another test asserts on.
   updateCheck.mockReset().mockResolvedValue(null);
   closeCurrentWindow.mockClear();
+  refreshSetting.mockReset().mockResolvedValue(undefined);
   bus.clear();
   resetLock();
   resetMcpAutoStart();
@@ -721,6 +760,112 @@ describe("Window marks", () => {
     expect(stored.prod.color).toBe("var(--ok)");
     expect(stored.dev.color).toBe("var(--warn)");
   });
+
+  it("marks cross-cluster detail tabs with each cluster's colour and follows later mark changes", async () => {
+    listContexts.mockResolvedValue({ contexts: [ctx("prod"), ctx("stage")] });
+    loadTabsState.mockReturnValue(defaultState([ctx("prod"), ctx("stage")]));
+    await booted();
+
+    act(() => {
+      setMark("prod", { ...defaultMark("prod"), color: "var(--mark-teal)" });
+      setMark("stage", { ...defaultMark("stage"), color: "var(--mark-orange)" });
+      store.openTab("/k/prod/Node/-/worker-1", { clusterName: "prod" });
+      store.openTab("/k/stage/Node/-/worker-1", { clusterName: "stage" });
+    });
+
+    const marker = (name: string) =>
+      screen.getByRole("tab", { name }).querySelector<HTMLElement>('[data-slot="tab-cluster-color"]');
+    expect(marker("worker-1 · prod")?.style.background).toBe("var(--mark-teal)");
+    expect(marker("worker-1 · stage")?.style.background).toBe("var(--mark-orange)");
+
+    act(() => setMark("stage", { ...defaultMark("stage"), color: "var(--mark-purple)" }));
+    expect(marker("worker-1 · stage")?.style.background).toBe("var(--mark-purple)");
+    expect(marker("worker-1 · prod")?.style.background).toBe("var(--mark-teal)");
+  });
+
+  it("uses the active context's identity when two contexts have the same name", async () => {
+    const first = ctx("first", "shared");
+    const second = ctx("second", "shared");
+    listContexts.mockResolvedValue({ contexts: [first, second] });
+    const saved = defaultState([first, second]);
+    saved.workspaces[0].activeCluster = second.stableId;
+    loadTabsState.mockReturnValue(saved);
+    await booted();
+
+    act(() => {
+      setMark(first.stableId, { ...defaultMark(first.name), color: "var(--mark-teal)" });
+      setMark(second.stableId, { ...defaultMark(second.name), color: "var(--mark-orange)" });
+      store.openTab("/k/pods", { clusterName: second.name });
+    });
+
+    const tab = screen.getByRole("tab", { name: "Pods · shared (second)" });
+    expect(tab.querySelector<HTMLElement>('[data-slot="tab-cluster-color"]')?.style.background).toBe("var(--mark-orange)");
+    expect(tab.querySelector(".tab-sub")?.textContent).toBe("shared (second)");
+  });
+
+  it("resolves an extension operation's context key instead of borrowing the rail", async () => {
+    const prod = ctx("prod");
+    const stage = { ...ctx("stage"), key: "stage-key" };
+    listContexts.mockResolvedValue({ contexts: [prod, stage] });
+    loadTabsState.mockReturnValue(defaultState([prod, stage]));
+    await booted();
+
+    act(() => {
+      setMark(prod.stableId, { ...defaultMark(prod.name), color: "var(--mark-teal)" });
+      setMark(stage.stableId, { ...defaultMark(stage.name), color: "var(--mark-orange)" });
+      store.openTab(extensionOperationRoute(stage.key, "ext", 1, "scan"));
+    });
+
+    const tab = screen.getByRole("tab", { name: "Scan · stage" });
+    expect(tab.querySelector<HTMLElement>('[data-slot="tab-cluster-color"]')?.style.background).toBe("var(--mark-orange)");
+  });
+
+  it("never colours a legacy extension route by a replaceable display name", async () => {
+    const original = ctx("original-id", "cluster/a");
+    listContexts.mockResolvedValue({ contexts: [original] });
+    loadTabsState.mockReturnValue(defaultState([original]));
+    await booted();
+
+    act(() => {
+      setMark(original.stableId, { ...defaultMark(original.name), color: "var(--mark-teal)" });
+      store.openTab(extensionRoute("cluster/a", "ext", "overview"), { clusterName: original.name });
+    });
+
+    const legacyTab = () => screen.getByRole("tab", { name: "overview · cluster/a" });
+    expect(legacyTab().querySelector('[data-slot="tab-cluster-color"]')).toBeNull();
+
+    // ExtensionPage remembers the original key when this legacy route first
+    // resolves. If a later listing renames that context and gives its old name
+    // to another one, a stateless lookup by name would colour the tab as the
+    // replacement even though the mounted page remains on the original.
+    const renamed = { ...original, name: "first/cluster/a" };
+    const replacement = ctx("replacement-id", "cluster/a");
+    act(() => {
+      setContexts([renamed, replacement]);
+      setMark(replacement.stableId, { ...defaultMark(replacement.name), color: "var(--mark-orange)" });
+    });
+    expect(legacyTab().querySelector('[data-slot="tab-cluster-color"]')).toBeNull();
+  });
+
+  it("writes the context beside colliding custom names so same-title tabs remain distinguishable", async () => {
+    listContexts.mockResolvedValue({ contexts: [ctx("prod"), ctx("stage")] });
+    loadTabsState.mockReturnValue(defaultState([ctx("prod"), ctx("stage")]));
+    await booted();
+
+    act(() => {
+      setMark("prod", { ...defaultMark("prod"), name: "Production", color: "var(--mark-teal)" });
+      setMark("stage", { ...defaultMark("stage"), name: "Production", color: "var(--mark-orange)" });
+      store.openTab("/k/prod/Node/-/worker-1", { clusterName: "prod" });
+      store.openTab("/k/stage/Node/-/worker-1", { clusterName: "stage" });
+    });
+
+    const prod = screen.getByRole("tab", { name: "worker-1 · Production (prod)" });
+    const stage = screen.getByRole("tab", { name: "worker-1 · Production (stage)" });
+    expect(prod.querySelector(".tab-sub")?.textContent).toBe("Production (prod)");
+    expect(stage.querySelector(".tab-sub")?.textContent).toBe("Production (stage)");
+    expect(prod.querySelector<HTMLElement>('[data-slot="tab-cluster-color"]')?.style.background).toBe("var(--mark-teal)");
+    expect(stage.querySelector<HTMLElement>('[data-slot="tab-cluster-color"]')?.style.background).toBe("var(--mark-orange)");
+  });
 });
 
 describe("Window cluster list error", () => {
@@ -809,6 +954,76 @@ describe("Window strip", () => {
     act(() => store.openTab("/incidents"));
     await userEvent.click(screen.getByRole("button", { name: /open in classic/i }));
     expect(onOpenInClassic).toHaveBeenCalledWith("/incidents", "prod");
+  });
+
+  /**
+   * #101. The strip is about the ACTIVE TAB's cluster: the one pinned in a
+   * detail route, else the rail's for a cluster-scoped route, else none.
+   * `loadTabsState` is this file's spy, so protection's read of main's save
+   * gets the same document boot did.
+   */
+  it("says above the tab when the tab's own cluster is protected", async () => {
+    listContexts.mockResolvedValue({ contexts: [ctx("prod"), ctx("stage")] });
+    const saved = defaultState([ctx("prod"), ctx("stage")]);
+    const production = defaultState([ctx("stage")]).workspaces[0];
+    production.name = "Production";
+    production.protected = true;
+    saved.workspaces.push(production);
+    loadTabsState.mockReturnValue(saved);
+    await booted();
+    const note = () => screen.queryByRole("note");
+    const copy = "stage is protected (workspace Production). Changes ask you to type its name.";
+
+    // A detail tab pinned to the protected cluster, with the rail on prod.
+    act(() => { store.openTab("/k/stage/Node/-/worker-1", { clusterName: "stage" }); });
+    expect(note()?.textContent).toBe(copy);
+    // Between the tab strip and the tab bodies.
+    const tablist = screen.getByRole("tablist", { name: "Open tabs" });
+    const home = screen.getByRole("heading", { level: 1, name: "Home", hidden: true });
+    expect(tablist.compareDocumentPosition(note()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(note()!.compareDocumentPosition(home) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // A cluster-scoped tab on the rail's cluster, which is not protected.
+    act(() => { store.openTab("/overview", { clusterName: "prod" }); });
+    expect(note()).toBeNull();
+
+    // The reverse: the rail on the protected cluster, a detail tab pinned to the other.
+    act(() => { store.setActiveCluster("stage", "stage"); });
+    expect(note()?.textContent).toBe(copy);
+    act(() => { store.openTab("/k/prod/Node/-/worker-2", { clusterName: "prod" }); });
+    expect(note()).toBeNull();
+
+    // An app route, with the rail still on the protected cluster.
+    act(() => { store.activateTab(store.currentWorkspace().tabs.find((t) => t.route === "/")!.id); });
+    expect(note()).toBeNull();
+  });
+
+  /**
+   * #101. An app's page names its cluster in its route, independent of the
+   * rail (`ExtensionPage`), by a context key that is not the name. The strip
+   * follows the route, which `Window` can only do by handing the strip the
+   * contexts to resolve the key against.
+   */
+  it("says it over an app tab for the cluster the tab names, not the rail's", async () => {
+    listContexts.mockResolvedValue({ contexts: [ctx("prod"), { ...ctx("stage"), key: "stage-key" }] });
+    const saved = defaultState([ctx("prod"), ctx("stage")]);
+    const production = defaultState([ctx("stage")]).workspaces[0];
+    production.name = "Production";
+    production.protected = true;
+    saved.workspaces.push(production);
+    loadTabsState.mockReturnValue(saved);
+    await booted();
+    const note = () => screen.queryByRole("note");
+    const copy = "stage is protected (workspace Production). Changes ask you to type its name.";
+
+    // The protected cluster's page, with the rail on prod.
+    act(() => { store.openTab(extensionClusterRoute("stage-key", "ext", "overview"), { clusterName: "stage" }); });
+    expect(note()?.textContent).toBe(copy);
+
+    // The reverse: the rail on the protected cluster, an app tab for the other.
+    act(() => { store.setActiveCluster("stage", "stage"); });
+    act(() => { store.openTab(extensionClusterRoute("prod", "ext", "overview"), { clusterName: "prod" }); });
+    expect(note()).toBeNull();
   });
 });
 
@@ -1066,6 +1281,21 @@ describe("Window accelerators", () => {
     const notCancelled = fireEvent.keyDown(window, { key: "j", ctrlKey: true });
     expect(clusterTerminal.open).not.toHaveBeenCalled();
     expect(notCancelled).toBe(true);
+  });
+
+  it("draws the question a held shell waits on, in the window's band (#101)", async () => {
+    const hold = (pending: PendingClusterTerminal | null) =>
+      act(() => {
+        clusterTerminal.pending = pending;
+        for (const listener of clusterTerminal.listeners) listener();
+      });
+    await booted();
+    try {
+      hold({ cluster: ctx("prod"), namespace: undefined, tab: store.currentWorkspace().activeId, inPanel: true });
+      expect(await screen.findByRole("button", { name: "Open terminal" })).toBeDefined();
+    } finally {
+      hold(null);
+    }
   });
 
   it("counts the launch and asks for the star count once, after boot", async () => {
@@ -1569,6 +1799,72 @@ describe("Window lock cover", () => {
     await waitFor(() => expect(vaultLock).toHaveBeenCalled());
     expect(screen.queryByText("Workspace locked")).toBeNull();
     expect(screen.getByRole("tablist")).toBeTruthy();
+  });
+
+  it("tells the reader when a lock is refused", async () => {
+    vaultLock.mockRejectedValue(new Error("there is no vault to lock"));
+    await booted();
+    fireEvent.keyDown(window, { key: "L", metaKey: true, shiftKey: true });
+    expect(await screen.findByText("The workspace could not be locked")).toBeTruthy();
+  });
+
+  it("seals and covers when the window has been idle, and keeps the tabs", async () => {
+    await booted();
+    act(() => store.openTab("/k/pods", { clusterName: "prod" }));
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      fireEvent.wheel(window);
+      expect(vaultLock).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText("Workspace locked")).toBeTruthy();
+      expect(store.currentWorkspace().tabs).toHaveLength(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("leaves a helm upgrade running behind an idle lock", async () => {
+    await booted();
+    act(() => store.openTab("/helm", { clusterName: "prod" }));
+    await act(async () => {
+      await startHelmOperation({ kind: "upgrade", release: "web", namespace: "default", context: "prod", args: ["upgrade", "web"] });
+    });
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      fireEvent.wheel(window);
+      expect(await screen.findByText("Workspace locked")).toBeTruthy();
+      expect(getHelmOps()).toMatchObject([{ release: "web", state: "running" }]);
+      expect(closeHelm).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+      __resetHelmOpsForTests();
+    }
+  });
+
+  it.each(["the lock chord", "the idle lock"])("brings a half-made manifest back after %s", async (how) => {
+    // jsdom has no layout, and the picker scrolls its list.
+    window.HTMLElement.prototype.scrollIntoView ??= () => {};
+    await booted();
+    act(() => store.openTab("/new/prod", { clusterName: "prod" }));
+    const template = () => screen.getByRole("combobox", { name: "Template" });
+    await userEvent.click(template());
+    await userEvent.click(await screen.findByRole("option", { name: "Service" }));
+    await waitFor(() => expect(template().textContent).toContain("Service"));
+
+    vaultStatus.mockResolvedValue(VAULT_SEALED);
+    if (how === "the idle lock") {
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+      fireEvent.wheel(window);
+      now.mockRestore();
+    } else {
+      fireEvent.keyDown(window, { key: "L", metaKey: true, shiftKey: true });
+    }
+    expect(await screen.findByText("Workspace locked")).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Template", hidden: true })).toBeNull();
+
+    await userEvent.type(screen.getByLabelText("Master passphrase"), "hunter2");
+    vaultStatus.mockResolvedValue(VAULT_OPEN);
+    await userEvent.click(screen.getByRole("button", { name: "Unlock workspace" }));
+    await waitFor(() => expect(template().textContent).toContain("Service"));
   });
 
   it("leaves the lock chord to the browser in web mode, where there is no vault", async () => {
@@ -2284,24 +2580,28 @@ it("shows saved display names on tabs while retaining the real context for opera
   localStorage.setItem("srelens.contextProfiles", JSON.stringify({ prod: { displayName: "Production Europe", shortName: "PE" } }));
   await booted();
   act(() => store.openTab("/k/pods", { clusterName: "prod" }));
-  expect(screen.getByRole("tab", { name: /Pods · Production Europe/ })).toBeDefined();
+  expect(screen.getByRole("tab", { name: "Pods · Production Europe, context prod" })).toBeDefined();
   expect(store.currentWorkspace().tabs.find(tab => tab.route === "/k/pods")?.sub).toBe("prod");
-  act(() => { screen.getByRole("tab", { name: /Pods · Production Europe/ }).focus(); });
-  expect((await screen.findByRole("tooltip")).textContent).toContain("PE");
-  expect(screen.getByRole("tooltip").textContent).not.toContain("prod");
+  act(() => { screen.getByRole("tab", { name: "Pods · Production Europe, context prod" }).focus(); });
+  expect((await screen.findByRole("tooltip")).textContent).toContain("prod");
   expect(await screen.findByPlaceholderText("Ask about PE / pods")).toBeDefined();
   act(() => setMark("prod", { ...defaultMark("prod"), name: "Production East" }));
-  expect(screen.getByRole("tab", { name: /Pods · Production East/ })).toBeDefined();
+  expect(screen.getByRole("tab", { name: "Pods · Production East, context prod" })).toBeDefined();
 });
 
 
 it.each(["/forwards", "/terminals", "/helm"])("shows the active context for a status-opened %s tab", async route => {
   loadTabsState.mockReturnValue(defaultState([ctx("prod")]));
   await booted();
-  act(() => { store.openTab(route); });
+  act(() => {
+    setMark("prod", { ...defaultMark("prod"), color: "var(--mark-teal)" });
+    store.openTab(route);
+  });
   const opened = store.getState().workspaces[0].tabs.find(t => t.route === route)!;
   expect(opened.sub).toBeUndefined();
-  act(() => { screen.getByRole("tab", { name: opened.title }).focus(); });
+  const tab = screen.getByRole("tab", { name: `${opened.title} · prod` });
+  expect(tab.querySelector<HTMLElement>('[data-slot="tab-cluster-color"]')?.style.background).toBe("var(--mark-teal)");
+  act(() => { tab.focus(); });
   expect((await screen.findByRole("tooltip")).textContent).toContain("prod");
 });
 
@@ -2572,5 +2872,45 @@ describe("Window — srelens:// deep links", () => {
       fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
     }
     expect(shownNotice()).toBeNull();
+  });
+});
+
+/**
+ * #101: a context window copied main's workspaces when it opened, so it reads
+ * main's save again each time it is focused. Main holds the workspaces itself.
+ */
+describe("Window — main's protection reaches a context window (#101)", () => {
+  async function bootedAs(windowLabel: string) {
+    render(
+      <ConsoleProvider>
+        <Window ported={[]} onOpenInClassic={() => {}} windowLabel={windowLabel} />
+      </ConsoleProvider>,
+    );
+    await waitFor(() => expect(screen.getByRole("tablist", { name: "Open tabs" })).toBeDefined());
+  }
+
+  it("re-reads main's saved workspaces when a context window is focused", async () => {
+    await bootedAs("ctx-stage");
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(refreshSetting).toHaveBeenCalledWith("srelens.next.workspaces");
+  });
+
+  it("asks the backend nothing when the main window is focused", async () => {
+    await bootedAs("main");
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(refreshSetting).not.toHaveBeenCalledWith("srelens.next.workspaces");
+  });
+
+  // #968: a switch flipped in another window reaches this one on focus.
+  it("re-reads the AI Assistant setting when the window is focused", async () => {
+    await bootedAs("ctx-stage");
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(refreshSetting).toHaveBeenCalledWith("srelens.assistant");
   });
 });

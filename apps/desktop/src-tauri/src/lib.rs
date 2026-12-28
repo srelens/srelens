@@ -1,4 +1,5 @@
 mod app_log;
+mod audit_export;
 mod deep_link;
 mod appimage;
 mod assistant;
@@ -43,19 +44,20 @@ mod window_blur;
 mod window_streams;
 
 use app_log::{app_log_path, read_app_log, reveal_app_log};
+use audit_export::{mcp_audit_retained, save_audit_export};
 use bridge::{invoke_capability, AppAudit, AppRegistry};
 use bundle_cmd::{bundle_export, bundle_import, bundle_pick_file, bundle_preview};
 use exec::{exec_close, exec_input, exec_resize, start_pod_exec};
 use external::open_external;
-use files::{pick_kubeconfig_files, save_pasted_kubeconfig, save_text_file};
+use files::{pick_kubeconfig_files, save_bytes_file, save_pasted_kubeconfig, save_text_file};
 use forward::{list_forwards, start_port_forward, stop_port_forward};
 use helm::{helm_op_close, start_helm_op};
-use logs::{start_log_stream, stop_log_stream};
+use logs::{export_log_spool, quit as quit_logs, read_log_spool, start_log_stream, stop_log_stream};
 use mcp::{
     install_srelens_cli, mcp_audit_tail, mcp_confirm_pending, mcp_confirm_respond,
-    mcp_http_start, mcp_http_status, mcp_http_stop, mcp_prompt_issues, mcp_token_get,
-    mcp_token_revoke, mcp_token_rotate, mcp_token_storage, srelens_cli_status, McpAuditPath,
-    McpHttpManager, McpPromptsDir,
+    mcp_http_snapshot, mcp_http_start, mcp_http_status, mcp_http_stop, mcp_prompt_issues,
+    mcp_token_get, mcp_token_revoke, mcp_token_rotate, mcp_token_storage, srelens_cli_status,
+    McpAuditPath, McpHttpManager, McpPromptsDir,
 };
 use settings::{get_request_timeout, set_request_timeout};
 use srelens_kube::client_cache::ClientCache;
@@ -77,6 +79,16 @@ pub use capabilities::{
     build_registry, build_registry_for_user, build_registry_with_paths,
     build_registry_with_paths_and_settings, default_settings_path,
 };
+
+/// Install ring as the process's rustls crypto provider.
+///
+/// reqwest is built with `rustls-no-provider`, so the first client built
+/// without one panics: the native agent's `HttpProvider`, the Toolbox
+/// download. Call it first thing in `main`, so no run mode depends on a
+/// cluster call having installed one first. A second install is a no-op.
+pub fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
 /// Size the main window to a comfortable default, clamped to the screen it
 /// opens on: on a large display it stays at the preferred ~16" size (centered),
@@ -370,6 +382,14 @@ pub fn run() {
             // Best-effort: remove stale helm temp files (kubeconfig/values) left
             // behind by a crashed/killed prior run so they don't accumulate.
             srelens_kube::helm_cli::sweep_stale_temp_files();
+            // And log histories (#914) a crashed or killed run left behind;
+            // a running srelens holds its own, so they stay.
+            srelens_streams::log_spool::sweep_stale(&std::env::temp_dir());
+            // And the Cursor chats no saved conversation holds (#952). A saved
+            // one keeps its chat across runs and loses it with the chat.
+            assistant::sweep_cursor_state(app.handle());
+            // Likewise the srelens agent's histories (#215).
+            llm_agent::sweep_native_state(app.handle());
 
             // Use Tauri's managed async runtime — `tokio::spawn` here panics
             // ("no reactor running") because `setup` runs before/outside a Tokio
@@ -483,8 +503,12 @@ pub fn run() {
         .manage(ForwardManager::new(cache.clone()))
         .manage(McpHttpManager::new(cache.clone()))
         .manage(assistant::ChatManager::default())
-        .manage(llm_agent::NativeHistory::default())
-        .manage(LogStreamManager::new(cache))
+        .manage(LogStreamManager::new(cache).with_spools(
+            srelens_streams::log_spool::SpoolDirs::per_process(
+                std::env::temp_dir(),
+                srelens_streams::log_spool::DESKTOP_SPOOL_CEILING,
+            ),
+        ))
         .manage(TerminalManager::new())
         .manage(HelmManager::new())
         // Which helm operations are still running, so one whose window goes
@@ -534,7 +558,10 @@ pub fn run() {
             list_forwards,
             start_log_stream,
             stop_log_stream,
+            read_log_spool,
+            export_log_spool,
             save_text_file,
+            save_bytes_file,
             open_external,
             pick_kubeconfig_files,
             save_pasted_kubeconfig,
@@ -550,6 +577,7 @@ pub fn run() {
             mcp_http_start,
             mcp_http_stop,
             mcp_http_status,
+            mcp_http_snapshot,
             mcp_confirm_respond,
             mcp_confirm_pending,
             mcp_token_get,
@@ -567,6 +595,8 @@ pub fn run() {
             vault_password::vault_recover_password,
             vault_password::vault_change_password,
             mcp_audit_tail,
+            mcp_audit_retained,
+            save_audit_export,
             mcp_prompt_issues,
             install_srelens_cli,
             srelens_cli_status,
@@ -593,11 +623,14 @@ pub fn run() {
             // answer cannot hold the app open; what is left is in the log.
             if let tauri::RunEvent::Exit = event {
                 let (done, finished) = std::sync::mpsc::channel();
-                let app = app.clone();
+                let shells = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    node_shells::delete_all(&app).await;
+                    node_shells::delete_all(&shells).await;
                     let _ = done.send(());
                 });
+                // The log histories go while the node pods are being deleted,
+                // so removing them can't delay or skip that (#734).
+                quit_logs(app);
                 let deadline =
                     node_shells::quit_deadline(srelens_kube::connect::request_timeout());
                 if finished.recv_timeout(deadline).is_err() {
@@ -630,23 +663,6 @@ pub fn registry_for(
     secrets: std::sync::Arc<extension_secrets::VaultSecretStore>,
 ) -> srelens_capability::Registry {
     registry_and_app_streams_for(cache, kubeconfig_paths, settings_path, secrets).0
-}
-
-/// [`registry_for`], for an MCP server: the registry, and installed apps' operations as
-/// tools (#574) to serve beside it with `McpServer::with_app_tools`. `None` when there is
-/// no settings path, so no apps either.
-pub fn mcp_registry_for(
-    cache: std::sync::Arc<ClientCache>,
-    kubeconfig_paths: Vec<std::path::PathBuf>,
-    settings_path: Option<std::path::PathBuf>,
-    secrets: std::sync::Arc<extension_secrets::VaultSecretStore>,
-) -> (
-    srelens_capability::Registry,
-    Option<std::sync::Arc<srelens_registry::AppTools>>,
-) {
-    let (registry, streams) =
-        registry_and_app_streams_for(cache, kubeconfig_paths, settings_path, secrets);
-    (registry, streams.map(|streams| streams.app_tools()))
 }
 
 /// [`registry_for`], plus the app streams (#565) the GUI opens streams through.

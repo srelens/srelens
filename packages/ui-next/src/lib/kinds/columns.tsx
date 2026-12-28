@@ -76,7 +76,7 @@ export function ownHistory(row: Pick<PodRow, "created" | "usageHistory">): Usage
 }
 
 /** "3 minutes", "40 seconds" — how much past a graph is showing. */
-function spanWords(ms: number): string {
+export function spanWords(ms: number): string {
   const minutes = Math.round(ms / 60_000);
   if (minutes >= 1) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
   const seconds = Math.round(ms / 1000);
@@ -215,10 +215,7 @@ function PodUsageCell({
   const amount = format(used);
   const share = usage === null ? null : `${Math.round(usage.percent)}%`;
   const against = usage === null ? "no request or limit set" : `${share} of ${format(usage.bound)} ${usage.of}`;
-  // By load against a limit: near it is near being throttled or killed.
-  // Against a request it is not a verdict at all, so one quiet tone however
-  // far past it goes.
-  const tone = usage === null ? "muted" : usage.of === "request" ? "info" : loadTone(usage.percent);
+  const tone = usageTone(usage);
   if (as === "bar") {
     return (
       <div className={USAGE_CELL} title={`${amount}, ${against}`}>
@@ -265,6 +262,16 @@ function PodUsageCell({
   );
 }
 
+/**
+ * The colour of a pod's usage, in the list and on the pod's own page alike: by
+ * load against a limit, since near it is near being throttled or killed.
+ * Against a request it is not a verdict at all, so one quiet tone however far
+ * past it goes; with no bound, nothing to judge by.
+ */
+export function usageTone(usage: PodResourceUsage | null): Tone {
+  return usage === null ? "muted" : usage.of === "request" ? "info" : loadTone(usage.percent);
+}
+
 /** Short enough to sit inside a row at every density without growing it. */
 const USAGE_GRAPH_HEIGHT = 18;
 
@@ -293,6 +300,12 @@ export const podColumns: Column<PodRow>[] = [
     // The name is the way to the node (#822). A pod not yet scheduled has
     // none, and a dash that opened nothing would be a link to nowhere.
     render: (p) => (p.node ? <NodeLink name={p.node} /> : "—"),
+  },
+  {
+    key: "podIp",
+    header: "IP",
+    sortable: false,
+    render: (p) => p.podIp || "—",
   },
   // One square per container, in place of the `1/2` the Ready column printed
   // (#878): which container, in what state. Sorted worst first, so the pods
@@ -624,6 +637,19 @@ export const nodeColumns: Column<NodeRow>[] = [
     ),
   },
   { key: "roles", header: "Roles" },
+  {
+    key: "internalIp",
+    header: "Internal IP",
+    sortable: false,
+    render: (n) => n.internalIp || "—",
+  },
+  {
+    key: "externalIp",
+    header: "External IP",
+    sortable: false,
+    defaultHidden: true,
+    render: (n) => n.externalIp || "—",
+  },
   {
     key: "cpu",
     header: "CPU",

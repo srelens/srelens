@@ -287,10 +287,16 @@ export function Forwards(_props: { route: string }) {
     // ends are legitimate states of this screen — it lists every cluster's
     // forwards, so it is reachable with nothing in focus — and neither is a
     // divergence. A dialog opened with no cluster says so itself, at the top
-    // (see `NewForwardDialog`); a rail that later loses its selection changes
-    // nothing about the cluster the forward was pinned to.
-    pinned: cluster && newForward?.context ? newForward.context : null,
-    live: cluster?.name ?? "",
+    // (see `NewForwardDialog`).
+    //
+    // A rail that later loses its selection changes nothing about the cluster
+    // the forward was pinned to, so the pin outlives it: on a protected
+    // cluster (#101) the gate asks for the name of the cluster the forward
+    // RUNS on, and a pin that dropped with the selection would stop asking
+    // while the forward still went ahead. Nothing in focus is not a rail that
+    // moved, though, so the pin stands in for `live` there.
+    pinned: newForward?.context ? newForward.context : null,
+    live: cluster?.name ?? newForward?.context ?? "",
     verb: "forward",
   });
 
@@ -543,17 +549,17 @@ function forwardColumns(openAddress: (row: ForwardRow) => void): Column<ForwardR
           <span className="code block truncate text-muted">{row.address}</span>
         ) : (
           <Button
-            variant="ghost"
-            size="xs"
-            className="-mx-1 max-w-full text-[0.8125rem] text-accent"
+            type="button"
+            variant="link"
+            className="max-w-full text-[0.8125rem]"
             onClick={() => openAddress(row)}
           >
-            {/* `min-w-0` as well as `truncate`: a flex item's implicit
-                `min-width: auto` refuses to shrink below its content, so
-                without it a long proxy URL widens the button instead of
+            {/* A block, for `truncate` to have a box to clip: the link button
+                is an inline-block bounded by the cell, and an inline span
+                inside it would run on past the cell's edge instead of
                 ellipsing — invisible in jsdom, which is why the class is
                 asserted. */}
-            <span className="code min-w-0 truncate">{row.address}</span>
+            <span className="code block truncate">{row.address}</span>
           </Button>
         ),
     },

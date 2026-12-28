@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CollectionScopeNotice, NamespaceScopePicker } from "./collections/NamespaceScope";
 import {
   prometheusDiscover,
   topologyGraph,
@@ -7,13 +8,13 @@ import {
   type TopologyHealth,
   type TopologyLane,
   type TopologyProbe,
+  selectsNothing,
 } from "@srelens/core";
-import { Button, EmptyState, Screen, StatusPill, type StatusKind } from "@srelens/ui-kit";
+import { Button, EmptyState, KV, LoadingState, Screen, StatusPill, type StatusKind } from "@srelens/ui-kit";
 import { useNamespaceOptions } from "@srelens/core/react";
 import { getKubeconfigFiles, useActiveContext } from "../lib/clusters";
 import {
   NamespaceErrorAlert,
-  NamespacePicker,
   NoClusterScreen,
   StaleSelectionAlert,
 } from "./resourceShell";
@@ -105,10 +106,8 @@ function TopologyGraph({ context }: { context: ClusterContext }) {
    * reading it as the list of namespaces gives a picker with no options on a
    * perfectly healthy cluster.
    */
-  const { namespaces, error: namespaceError } = useNamespaceOptions(
-    context.name,
-    getKubeconfigFiles(),
-  );
+  const namespaceOptions = useNamespaceOptions(context.name, getKubeconfigFiles());
+  const { namespaces, error: namespaceError } = namespaceOptions;
 
   /**
    * The reader's namespace selection — this tab's, per cluster.
@@ -153,7 +152,8 @@ function TopologyGraph({ context }: { context: ClusterContext }) {
 
   const graph = useResource(
     async () => {
-      if (!cluster || chosen.length === 0) return { nodes: [], edges: [] };
+      // Nothing chosen, or a namespace collection that matches nothing (#881).
+      if (!cluster || chosen.length === 0 || selectsNothing(chosen)) return { nodes: [], edges: [] };
       const out = await topologyGraph(cluster.name, chosen, sources, probeConnections);
       if (out.error) throw new Error(out.error);
       return out.graph ?? { nodes: [], edges: [] };
@@ -200,14 +200,11 @@ function TopologyGraph({ context }: { context: ClusterContext }) {
           </Button>
           {/* Inherited, not grown here: the same control and the same selection
               every list on this cluster uses. */}
-          <NamespacePicker
-            namespaces={namespaces}
-            selection={scoped}
-            onChange={(next) => {
-              setNamespaces(context.stableId, next);
-              // The old selection may name a node in a namespace no longer drawn.
-              setSelectedId(null);
-            }}
+          <NamespaceScopePicker
+            context={context}
+            options={namespaceOptions}
+            // The old selection may name a node in a namespace no longer drawn.
+            onChange={() => setSelectedId(null)}
           />
         </>
       }
@@ -221,6 +218,7 @@ function TopologyGraph({ context }: { context: ClusterContext }) {
               than holding a band of empty padding above the canvas. */}
           <div className="px-4 pt-4 empty:hidden">
             <NamespaceErrorAlert error={namespaceError} />
+            <CollectionScopeNotice context={context} />
             <StaleSelectionAlert
               selection={scoped}
               namespaces={namespaces}
@@ -241,12 +239,19 @@ function TopologyGraph({ context }: { context: ClusterContext }) {
                 {probeSummary(graph.data.probe)}
               </p>
             )}
+            {graph.data?.unread && graph.data.unread.length > 0 && (
+              // Missing gateways and routes, said as a failed read rather than
+              // left to look like a cluster that has none (#1089).
+              <FailureAlert
+                title={`Could not read ${graph.data.unread.map((u) => `${u.kind} in ${u.namespace}`).join(", ")}`}
+                error={graph.data.unread[0].reason}
+                onRetry={graph.reload}
+              />
+            )}
           </div>
           <div className="relative min-h-0 flex-1">
             {graph.status === "loading" && (
-              <p className="grid h-full place-items-center text-sm text-muted">
-                Reading the cluster…
-              </p>
+              <LoadingState label="Reading the cluster" className="h-full" />
             )}
             {graph.status === "error" && (
               <div className="p-4">
@@ -833,7 +838,7 @@ const Edge = memo(function Edge({
  */
 function Glyph({ lane, x, y }: { lane: TopologyLane; x: number; y: number }) {
   const line = { className: "fill-none stroke-faint", strokeWidth: 1.3 } as const;
-  if (lane === "route") {
+  if (lane === "route" || lane === "gateway") {
     return (
       <path
         d={`M ${x} ${y + 5} h 7 m -3 -3 l 3 3 l -3 3`}
@@ -1034,28 +1039,30 @@ function Zoom({
 }) {
   return (
     <div className="absolute bottom-3 left-3 flex items-center gap-1 rounded-md border border-rule bg-surface/90 p-1">
-      <button
+      <Button
         type="button"
-        className="text-btn px-2 py-0.5 text-sm"
+        variant="text"
+        className="px-2 py-0.5 text-sm"
         aria-label="Zoom out"
         onClick={() => onZoom(1 / 1.25)}
       >
         −
-      </button>
+      </Button>
       <span ref={readout} className="num w-10 text-center text-[11px]">
         100%
       </span>
-      <button
+      <Button
         type="button"
-        className="text-btn px-2 py-0.5 text-sm"
+        variant="text"
+        className="px-2 py-0.5 text-sm"
         aria-label="Zoom in"
         onClick={() => onZoom(1.25)}
       >
         +
-      </button>
-      <button type="button" className="text-btn px-2 py-0.5 text-[11px]" onClick={onFit}>
+      </Button>
+      <Button type="button" variant="text" className="px-2 py-0.5 text-[11px]" onClick={onFit}>
         Fit
-      </button>
+      </Button>
     </div>
   );
 }
@@ -1192,48 +1199,36 @@ function Inspector({
           <StatusPill kind={pillKind(node.health)} status={node.health} />
         </div>
       )}
-      <dl className="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-        <dt className="text-muted">Depth</dt>
-        <dd>
-          {node.rank === null
-            ? // Said as a fact about what is KNOWN, not about the node: nothing
-              // declared, routed or measured touches it, which is a different
-              // thing from it talking to nobody.
-              "On no known path"
-            : node.rank < layout.entryRank
-              ? "Entry point"
-              : node.rank === layout.entryRank
-                ? layout.entryRank > 0
-                  ? "Entry service"
-                  : "Entry point"
-                : `${node.rank - layout.entryRank} hop${node.rank - layout.entryRank === 1 ? "" : "s"} in`}
-        </dd>
-        {node.ready !== null && node.desired !== null && (
-          <>
-            <dt className="text-muted">Ready</dt>
-            <dd>
-              {node.ready} / {node.desired}
-            </dd>
-          </>
-        )}
-        {node.detail && (
-          <>
-            <dt className="text-muted">Detail</dt>
-            <dd>{node.detail}</dd>
-          </>
-        )}
+      <div className="mt-4">
+        <KV
+          k="Depth"
+          v={
+            node.rank === null
+              ? // Said as a fact about what is KNOWN, not about the node: nothing
+                // declared, routed or measured touches it, which is a different
+                // thing from it talking to nobody.
+                "On no known path"
+              : node.rank < layout.entryRank
+                ? "Entry point"
+                : node.rank === layout.entryRank
+                  ? layout.entryRank > 0
+                    ? "Entry service"
+                    : "Entry point"
+                  : `${node.rank - layout.entryRank} hop${node.rank - layout.entryRank === 1 ? "" : "s"} in`
+          }
+        />
+        {node.ready !== null && node.desired !== null && <KV k="Ready" v={`${node.ready} / ${node.desired}`} />}
+        {node.detail && <KV k="Detail" v={node.detail} />}
         {trace && (
           <>
             {/* The question an SRE actually has about a node is not what it
                 touches but what goes with it. That is transitive, and it is
                 what the trace already computed for the canvas. */}
-            <dt className="text-muted">Downstream</dt>
-            <dd>{count(trace.downstream.size, "node")}</dd>
-            <dt className="text-muted">Upstream</dt>
-            <dd>{count(trace.upstream.size, "node")}</dd>
+            <KV k="Downstream" v={count(trace.downstream.size, "node")} />
+            <KV k="Upstream" v={count(trace.upstream.size, "node")} />
           </>
         )}
-      </dl>
+      </div>
       {node.revisions.length > 0 && (
         // Where the folded ReplicaSets went. Newest first, which is the one
         // serving.

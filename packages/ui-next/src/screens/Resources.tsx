@@ -1,11 +1,12 @@
 import { ContextLabel } from "../lib/contextLabel";
+import { useCollectionNameFilter } from "../lib/collectionNameFilter";
+import { CollectionNameNotice, CollectionScopeNotice, NamespaceScopePicker } from "./collections/NamespaceScope";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   describeError,
   listCrds,
   namespacePhrase,
   rowInSelection,
-  watchNamespaceForSelection,
   type ClusterContext,
   type CrdRef,
 } from "@srelens/core";
@@ -20,13 +21,12 @@ import {
   Alert,
   ResizeHandle,
   Screen,
-  SideRail,
   Table,
   filterTableData,
   tableFilterError,
   type Column,
 } from "@srelens/ui-kit";
-import { useConsole } from "../console";
+import { useAsk } from "../console";
 import { getKubeconfigFiles, ScreenCluster, useActiveContext, useContexts, useContextsStatus } from "../lib/clusters";
 import { useHiddenColumns } from "../lib/columnPrefs";
 import { detailRoute, newRoute, parseDetailRoute } from "../lib/detailRoute";
@@ -36,16 +36,16 @@ import { descriptorFor } from "../lib/kinds/descriptors";
 import { addNamespace, useRowRefocus, withNamespaceSelect } from "../lib/kinds/namespaceCell";
 import { withRowAffordances } from "../lib/kinds/rowAffordances";
 import { rowKey, type KindDescriptor, type ListRow } from "../lib/kinds/types";
+import { useLockState } from "../lib/tabState";
 import { clampPeekWidth, savePeekWidth, setPeekWidth, usePeekBounds, usePeekWidth } from "../lib/peekWidth";
 import { useResourceList } from "../lib/resourceList";
 import { describe, isBuiltInKind } from "../lib/routes";
 import { openTab, useTabs } from "../lib/tabsStore";
 import { useResource } from "../lib/useResource";
-import { useNamespaces, useSetNamespaces } from "../lib/workspace";
+import { useNamespaces, useFallbackNamespace, useSetNamespaces } from "../lib/workspace";
 import { FailureState, NamespaceFailuresAlert, StaleListAlert } from "../lib/errorCopy";
 import { useExtensions } from "../extensions/inventoryStore";
 import { qualifiedTableKind, useResolvedColumns } from "../extensions/useResolvedColumns";
-import { AboutKind } from "./crd/AboutKind";
 import { ResourceDetailView } from "./detail/ResourceDetailView";
 import { ResourceTabView } from "./detail/ResourceTabView";
 import { ResourceBulk } from "./ResourceBulk";
@@ -53,7 +53,6 @@ import { useRowMenu } from "./ResourceMenu";
 import { ListCount } from "./ListCount";
 import {
   NamespaceErrorAlert,
-  NamespacePicker,
   NoClusterScreen,
   PausedClusterScreen,
   StaleSelectionAlert,
@@ -69,9 +68,6 @@ const NAME_KEY = "name";
 
 /** Stable identity for "no columns", so a memo on it does not churn. */
 const NO_COLUMNS: Column<ListRow>[] = [];
-
-/** The "About this kind" rail's width, from the design's own table (§12). */
-const CRD_RAIL_WIDTH = 264;
 
 /**
  * The resource list: one screen for every `/k/<slug>` route there is.
@@ -121,7 +117,7 @@ function KindList({
   const name = context.name;
   const files = getKubeconfigFiles();
   const builtIn = isBuiltInKind(slug);
-  const { ask } = useConsole();
+  const ask = useAsk();
 
   // Discovery runs only for a slug that is not one of core's kinds: listing
   // pods must not cost a CRD round trip, and must not fail on a cluster whose
@@ -140,25 +136,12 @@ function KindList({
   );
   const crds = discovery.data;
 
-  /**
-   * The CRD this route names, once discovery has answered — `undefined` for a
-   * built-in kind, and for a slug this cluster has no definition for (a tab
-   * restored from a session can name a kind whose operator is gone).
-   *
-   * Looked up ONCE, here, rather than inside the memo below and again beside
-   * it for the rail: the columns and the "About this kind" rail have to
-   * describe the same definition, and two finds are two chances for them not
-   * to. `builtIn` is the same flag discovery itself is gated on, so the slug's
-   * shape is still tested in exactly one place. (`customDescriptorFor` did
-   * this find and was deleted with this hoist — it had no other caller.)
-   */
-  const crd = useMemo(
-    () => (builtIn ? undefined : crds?.find((c) => c.name === slug)),
-    [builtIn, crds, slug],
-  );
-
   const descriptor = useMemo(() => {
     if (builtIn) return descriptorFor(slug);
+    // `undefined` until discovery answers, and for a slug this cluster has no
+    // definition for (a tab restored from a session can name a kind whose
+    // operator is gone).
+    const crd = crds?.find((c) => c.name === slug);
     // The same variance cast `descriptors.ts` makes for its typed column sets:
     // `CustomRow` is a proper subtype of `ListRow` on the data side, but
     // `Column`'s render/sort functions take the row contravariantly, so
@@ -166,33 +149,42 @@ function KindList({
     // column only reads fields `ListRow` does not promise (`columns`,
     // `sortKeys`), so a bare `ListRow` cannot reach one wrongly.
     return (crd ? customDescriptor(crd) : undefined) as KindDescriptor<ListRow> | undefined;
-  }, [builtIn, slug, crd]);
+  }, [builtIn, slug, crds]);
 
   const selection = useNamespaces(context.stableId);
   const setNamespaces = useSetNamespaces();
-  const { namespaces, scope, error: namespaceError } = useNamespaceOptions(name, files);
+  const namespaceOptions = useNamespaceOptions(name, files);
+  const { namespaces, scope, error: namespaceError } = namespaceOptions;
 
   // A namespace-restricted credential has one namespace and no way to ask for
   // another. Written to this tab's selection, so the picker shows the scope.
-  useEffect(() => {
-    if (scope) setNamespaces(context.stableId, [scope]);
-  }, [scope, context.stableId, setNamespaces]);
+  useFallbackNamespace(context.stableId, scope);
 
   const clusterScoped = descriptor?.scope === "cluster";
   // Each selected namespace is listed on its own (#688); none is "all
   // namespaces". A cluster-scoped kind has no namespace to narrow by.
   const list = useResourceList<ListRow>(name, slug, descriptor, clusterScoped ? [] : selection, files);
-  // The one namespace an app column is told the table is scoped to, or ""
-  // for several — its contract is a single namespace, not the list's scopes.
-  const namespace = clusterScoped ? "" : watchNamespaceForSelection(selection);
-
-  const rows = useMemo(
+  const scoped = useMemo(
     () => clusterScoped ? list.rows : list.rows.filter((row) => rowInSelection(row.namespace ?? "", selection)),
     [list.rows, clusterScoped, selection],
   );
+  // A collection the tab is scoped to may also narrow this kind's list to the
+  // names matching its expression (#885). Narrowed here, ahead of everything
+  // that reads `rows`, so the count, the columns, the bulk actions and the
+  // table all agree about what is listed.
+  const listKind = useMemo(
+    () => (descriptor ? { kind: descriptor.k8sKind, ...(descriptor.group ? { group: descriptor.group } : {}) } : undefined),
+    [descriptor],
+  );
+  const nameFilter = useCollectionNameFilter(context.stableId, listKind, scoped);
+  const narrow = nameFilter.apply;
+  // Keyed on `apply`, which changes only with the answer: the hook's result is
+  // a new object every render, and a new `rows` every render would re-run
+  // everything downstream of it.
+  const rows = useMemo(() => narrow(scoped), [narrow, scoped]);
   const inventory = useExtensions();
   const appColumns = useResolvedColumns({
-    plugins: inventory.data?.plugins ?? [], context: name, contextId: context.key, namespace,
+    plugins: inventory.data?.plugins ?? [], context: name, contextId: context.key, namespaces: clusterScoped ? [] : selection,
     kind: qualifiedTableKind(descriptor?.k8sKind ?? "", descriptor?.group), rows,
   });
 
@@ -303,8 +295,11 @@ function KindList({
   // change. `useObject` is keyed on the primitives below and would not refetch
   // either way, but a re-render per click of a list that already answers is
   // work nobody asked for, and holding the identity stable says so.
-  const [peek, setPeek] = useState<{ context: string; namespace: string | null; name: string } | null>(
-    null,
+  //
+  // Kept through a lock, because a Secret's value can be half edited in it.
+  const [peek, setPeek] = useLockState<{ context: string; namespace: string | null; name: string } | null>(
+    "peek",
+    () => null,
   );
 
   /**
@@ -415,6 +410,9 @@ function KindList({
   // declaration closes over the widest type `descriptor` ever has, so the
   // narrowing the guard above performed is not in scope within one.
   const k8sKind = descriptor.k8sKind;
+  // Set only by `customDescriptor`: a custom kind's name alone does not
+  // identify it, so the peek and the tab route carry its group (#919).
+  const group = descriptor.group;
 
   /**
    * Promote a row to a tab of its own — the row's double click and the peek
@@ -424,7 +422,7 @@ function KindList({
    * to stop.
    */
   function openRowTab(rowNamespace: string | null, rowName: string) {
-    openTab(detailRoute(k8sKind, rowNamespace, rowName, { cluster: name }), { clusterName: name });
+    openTab(detailRoute(k8sKind, rowNamespace, rowName, { cluster: name, group }), { clusterName: name });
   }
 
   // Loading and error each replace the table with their own state below; the
@@ -441,10 +439,6 @@ function KindList({
    * window — without it a flex item refuses to shrink below its content and
    * the whole screen scrolls sideways instead of the table scrolling inside
    * itself.
-   *
-   * Named rather than written inline because a custom resource wraps it in a
-   * rail and a built-in kind does not, and one copy of it is the only way
-   * those two branches cannot drift.
    */
   const listAndPeek = (
     <div ref={listRow.ref} className="flex min-h-0 flex-1">
@@ -518,6 +512,7 @@ function KindList({
           <ResourceDetailView
             context={name}
             kind={descriptor.k8sKind}
+            group={group}
             namespace={peek.namespace}
             name={peek.name}
             // The one prop the tab host does not pass, carrying both of the
@@ -592,11 +587,7 @@ function KindList({
         )}
       >
         {!clusterScoped && (
-          <NamespacePicker
-            namespaces={namespaces}
-            selection={selection}
-            onChange={(next) => setNamespaces(context.stableId, next)}
-          />
+          <NamespaceScopePicker context={context} options={namespaceOptions} />
         )}
       </FilterBar>
 
@@ -621,12 +612,18 @@ function KindList({
         </Alert>
       )}
 
+      {/* Outside the namespaced guard: a cluster-scoped list (Nodes, a
+          cluster-scoped custom kind) is narrowed by name too, and says so. */}
+      <CollectionNameNotice filter={nameFilter} noun={lower} />
       {!clusterScoped && (
-        <StaleSelectionAlert
-          selection={selection}
-          namespaces={namespaces}
-          onReset={() => setNamespaces(context.stableId, [])}
-        />
+        <>
+          <CollectionScopeNotice context={context} />
+          <StaleSelectionAlert
+            selection={selection}
+            namespaces={namespaces}
+            onReset={() => setNamespaces(context.stableId, [])}
+          />
+        </>
       )}
 
       {showRows && !list.stale && (
@@ -653,26 +650,7 @@ function KindList({
           More remain on the cluster. This list stops at the shared list row cap.
         </Alert>
       )}
-      {crd ? (
-        // The rail is the whole of what a custom resource's list adds. It is
-        // mounted off `crd` rather than off the slug's shape: `builtIn` already
-        // decided that once, upstream, and it is what gates discovery itself.
-        <SideRail
-          head="About this kind"
-          width={CRD_RAIL_WIDTH}
-          // No object count here any more: it is in the header, for every
-          // kind, and the same figure in two places on one screen is two
-          // things to keep agreeing (#402).
-          rail={<AboutKind crd={crd} context={name} />}
-        >
-          {/* The left pane's own head, as the design words it. `crd.kind` again
-              — the slug is a plural DNS name and reads as one. */}
-          <div className="pane-head">{`${crd.kind} \u00b7 custom resource`}</div>
-          {listAndPeek}
-        </SideRail>
-      ) : (
-        listAndPeek
-      )}
+      {listAndPeek}
       {/* Outside the scrolling table body: a `ConfirmDialog` is a portal
           anyway, but a clipped ancestor is one fewer thing to reason about. */}
       {rowMenuDialog}
@@ -753,6 +731,7 @@ export function ResourceDetailScreen({ route }: { route: string }) {
         <ResourceTabView
           context={context.name}
           kind={parts.kind}
+          group={parts.group}
           namespace={parts.namespace}
           name={parts.name}
         />

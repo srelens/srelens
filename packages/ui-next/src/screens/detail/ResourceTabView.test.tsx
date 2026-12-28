@@ -3,18 +3,21 @@ import { render, screen, waitFor, within, type RenderOptions } from "@testing-li
 import { render as renderBare } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement, ReactNode } from "react";
-import type { K8sObject, PodMetric } from "@srelens/core";
+import type { CrdRef, K8sObject, PodMetric } from "@srelens/core";
 import type { KindDescriptor, ListRow } from "../../lib/kinds/types";
 
 // The reads behind the tab: the object itself, the pod usage its CPU and
 // Memory tiles show, and the two pane fetches it inherits from the shared
 // pane machinery.
-const { getObject, getManifest, listEvents, listCrds, podMetrics, podsForSelector, podsOnNode, cordonNode } = vi.hoisted(() => ({
+const { getObject, getManifest, getSecret, updateConfigData, saveOrDownload, listEvents, listCrds, podMetrics, podsForSelector, podsOnNode, cordonNode } = vi.hoisted(() => ({
+  getSecret: vi.fn(async (): Promise<{ data?: Record<string, string>; yaml?: string; error?: string }> => ({ data: {} })),
+  updateConfigData: vi.fn(async (): Promise<{ error?: string }> => ({})),
+  saveOrDownload: vi.fn(async () => {}),
   cordonNode: vi.fn(async (): Promise<{ ok?: boolean; error?: string }> => ({ ok: true })),
   getObject: vi.fn(async (): Promise<{ object?: K8sObject; error?: string }> => ({})),
   getManifest: vi.fn(async (): Promise<{ yaml?: string; error?: string }> => ({ yaml: "" })),
   listEvents: vi.fn(async () => ({ events: [] })),
-  listCrds: vi.fn(async () => ({ crds: [] })),
+  listCrds: vi.fn(async (): Promise<{ crds?: CrdRef[]; error?: string }> => ({ crds: [] })),
   podMetrics: vi.fn(async (): Promise<{ metrics?: PodMetric[]; error?: string }> => ({ metrics: [] })),
   podsForSelector: vi.fn(async () => ({ pods: [] })),
   podsOnNode: vi.fn(async () => ({ pods: [] })),
@@ -24,6 +27,8 @@ vi.mock("@srelens/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@srelens/core")>()),
   getObject,
   getManifest,
+  getSecret,
+  updateConfigData,
   listEvents,
   listCrds,
   podMetrics,
@@ -39,6 +44,7 @@ const { descriptorFor } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../lib/kinds/descriptors", () => ({ descriptorFor }));
+vi.mock("../../lib/saveOrDownload", () => ({ saveOrDownload }));
 vi.mock("../../extensions/ExtensionPanelSlot", () => ({
   ExtensionPanelSlot: ({resource}:{resource:K8sObject}) => <section className="section" data-testid="extension-panel-slot">{resource.kind} app panels</section>,
 }));
@@ -51,6 +57,7 @@ vi.mock("../../extensions/ExtensionProviderSlot", () => ({
 
 import { ConsoleProvider } from "../../console";
 import { loadSectionFolds, setSectionOpen } from "../../lib/sectionFolds";
+import { __resetUsageHistoryForTests } from "../../lib/usageHistory";
 import { detailFacts } from "./detailData";
 import { ResourceTabView } from "./ResourceTabView";
 
@@ -145,7 +152,7 @@ async function openPod(props: Partial<{ kind: string; namespace: string | null; 
       name={props.name ?? "cart-session-store-1"}
     />,
   );
-  await waitFor(() => expect(screen.getAllByRole("tab").length).toBeGreaterThan(0));
+  await waitFor(() => expect(document.querySelector(".pane-body")?.textContent).not.toMatch(/^Loading /));
   return view;
 }
 
@@ -166,12 +173,111 @@ describe("ResourceTabView — the full tab the design draws", () => {
     listEvents.mockResolvedValue({ events: [] });
     listCrds.mockResolvedValue({ crds: [] });
     podMetrics.mockResolvedValue({ metrics: [] });
+    // The usage history outlives a render, as it outlives a screen.
+    __resetUsageHistoryForTests();
     podsForSelector.mockResolvedValue({ pods: [] });
     descriptorFor.mockReturnValue(podDescriptor());
     // The fold memory is a module-level store, so a block one test opens
     // would still be open in the next one.
     localStorage.clear();
     loadSectionFolds();
+  });
+
+  it("heads a custom resource's first pane Overview, opened from a route with no group (#919)", async () => {
+    listCrds.mockResolvedValue({
+      crds: [{ name: "widgets.example.com", group: "example.com", version: "v1", kind: "Widget", plural: "widgets", namespaced: true }],
+    });
+    getObject.mockResolvedValue({ object: { kind: "Widget", metadata: { name: "w-1", namespace: "default" } } });
+    descriptorFor.mockReturnValue(undefined);
+    await openPod({ kind: "Widget", namespace: "default", name: "w-1" });
+    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Overview", "Events", "YAML"]);
+  });
+
+  it("reads no pod usage for a custom kind that happens to be called Pod (#919)", async () => {
+    listCrds.mockResolvedValue({
+      crds: [{ name: "pods.acme.io", group: "acme.io", version: "v1", kind: "Pod", plural: "pods", namespaced: true }],
+    });
+    getObject.mockResolvedValue({ object: { kind: "Pod", metadata: { name: "p-1", namespace: "default" } } });
+    descriptorFor.mockReturnValue(undefined);
+    render_(<ResourceTabView context="prod-eu" kind="Pod" group="acme.io" namespace="default" name="p-1" />);
+    await waitFor(() => expect(getObject).toHaveBeenCalled());
+    await waitFor(() => expect(document.querySelector(".pane-body")?.textContent).not.toMatch(/^Loading /));
+    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Overview", "Events", "YAML"]);
+    // The built-in pod of the same name's usage is not this resource's.
+    expect(podMetrics).not.toHaveBeenCalled();
+  });
+
+  it("puts a TLS Secret's Download menu in the header, beside its other actions (#1128)", async () => {
+    getObject.mockResolvedValue({
+      object: { kind: "Secret", apiVersion: "v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" }, data: { "tls.crt": "", "tls.key": "" } },
+    });
+    render_(<ResourceTabView context="prod-eu" kind="Secret" namespace="default" name="web-tls" />);
+    expect(await screen.findByRole("button", { name: "Download" })).toBeDefined();
+  });
+
+  it("offers no Download for a custom resource whose kind is Secret, and reads no Secret for it", async () => {
+    listCrds.mockResolvedValue({
+      crds: [{ name: "secrets.acme.io", group: "acme.io", version: "v1", kind: "Secret", plural: "secrets", namespaced: true }],
+    });
+    getObject.mockResolvedValue({
+      object: { kind: "Secret", apiVersion: "acme.io/v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" } },
+    });
+    getSecret.mockClear();
+    render_(<ResourceTabView context="prod-eu" kind="Secret" group="acme.io" namespace="default" name="web-tls" />);
+    await waitFor(() => expect(getObject).toHaveBeenCalled());
+    await screen.findByRole("button", { name: /^Edit/ });
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+    // The core Secret of the same name is another object, with its own key.
+    expect(getSecret).not.toHaveBeenCalled();
+  });
+
+  describe("a Secret's other surfaces follow its newest read (#1128)", () => {
+    const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${btoa(body)}\n-----END CERTIFICATE-----\n`;
+    const tabTo = (name: string) => userEvent.click(screen.getByRole("tab", { name }));
+
+    it("shows the saved value in YAML after an inline edit", async () => {
+      getObject.mockResolvedValue({
+        object: { kind: "Secret", apiVersion: "v1", type: "Opaque", metadata: { name: "s-1", namespace: "default" }, data: { token: "" } },
+      });
+      getSecret.mockResolvedValue({ data: { token: btoa("old-value") }, yaml: "token: old-value" });
+      render_(<ResourceTabView context="prod-eu" kind="Secret" namespace="default" name="s-1" />);
+      await screen.findByRole("heading", { level: 1, name: "s-1" });
+      await tabTo("YAML");
+      await screen.findByText(/old-value/);
+      await tabTo("Overview");
+      await waitFor(() => expect((screen.getByRole("button", { name: "Reveal" }) as HTMLButtonElement).disabled).toBe(false));
+      await userEvent.click(screen.getByRole("button", { name: "Reveal" }));
+      await userEvent.click(screen.getByRole("button", { name: "Edit token" }));
+      getSecret.mockResolvedValue({ data: { token: btoa("new-value") }, yaml: "token: new-value" });
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: "Value for token" })).toBeNull());
+      await tabTo("YAML");
+      expect(await screen.findByText(/new-value/)).toBeDefined();
+    });
+
+    it("downloads the certificate Overview read last, not the one the header first read", async () => {
+      getObject.mockResolvedValue({
+        object: { kind: "Secret", apiVersion: "v1", type: "kubernetes.io/tls", metadata: { name: "web-tls", namespace: "default" }, data: { "tls.crt": "" } },
+      });
+      getSecret.mockResolvedValue({ data: { "tls.crt": btoa(pem("first")) } });
+      render_(<ResourceTabView context="prod-eu" kind="Secret" namespace="default" name="web-tls" />);
+      const trigger = await screen.findByRole("button", { name: "Download" });
+      await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+      await tabTo("Events");
+      getSecret.mockResolvedValue({ data: { "tls.crt": btoa(pem("rotated")) } });
+      await tabTo("Overview");
+      await waitFor(() => expect(getSecret).toHaveBeenCalledTimes(2));
+      await userEvent.click(screen.getByRole("button", { name: "Download" }));
+      await userEvent.click(await screen.findByRole("button", { name: "Download certificate (.crt)" }));
+      expect(saveOrDownload).toHaveBeenCalledWith("web-tls.crt", pem("rotated"));
+    });
+  });
+
+  it("draws no Download for a kind that has nothing to download", async () => {
+    getObject.mockResolvedValue({ object: CONFIGMAP });
+    render_(<ResourceTabView context="prod-eu" kind="ConfigMap" namespace="default" name="cm-1" />);
+    await screen.findByRole("heading", { level: 1, name: "cm-1" });
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
   });
 
   describe("the breadcrumb header", () => {
@@ -200,7 +306,7 @@ describe("ResourceTabView — the full tab the design draws", () => {
       ]);
     });
 
-    it("places a Node's scheduled pods after the Labels/Annotations pair", async () => {
+    it("places a Node's scheduled pods before the Labels/Annotations pair", async () => {
       getObject.mockResolvedValue({
         object: {
           kind: "Node",
@@ -215,7 +321,39 @@ describe("ResourceTabView — the full tab the design draws", () => {
 
       const pair = document.querySelector<HTMLElement>('[data-slot="metadata-pair"]')!;
       const pods = (await screen.findByRole("heading", { level: 3, name: "Pods (0)" })).closest("section")!;
-      expect(pair.compareDocumentPosition(pods) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+      expect(pair.compareDocumentPosition(pods) & Node.DOCUMENT_POSITION_PRECEDING).not.toBe(0);
+    });
+
+    it.each([
+      ["while the read is out", () => new Promise<never>(() => {}), /^Loading Pod checkout\/cart-session-store-1/],
+      ["after it failed", async () => ({ error: "the cluster went away" }), /^Could not load Pod checkout\/cart-session-store-1/],
+    ])("keeps the name and the trail %s", async (_, read, pane) => {
+      getObject.mockImplementation(read);
+      render_(<ResourceTabView context="prod-eu" kind="Pod" namespace="checkout" name="cart-session-store-1" />);
+      await waitFor(() => expect(document.querySelector(".pane-body")?.textContent).toMatch(pane));
+      expect(screen.getByRole("heading", { level: 1, name: "cart-session-store-1" })).toBeDefined();
+      expect(screen.getByRole("button", { name: "Copy name cart-session-store-1" })).toBeDefined();
+      expect(screen.getByRole("navigation", { name: "Breadcrumb" }).textContent).toContain("checkout");
+      expect(tiles()).toEqual([]);
+    });
+
+    it("offers Retry on a read that failed, and draws the page when it lands", async () => {
+      getObject.mockResolvedValue({ error: "the cluster went away" });
+      await openPod();
+      getObject.mockResolvedValue({ object: POD });
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(document.querySelector("[data-slot='fact-grid']")).not.toBeNull());
+      expect(getObject).toHaveBeenCalledTimes(2);
+    });
+
+    it("rules the header, the tab strip and the figures at the sections' weight", async () => {
+      await openPod();
+      const frame = document.querySelector("[data-slot='resource-tab']")!;
+      const rows = [frame.querySelector("header")!, frame.querySelector(".utabs")!.parentElement!, frame.querySelector("[data-slot='metric-strip']")!];
+      for (const row of rows) {
+        expect(row.className).toContain("border-b border-rule-strong");
+        expect(row.className).not.toContain("rule-b");
+      }
     });
 
     it("offers the name to copy, directly after the heading, in the row that reveals it (#827)", async () => {
@@ -313,11 +451,17 @@ describe("ResourceTabView — the full tab the design draws", () => {
   });
 
   describe("the tab strip", () => {
-    it("names Overview rather than the peek's Details, and shows only the panes that exist", async () => {
+    it("reads Overview, Events then YAML, and shows only the panes that exist", async () => {
       await openPod();
       // Relations, Drill and Metrics are deferred and have no body; the strip
       // names a pane only when there is something behind it.
-      expect(tabNames()).toEqual(["Overview", "YAML", "Events"]);
+      expect(tabNames()).toEqual(["Overview", "Events", "YAML"]);
+    });
+
+    it("puts a kind's own panes after Overview, with YAML still last", async () => {
+      descriptorFor.mockReturnValue(podDescriptor({ panes: { containers: true, metrics: true } }));
+      await openPod();
+      expect(tabNames()).toEqual(["Overview", "Metrics", "Events", "YAML"]);
     });
 
     it("keeps Containers off the strip — its table is inline on Overview", async () => {
@@ -350,7 +494,7 @@ describe("ResourceTabView — the full tab the design draws", () => {
       expect(strip[4].value).toBe("211d");
     });
 
-    it("shows the usage the metrics server reports, and says what each figure is", async () => {
+    it("shows the usage the metrics server reports, against the pod's limits, with a graph of each (#1074)", async () => {
       podMetrics.mockResolvedValue({
         metrics: [{ name: "cart-session-store-1", cpuMillicores: 101, memoryMiB: 962 }] as PodMetric[],
       });
@@ -358,8 +502,12 @@ describe("ResourceTabView — the full tab the design draws", () => {
       await waitFor(() => expect(tiles()[2].value).not.toBe("—"));
       const strip = tiles();
       expect(strip[2].value).toBe("101m");
-      expect(strip[2].caption).toBe("current");
-      expect(strip[3].caption).toBe("working set");
+      // 101m of 2 + 0.2 cores, and 962 Mi of 1 Gi + 256 Mi: both containers set
+      // both limits, so the pod has a whole ceiling for each.
+      expect(strip[2].caption).toBe("5% of limit");
+      expect(strip[3].caption).toBe("75% of limit");
+      const graphs = Array.from(document.querySelectorAll("[data-slot='metric-strip'] .stat svg"));
+      expect(graphs.map((g) => g.getAttribute("aria-label"))).toEqual(["CPU", "Memory"]);
     });
 
     it("omits the usage tiles rather than drawing em dashes when nothing reports any", async () => {
@@ -377,6 +525,17 @@ describe("ResourceTabView — the full tab the design draws", () => {
       // A ConfigMap has no health, no containers and no usage — one tile, not
       // four em dashes pretending to be figures.
       expect(tiles().map((t) => t.label)).toEqual(["Age"]);
+    });
+
+    it.each([
+      ["a Node", "Node", null, "worker-1", { kind: "Node", apiVersion: "v1", metadata: { name: "worker-1" }, status: { conditions: [{ type: "Ready", status: "True" }] } }, "Ready"],
+      ["a CronJob", "CronJob", "default", "nightly", { kind: "CronJob", apiVersion: "batch/v1", metadata: { name: "nightly", namespace: "default" }, spec: {} }, "Active"],
+      ["a Pod the kubelet has not reported", "Pod", "checkout", "just-made", { kind: "Pod", apiVersion: "v1", metadata: { name: "just-made", namespace: "checkout" }, status: { phase: "Pending" } }, "Pending"],
+    ])("says the verdict of %s, which has no ready figure to hang it on", async (_, kind, namespace, name, object, word) => {
+      getObject.mockResolvedValue({ object: object as K8sObject });
+      descriptorFor.mockReturnValue(podDescriptor({ k8sKind: kind, panes: {} }));
+      await openPod({ kind, namespace, name });
+      expect(tiles().find((tile) => tile.label === "Status")?.value).toBe(word);
     });
 
     it("does not ask the metrics server about a kind that has no pod usage", async () => {
@@ -427,7 +586,7 @@ describe("ResourceTabView — the full tab the design draws", () => {
       expect(within(grid).getByText("Burstable")).toBeDefined();
     });
 
-    it("draws every fact it was handed, not a selection of them", async () => {
+    it("draws every fact it was handed, bar what the strip above it says", async () => {
       await openPod();
       // EQUALS the derived list, in its order. A screen that filtered three
       // facts out of the list it shares with the peek would pass every other
@@ -436,11 +595,48 @@ describe("ResourceTabView — the full tab the design draws", () => {
       // used to catch, caught here without either screen's markup standing in
       // for the other's.
       const derived = detailFacts({ kind: "Pod", object: POD }).map((f) => f.label);
-      expect(derived.length).toBeGreaterThan(3);
+      expect(derived).toContain("Created");
+      expect(derived).toContain("Restarts");
       const drawn = [...document.querySelectorAll("[data-slot='fact-grid'] .kv-k")].map(
         (el) => el.textContent ?? "",
       );
-      expect(drawn).toEqual(derived);
+      expect(drawn).toEqual(derived.filter((label) => label !== "Created" && label !== "Restarts"));
+    });
+
+    it("drops a custom resource's Age column, which the strip already says", async () => {
+      listCrds.mockResolvedValue({
+        crds: [{
+          name: "widgets.example.com", group: "example.com", version: "v1", kind: "Widget", plural: "widgets", namespaced: true,
+          printerColumns: [{ name: "Age", type: "date", jsonPath: ".metadata.creationTimestamp" }, { name: "Phase", type: "string", jsonPath: ".status.phase" }],
+        }],
+      });
+      getObject.mockResolvedValue({
+        object: { kind: "Widget", metadata: { name: "w-1", namespace: "default", creationTimestamp: daysAgo(3) }, status: { phase: "Up" } },
+      });
+      descriptorFor.mockReturnValue(undefined);
+      await openPod({ kind: "Widget", namespace: "default", name: "w-1" });
+      expect([...document.querySelectorAll("[data-slot='fact-grid'] .kv-k")].map((el) => el.textContent)).toEqual(["Phase"]);
+    });
+
+    it("keeps an operator's column named like a tile, which reads another field", async () => {
+      listCrds.mockResolvedValue({
+        crds: [{
+          name: "widgets.example.com", group: "example.com", version: "v1", kind: "Widget", plural: "widgets", namespaced: true,
+          printerColumns: [{ name: "Created", type: "string", jsonPath: ".status.createdAt" }, { name: "Restarts", type: "string", jsonPath: ".status.restarts" }],
+        }],
+      });
+      getObject.mockResolvedValue({
+        object: {
+          kind: "Widget",
+          metadata: { name: "w-1", namespace: "default", creationTimestamp: daysAgo(3) },
+          status: { createdAt: "upstream-2024", restarts: "upstream-7", containerStatuses: [{ name: "c", restartCount: 1 }] },
+        },
+      });
+      descriptorFor.mockReturnValue(undefined);
+      await openPod({ kind: "Widget", namespace: "default", name: "w-1" });
+      const rows = [...document.querySelectorAll("[data-slot='fact-grid'] .kv")].map((el) => el.textContent);
+      // Two rows, so the generated Created is still the Age tile's alone.
+      expect(rows).toEqual(["Createdupstream-2024", "Restartsupstream-7"]);
     });
 
     it("draws no fact of the peek's own form, so nothing here is the peek's markup", async () => {
@@ -468,6 +664,8 @@ describe("ResourceTabView — the full tab the design draws", () => {
         "Limits",
         "Probe",
         "State",
+        // Beyond the design's seven: why the previous run ended (#1112).
+        "Last exit",
       ]);
       const rows = Array.from(table.querySelectorAll("tbody tr.tbl-row"));
       expect(rows.length).toBe(2);
@@ -497,9 +695,11 @@ describe("ResourceTabView — the full tab the design draws", () => {
       // by hand: one above the row, where the sibling rule would have drawn
       // against the block before it, and one down the middle, between the two
       // columns. The peek needs neither and has neither — it stacks them.
+      // Both at the sibling rule's own weight, --rule-strong (#1001), or the
+      // two hand-drawn rules are the only faint dividers in the tab.
       const pair = breaks[0];
-      expect(pair.className).toContain("rule-t");
-      expect([...pair.children].map((column) => column.className)).toEqual(["", "rule-l"]);
+      expect(pair.className).toContain("border-t border-rule-strong");
+      expect([...pair.children].map((column) => column.className)).toEqual(["", "border-l border-rule-strong"]);
     });
 
     it("reads Labels and Annotations side by side", async () => {

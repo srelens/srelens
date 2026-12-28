@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
-import { setContexts } from "../lib/clusters";
+import { getContexts, setContexts } from "../lib/clusters";
 import userEvent from "@testing-library/user-event";
 
 // Everything this hook reaches into core for. Mocked so a test can control
@@ -55,9 +55,12 @@ const {
   drainNode,
   isTauri,
   notifySuccess,
+  listCrds,
 } =
   vi.hoisted(() => ({
     deleteResource: vi.fn(async (): Promise<ActionResult> => ({ ok: true })),
+    // A custom kind's Delete looks its CRD up first; none by default.
+    listCrds: vi.fn(async (): Promise<{ crds?: CrdRef[]; error?: string }> => ({ crds: [] })),
     scaleResource: vi.fn(async (): Promise<ActionResult> => ({ ok: true })),
     rolloutRestart: vi.fn(async (): Promise<ActionResult> => ({ ok: true })),
     rolloutUndo: vi.fn(async (): Promise<ActionResult> => ({ ok: true })),
@@ -140,12 +143,15 @@ vi.mock("@srelens/core", async (importOriginal) => {
   cronjobSetSuspend,
   cronjobTriggerNow,
   getObject,
+  listCrds,
   ...forwardCore,
   };
 });
 
 import { useRowMenu, type UseRowMenuArgs } from "./ResourceMenu";
 import type { ContextMenuItem } from "@srelens/ui-kit";
+import type { CrdRef } from "@srelens/core";
+import { descriptorFor } from "../lib/kinds/descriptors";
 import type { ListRow } from "../lib/kinds/types";
 import * as store from "../lib/tabsStore";
 import { defaultState } from "../lib/tabs";
@@ -220,34 +226,66 @@ describe("useRowMenu", () => {
     expect(cmLabels).not.toContain("Open shell");
     expect(cmLabels).not.toContain("Port forward");
     expect(cmLabels).not.toContain("Evict");
-    // Edit and Open in new tab are not gated by KindActions at all — every
-    // kind gets them. Delete defaults to offered the same way (every one of
-    // the 34 built-in kinds passes `actions: {}` and still gets it) — but,
-    // unlike every other entry in `KindActions`, it can be turned off, for
-    // the one family that needs to: see the `actions.delete === false` test
-    // below.
+    // Edit, Open in new tab and Delete are not gated by KindActions at all —
+    // every kind gets them, custom resources included.
     expect(cmLabels).toEqual(expect.arrayContaining(["Open in new tab", "Edit", "Copy as kubectl", "Delete"]));
   });
 
-  // Whole-branch review (FIX 3): a custom resource's `k8sKind` is the CRD's
-  // own kind, and the backend resolves kind→GVR through a closed match with
-  // no CRD path — Delete on a custom resource's row always fails, with a
-  // confirm dialog (and a kubectl preview that lies, by falling back to
-  // lowercasing) that makes it look like a real operation right up until it
-  // isn't. `actions.delete === false` is the one way to turn Delete off;
-  // every other `KindActions` field turns something on.
-  it("withholds Delete when the kind's actions say so, without touching anything else", () => {
-    const labels = menuItems({ context: "prod", kind: "Widget", actions: { delete: false } }, CM_ROW).map((i) =>
-      i.kind === "sep" ? "—" : i.label,
-    );
-    expect(labels).not.toContain("Delete");
-    expect(labels).toEqual(expect.arrayContaining(["Open in new tab", "Edit", "Copy as kubectl"]));
+  describe("Delete on a custom resource", () => {
+    const WIDGET_ARGS: UseRowMenuArgs = { context: "prod", kind: "Widget", actions: {}, group: "example.com" };
+    const WIDGET_ROW: ListRow = { name: "left", namespace: "default" };
+
+    it("asks as it does for a built-in, then deletes through the CRD's group, version and plural", async () => {
+      listCrds.mockResolvedValue({
+        crds: [{ name: "widgets.example.com", group: "example.com", version: "v1", kind: "Widget", plural: "widgets", namespaced: true }],
+      });
+      render(<Harness args={WIDGET_ARGS} row={WIDGET_ROW} />);
+      await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+      const dialog = within(screen.getByRole("dialog", { name: "Delete Widget?" }));
+      expect(dialog.getByText(/This cannot be undone/).textContent).toBe("Delete left in default? This cannot be undone.");
+      await userEvent.click(dialog.getByRole("button", { name: "Delete" }));
+      await waitFor(() =>
+        expect(deleteResource).toHaveBeenCalledWith("prod", "Widget", "default", "left", undefined, {
+          group: "example.com",
+          version: "v1",
+          plural: "widgets",
+        }),
+      );
+    });
+
+    it("shows the kubectl for the CRD's own resource, not a built-in of the same name", async () => {
+      // Lowercased to `deployments`, kubectl would delete the built-in.
+      render(
+        <Harness args={{ context: "prod", kind: "Deployment", actions: {}, group: "acme.io" }} row={{ name: "api", namespace: "default" }} />,
+      );
+      await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+      expect(screen.getByText("kubectl delete deployment.acme.io api -n default --context prod")).toBeDefined();
+    });
+
+    it("deletes nothing, and says why, when the kind's CRD is not on the cluster", async () => {
+      listCrds.mockResolvedValue({ crds: [] });
+      render(<Harness args={WIDGET_ARGS} row={WIDGET_ROW} />);
+      await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+      const dialog = within(screen.getByRole("dialog"));
+      await userEvent.click(dialog.getByRole("button", { name: "Delete" }));
+      expect(await dialog.findByText(/no matching CustomResourceDefinition/)).toBeDefined();
+      expect(deleteResource).not.toHaveBeenCalled();
+    });
   });
 
   it("opens the resource in a tab, at its /k/<kind>/<namespace>/<name> route", async () => {
     render(<Harness args={POD_ARGS} row={POD_ROW} />);
     await userEvent.click(screen.getByRole("button", { name: "Open in new tab" }));
     expect(store.currentWorkspace().tabs.some((t) => t.route === "/k/prod/Pod/kube-system/web-0")).toBe(true);
+  });
+
+  it("carries a custom kind's group into Open in new tab's route (#919)", async () => {
+    const args: UseRowMenuArgs = { context: "prod", kind: "Deployment", actions: {}, group: "acme.io" };
+    render(<Harness args={args} row={{ name: "api", namespace: "default" }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Open in new tab" }));
+    expect(
+      store.currentWorkspace().tabs.some((t) => t.route === "/k/prod/acme.io%2FDeployment/default/api"),
+    ).toBe(true);
   });
 
   /**
@@ -283,7 +321,7 @@ describe("useRowMenu", () => {
   });
 
   it("carries a custom kind's group into Edit's route, so a CRD reusing a built-in's name opens its own object", async () => {
-    const args: UseRowMenuArgs = { context: "prod", kind: "Deployment", actions: { delete: false }, group: "acme.io" };
+    const args: UseRowMenuArgs = { context: "prod", kind: "Deployment", actions: {}, group: "acme.io" };
     render(<Harness args={args} row={{ name: "api", namespace: "default" }} />);
     await userEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(
@@ -346,6 +384,22 @@ describe("useRowMenu", () => {
     await userEvent.click(screen.getByRole("button", { name: "Follow logs" }));
     expect(store.currentWorkspace().activeCluster).toBe("id-prod");
     expect(store.activeRoute()).toBe("/logs/Pod/kube-system/web-0");
+  });
+
+  it("opens the access explorer on a ServiceAccount, on the cluster it was picked on (#157)", async () => {
+    const contexts = ["prod", "stage"].map((name) => ({ name, stableId: `id-${name}`, key: `id-${name}`, cluster: name, server: "", isCurrent: false, sourceFile: "", authKind: "token" }));
+    setContexts(contexts);
+    store.setState(defaultState(contexts));
+    store.setActiveCluster("id-stage", "stage");
+    const { actions } = descriptorFor("serviceaccounts")!;
+    render(<Harness args={{ context: "prod", kind: "ServiceAccount", actions }} row={{ name: "builder", namespace: "ci" }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Show access" }));
+    expect(store.currentWorkspace().activeCluster).toBe("id-prod");
+    expect(store.activeRoute()).toBe("/access/ci/builder");
+  });
+
+  it("offers no access entry on any other kind", () => {
+    expect(menuItems(CM_ARGS, CM_ROW).map((i) => ("label" in i ? i.label : ""))).not.toContain("Show access");
   });
 
   it("opens §A.4's forward dialog on Port forward, rather than a placeholder tab", async () => {
@@ -475,7 +529,7 @@ describe("useRowMenu", () => {
     await userEvent.click(screen.getByRole("button", { name: "Delete" }));
     const dialog = within(screen.getByRole("dialog"));
     await userEvent.click(dialog.getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(deleteResource).toHaveBeenCalledWith("prod", "Pod", "kube-system", "web-0"));
+    await waitFor(() => expect(deleteResource).toHaveBeenCalledWith("prod", "Pod", "kube-system", "web-0", undefined, undefined));
   });
 
   it("shows the kubectl the action is equivalent to, so the reader can check it first", async () => {
@@ -984,7 +1038,7 @@ describe("useRowMenu — Roll back (#389)", () => {
     listReplicaSets.mockRejectedValueOnce(new Error("socket closed"));
     const dialog = await openRollback();
     expect(await dialog.findByText(/socket closed/)).toBeDefined();
-    expect(dialog.queryByText("Reading revisions…")).toBeNull();
+    expect(dialog.queryByRole("status", { name: "Reading revisions" })).toBeNull();
   });
 
   it("says why the revisions could not be listed, and writes nothing", async () => {
@@ -1035,7 +1089,7 @@ describe("useRowMenu — the cluster the row was picked on", () => {
     await userEvent.click(box().getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(deleteResource).toHaveBeenCalledTimes(1));
-    expect(deleteResource).toHaveBeenCalledWith(PINNED, "Deployment", "default", "checkout");
+    expect(deleteResource).toHaveBeenCalledWith(PINNED, "Deployment", "default", "checkout", undefined, undefined);
   });
 
   it("refuses the write until the reader confirms which cluster, and says why", async () => {
@@ -1053,7 +1107,7 @@ describe("useRowMenu — the cluster the row was picked on", () => {
     await userEvent.click(tickFor("delete"));
     await userEvent.click(box().getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(deleteResource).toHaveBeenCalledTimes(1));
-    expect(deleteResource).toHaveBeenCalledWith(PINNED, "Deployment", "default", "checkout");
+    expect(deleteResource).toHaveBeenCalledWith(PINNED, "Deployment", "default", "checkout", undefined, undefined);
   });
 
   it("says the rail moved, first, above the row's own name", async () => {
@@ -1092,7 +1146,7 @@ describe("useRowMenu — the cluster the row was picked on", () => {
     // One click, exactly as before this fix existed.
     await userEvent.click(box().getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(deleteResource).toHaveBeenCalledTimes(1));
-    expect(deleteResource).toHaveBeenCalledWith(PINNED, "Deployment", "default", "checkout");
+    expect(deleteResource).toHaveBeenCalledWith(PINNED, "Deployment", "default", "checkout", undefined, undefined);
   });
 
   it("re-arms when the rail moves on again, rather than carrying the tick over", async () => {
@@ -1293,5 +1347,196 @@ describe("useRowMenu — the cluster the row was picked on", () => {
     await screen.findByRole("dialog");
     expect(screen.queryByText(new RegExp(`This still runs against`))).toBeNull();
     expect(box().queryByRole("checkbox", { name: /Yes, still/ })).toBeNull();
+  });
+});
+
+/**
+ * On a protected cluster (#101) every write here asks for the cluster's name,
+ * typed — the rail's name for it, which for these fixtures is the context
+ * name. Delete already shares the gate; Run now, the node actions and Open
+ * shell are the entries that had no such confirm, or ran where no confirm
+ * reached.
+ */
+describe("useRowMenu — on a protected cluster (#101)", () => {
+  const box = () => within(screen.getByRole("dialog"));
+  const typed = () => box().getByRole("textbox", { name: "Type prod to confirm" });
+
+  beforeEach(() => {
+    const contexts = ["prod"].map((name) => ({ name, stableId: `id-${name}`, key: `id-${name}`, cluster: name, server: "", isCurrent: false, sourceFile: "", authKind: "token" }));
+    setContexts(contexts);
+    store.setState(defaultState(contexts));
+    store.setWorkspaceProtected(store.getState().currentId, true);
+    // One container, so Open shell would otherwise start without asking.
+    getObject.mockResolvedValue({ object: { spec: { containers: [{ name: "app" }] } } });
+  });
+
+  it("deletes nothing until the cluster's name is typed, exactly", async () => {
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(box().getByText("prod is protected (workspace Default).")).toBeTruthy();
+
+    await userEvent.click(box().getByRole("button", { name: "Delete" }));
+    expect(deleteResource).not.toHaveBeenCalled();
+    expect(box().getByText("Type prod to confirm.")).toBeTruthy();
+
+    await userEvent.type(typed(), "Prod");
+    await userEvent.click(box().getByRole("button", { name: "Delete" }));
+    expect(deleteResource).not.toHaveBeenCalled();
+
+    await userEvent.clear(typed());
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(deleteResource).toHaveBeenCalledWith("prod", "Pod", "kube-system", "web-0", undefined, undefined));
+  });
+
+  it("puts Run now behind a confirm that asks for the cluster's name", async () => {
+    render(<Harness args={CRON_ARGS} row={CRON_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Run now" }));
+    await screen.findByRole("dialog");
+    expect(cronjobTriggerNow).not.toHaveBeenCalled();
+    expect(box().getByText("Run CronJob now?")).toBeTruthy();
+    expect(
+      box().getByText("kubectl create job --from=cronjob/nightly nightly-manual-$(date +%s) -n ops --context prod"),
+    ).toBeTruthy();
+    // It starts one Job and stops nothing: not a danger button.
+    expect(box().getByRole("button", { name: "Run now" }).className).not.toContain("btn-danger");
+
+    await userEvent.click(box().getByRole("button", { name: "Run now" }));
+    expect(cronjobTriggerNow).not.toHaveBeenCalled();
+    expect(box().getByText("Type prod to confirm.")).toBeTruthy();
+
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Run now" }));
+    await waitFor(() => expect(cronjobTriggerNow).toHaveBeenCalledWith("prod", "ops", "nightly"));
+    await waitFor(() => expect(notifySuccess).toHaveBeenCalledWith("Triggered nightly", "Created job nightly-manual-1"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("on the desktop, drains through the call rather than in a terminal", async () => {
+    isTauri.mockReturnValue(true);
+    render(<Harness args={NODE_OPS_ARGS} row={NODE_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Drain" }));
+    // No promise of a terminal: a shell on this cluster is what is avoided.
+    expect(box().queryByText(/Runs in a terminal/)).toBeNull();
+
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Drain" }));
+
+    await waitFor(() => expect(drainNode).toHaveBeenCalledWith("prod", "worker-1"));
+    expect(startLocalSession).not.toHaveBeenCalled();
+    expect(store.currentWorkspace().tabs.some((t) => t.route === "/terminals")).toBe(false);
+  });
+
+  it("on the desktop, cordons and uncordons through the call too", async () => {
+    isTauri.mockReturnValue(true);
+    const view = render(<Harness args={NODE_OPS_ARGS} row={NODE_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Cordon" }));
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Cordon" }));
+    await waitFor(() => expect(cordonNode).toHaveBeenCalledWith("prod", "worker-1", true));
+
+    view.rerender(<Harness args={NODE_OPS_ARGS} row={CORDONED_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Uncordon" }));
+    // A fresh question: the name typed for the cordon went with its dialog.
+    expect((typed() as HTMLInputElement).value).toBe("");
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Uncordon" }));
+    await waitFor(() => expect(cordonNode).toHaveBeenLastCalledWith("prod", "worker-1", false));
+    expect(startLocalSession).not.toHaveBeenCalled();
+  });
+
+  it("asks for the cluster's name before opening a shell, even in a one-container pod", async () => {
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Open shell" }));
+    await screen.findByRole("dialog");
+    expect(box().getByText("prod is protected (workspace Default).")).toBeTruthy();
+    // One container: nothing to pick, so no picker.
+    expect(box().queryByLabelText("Container")).toBeNull();
+
+    await userEvent.click(box().getByRole("button", { name: "Open" }));
+    expect(startPodSession).not.toHaveBeenCalled();
+    expect(box().getByText("Type prod to confirm.")).toBeTruthy();
+
+    // Cancelled and asked again: what was typed, and the refusal, went with
+    // that question. The typed state lives in the hook, not in the dialog.
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Cancel" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open shell" }));
+    await screen.findByRole("dialog");
+    expect((typed() as HTMLInputElement).value).toBe("");
+    expect(box().queryByText("Type prod to confirm.")).toBeNull();
+
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Open" }));
+    await waitFor(() =>
+      expect(startPodSession).toHaveBeenCalledWith({ context: "prod", namespace: "kube-system", pod: "web-0", container: "app" }),
+    );
+    expect(store.currentWorkspace().tabs.some((t) => t.route === "/terminals")).toBe(true);
+  });
+
+  /** `prod` is protected and in the workspace; `stage` is neither. */
+  function withUnprotectedStage() {
+    const stage = { name: "stage", stableId: "id-stage", key: "id-stage", cluster: "stage", server: "", isCurrent: false, sourceFile: "", authKind: "token" };
+    setContexts([...getContexts(), stage]);
+  }
+
+  it("keeps a node action off the terminal when the rail has moved to a cluster that is not protected", async () => {
+    // The dialog was opened on prod, and prod is what it runs on: that the
+    // cluster in focus now asks for nothing does not make it a shell.
+    isTauri.mockReturnValue(true);
+    withUnprotectedStage();
+    const view = render(<Harness args={NODE_OPS_ARGS} row={NODE_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Drain" }));
+    view.rerender(<Harness args={{ ...NODE_OPS_ARGS, context: "stage" }} row={NODE_ROW} />);
+    expect(box().queryByText(/Runs in a terminal/)).toBeNull();
+
+    await userEvent.click(box().getByRole("checkbox", { name: "Yes, still drain on prod." }));
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Drain" }));
+    await waitFor(() => expect(drainNode).toHaveBeenCalledWith("prod", "worker-1"));
+    expect(startLocalSession).not.toHaveBeenCalled();
+  });
+
+  it("asks Run now's moved-rail question as well as the name, and runs it on the cluster it was picked on", async () => {
+    withUnprotectedStage();
+    const view = render(<Harness args={CRON_ARGS} row={CRON_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Run now" }));
+    view.rerender(<Harness args={{ ...CRON_ARGS, context: "stage" }} row={CRON_ROW} />);
+
+    await userEvent.type(typed(), "prod");
+    await userEvent.click(box().getByRole("button", { name: "Run now" }));
+    expect(cronjobTriggerNow).not.toHaveBeenCalled();
+    expect(box().getByText("This runs on prod, not stage. Confirm the cluster above, or cancel.")).toBeTruthy();
+
+    await userEvent.click(box().getByRole("checkbox", { name: "Yes, still run on prod." }));
+    await userEvent.click(box().getByRole("button", { name: "Run now" }));
+    await waitFor(() => expect(cronjobTriggerNow).toHaveBeenCalledWith("prod", "ops", "nightly"));
+  });
+});
+
+/** The row menu's door into the forward dialog, on a protected cluster (#101). */
+describe("useRowMenu — a forward on a protected cluster (#101)", () => {
+  beforeEach(() => {
+    const contexts = ["prod"].map((name) => ({ name, stableId: `id-${name}`, key: `id-${name}`, cluster: name, server: "", isCurrent: false, sourceFile: "", authKind: "token" }));
+    setContexts(contexts);
+    store.setState(defaultState(contexts));
+    store.setWorkspaceProtected(store.getState().currentId, true);
+  });
+
+  it("starts no forward until the cluster's name is typed", async () => {
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Port forward" }));
+    await screen.findByRole("dialog");
+    await waitFor(() => expect((screen.getByLabelText("Target") as HTMLSelectElement).value).toBe("pod/web-0"));
+    await userEvent.type(screen.getByLabelText("Remote port"), "8080");
+    expect(screen.getByText("prod is protected (workspace Default).")).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("button", { name: "Start forward" }));
+    expect(forwardCore.startPortForward).not.toHaveBeenCalled();
+    expect(screen.getByText("Type prod to confirm.")).toBeTruthy();
+
+    await userEvent.type(screen.getByRole("textbox", { name: "Type prod to confirm" }), "prod");
+    await userEvent.click(screen.getByRole("button", { name: "Start forward" }));
+    await waitFor(() => expect(forwardCore.startPortForward).toHaveBeenCalledTimes(1));
   });
 });

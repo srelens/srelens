@@ -262,6 +262,12 @@ impl Harness {
 /// A capability registered later with no case here fails the coverage
 /// assertion at the end of `full_capability_suite`.
 const EXCLUDED: &[(&str, &str)] = &[
+    (
+        "k8s.runKubeBench",
+        "pulls the aquasec/kube-bench image from a registry and runs a hostPID Job to completion, \
+         which is too slow and network-bound for this suite; the Job spec, report parsing and Job \
+         state are unit tested in srelens-kube, and the run was checked by hand on a kind cluster",
+    ),
     ("k8s.runJob", "broker-only declaration stub; scoped Job authorization, results and cleanup are exercised in registry lifecycle tests"),
     (
         "k8s.nodeJournalLogs",
@@ -915,6 +921,84 @@ async fn run_suite() {
         .iter()
         .any(|n| n == NS));
 
+    // Namespace collections (#881), resolved against this cluster's real
+    // listing, labels included: a pattern, a label selector the API server
+    // sets on every namespace, and a member the cluster does not have.
+    let listing: Vec<Value> = out["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| json!({ "name": s["name"], "labels": s["labels"] }))
+        .collect();
+    let resolved = h
+        .ok(
+            "collections.resolveNamespaces",
+            json!({
+                "collections": [{
+                    "name": "e2e",
+                    "type": "namespace",
+                    "patterns": ["kube-*"],
+                    "labelSelector": "kubernetes.io/metadata.name in (kube-system,kube-public)",
+                    "members": [NS, "no-such-namespace"],
+                }],
+                "namespaces": listing,
+            }),
+        )
+        .await;
+    let names: Vec<&str> = resolved["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"kube-system") && names.contains(&NS),
+        "{resolved}"
+    );
+    assert!(
+        !names.contains(&"kube-node-lease"),
+        "the selector narrows the pattern: {resolved}"
+    );
+    assert_eq!(
+        resolved["collections"][0]["members"][1]["status"], "missing",
+        "{resolved}"
+    );
+    let checked = h
+        .ok(
+            "collections.validate",
+            json!({ "collection": { "name": "e2e", "type": "namespace", "patterns": ["!kube-*"] } }),
+        )
+        .await;
+    assert_eq!(checked["problems"][0]["field"], "patterns", "{checked}");
+
+    // A collection's resource filter (#885): the kinds it may name come from
+    // this cluster's API discovery, and a name expression narrows a list.
+    let kinds = h.ok("k8s.listApiKinds", json!({ "context": ctx })).await;
+    let served: Vec<(&str, &str)> = kinds["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| (k["group"].as_str().unwrap(), k["kind"].as_str().unwrap()))
+        .collect();
+    assert!(
+        served.contains(&("apps", "Deployment")) && served.contains(&("", "ConfigMap")),
+        "{kinds}"
+    );
+    let matched = h
+        .ok(
+            "collections.matchNames",
+            json!({
+                "collections": [{
+                    "name": "e2e", "type": "namespace", "members": [NS],
+                    "resources": { "kinds": ["ConfigMap"], "nameRegex": "^kube-root-" },
+                }],
+                "kind": "ConfigMap",
+                "names": ["kube-root-ca.crt", "app-settings"],
+            }),
+        )
+        .await;
+    assert_eq!(matched["matches"], json!([true, false]), "{matched}");
+
     let out = h
         .ok("k8s.listPods", json!({ "context": ctx, "namespace": NS }))
         .await;
@@ -1040,6 +1124,29 @@ async fn run_suite() {
     assert_eq!(
         actual_unsettled, expected_unsettled,
         "podOverview's unsettled set must match pods that are not simply Running in a plain list: {pod_overview_out}"
+    );
+
+    // The restarts the Overview's problem count reads (#151): one entry per
+    // settled pod that has restarted, off the printed table alone.
+    let mut expected_restarts: Vec<i64> = all_pods
+        .iter()
+        .filter(|p| {
+            p["phase"] == "Running" && !ready_cell_is_short(p["ready"].as_str().unwrap_or_default())
+        })
+        .map(|p| p["restarts"].as_i64().unwrap())
+        .filter(|restarts| *restarts > 0)
+        .collect();
+    let mut actual_restarts: Vec<i64> = pod_overview_out["readyRestarts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|restarts| restarts.as_i64().unwrap())
+        .collect();
+    expected_restarts.sort_unstable();
+    actual_restarts.sort_unstable();
+    assert_eq!(
+        actual_restarts, expected_restarts,
+        "podOverview's readyRestarts must match the settled pods that restarted in a plain list: {pod_overview_out}"
     );
 
     // #17: attach an ephemeral debug container to a fixture pod. It can't be
@@ -1253,6 +1360,13 @@ async fn run_suite() {
     assert_eq!(shp["namespace"].as_str().unwrap(), NS);
     assert!(shp["portMappings"].as_array().is_some());
 
+    let skill = h
+        .ok("skills.get", json!({ "name": "crashloop-triage" }))
+        .await;
+    assert_eq!(skill["name"], "crashloop-triage");
+    assert!(skill["builtin"].as_bool().unwrap() || skill["overridesBuiltin"].as_bool().unwrap());
+    assert!(!skill["body"].as_str().unwrap().is_empty());
+
     let out = h
         .ok(
             "k8s.listIngresses",
@@ -1355,13 +1469,25 @@ async fn run_suite() {
         .await;
     assert_eq!(node_details["name"], node_name);
 
-    let gpu_inv = h
+    let node_cap = h
         .ok(
-            "k8s.gpuInventory",
-            json!({ "context": ctx }),
+            "k8s.nodeCapacityOverview",
+            json!({ "context": ctx, "node": node_name }),
         )
         .await;
+    assert!(node_cap["nodes"].is_array());
+
+    let gpu_inv = h.ok("k8s.gpuInventory", json!({ "context": ctx })).await;
     assert!(gpu_inv["total_gpu_nodes"].is_number() || gpu_inv["nodes"].is_array());
+    let cost = h
+        .ok(
+            "k8s.costOverview",
+            json!({ "context": ctx, "cpuCoreHour": 0.05 }),
+        )
+        .await;
+    assert!(cost["nodes"].as_array().is_some_and(|n| !n.is_empty()), "the cluster has nodes: {cost}");
+    assert_eq!(cost["rates"]["cpuCoreHour"], 0.05);
+    assert!(cost["rates"]["memGibHour"].as_f64().is_some_and(|m| m > 0.0), "the other price defaults on its own");
     let nd = h
         .ok(
             "k8s.createNodeDebugPod",
@@ -1566,6 +1692,40 @@ async fn run_suite() {
         .await;
     assert!(err.contains("not a supported path"), "{err}");
 
+    // === k8s.countResources (#402) ===========================================
+    // Counted with `limit=1` + `remainingItemCount`, so cross-checked here
+    // against plain lists of the same kinds rather than trusted on its own.
+    // Node is cluster-scoped and ignores `namespaces`; a kind the cluster does
+    // not have is that row's error while the rest are still counted.
+    let config_maps = h
+        .ok(
+            "k8s.listResource",
+            json!({ "context": ctx, "kind": "ConfigMap", "namespace": NS }),
+        )
+        .await["items"]
+        .as_array()
+        .unwrap()
+        .len() as i64;
+    let out = h
+        .ok(
+            "k8s.countResources",
+            json!({
+                "context": ctx,
+                "kinds": [{ "kind": "ConfigMap" }, { "kind": "Node" }, { "kind": "NoSuchKindForSrelens" }],
+                "namespaces": [NS],
+            }),
+        )
+        .await;
+    let counts = out["counts"].as_array().unwrap();
+    assert_eq!(counts[0]["count"].as_i64(), Some(config_maps), "{out}");
+    assert_eq!(
+        counts[1]["count"].as_i64(),
+        Some(nodes.len() as i64),
+        "{out}"
+    );
+    assert!(counts[2]["count"].is_null(), "{out}");
+    assert!(counts[2]["error"].is_string(), "{out}");
+
     // === 2. Object / manifest ================================================
     println!("=== object/manifest ===");
     let out = h
@@ -1662,6 +1822,22 @@ async fn run_suite() {
         .unwrap();
     assert_eq!(String::from_utf8(decoded).unwrap(), "hunter2");
 
+    // The gated diff shows a changed Secret value on both sides (#1085); the
+    // ungated `k8s.diffManifest` blanks them.
+    let secret_draft = format!(
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {SECRET}\n  namespace: {NS}\ndata:\n  password: aHVudGVyMw==\n"
+    );
+    let out = h
+        .ok(
+            "k8s.diffSecret",
+            json!({ "context": ctx, "namespace": NS, "name": SECRET, "yaml": secret_draft }),
+        )
+        .await;
+    let doc = &out["documents"][0];
+    assert_eq!(doc["changed"], true, "hunter2 -> hunter3 must be a diff");
+    let rows = doc["rows"].to_string();
+    assert!(rows.contains("aHVudGVyMg==") && rows.contains("aHVudGVyMw=="), "both values are in the gated diff");
+
     let out = h
         .ok(
             "k8s.openApiSchema",
@@ -1750,6 +1926,67 @@ async fn run_suite() {
         .iter()
         .any(|b| b["name"] == ROLEBINDING && b["kind"] == "RoleBinding"));
 
+    // --- subjectAccess: the payloads `packages/core/src/lib/subjectAccess.ts`
+    // sends. Only a cluster can prove the groups it puts a ServiceAccount in:
+    // `system:discovery` reaches it through `system:authenticated`.
+    let out = h
+        .ok("k8s.rbacSubjects", json!({ "context": ctx }))
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    assert!(out["subjects"].as_array().unwrap().contains(
+        &json!({ "kind": "ServiceAccount", "name": SA, "namespace": NS })
+    ));
+
+    let out = h
+        .ok(
+            "k8s.subjectAccess",
+            json!({
+                "context": ctx, "kind": "ServiceAccount", "name": SA, "namespace": NS, "groups": []
+            }),
+        )
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    let grants = out["grants"].as_array().unwrap();
+    let position = grants
+        .iter()
+        .position(|g| g["name"] == ROLEBINDING && g["namespace"] == NS)
+        .expect("the fixture's RoleBinding applies");
+    assert_eq!(grants[position]["roleState"], "found");
+    assert!(grants.iter().any(|g| g["name"] == "system:discovery"));
+    assert!(
+        out["permissions"].as_array().unwrap().iter().any(|p| {
+            p["namespace"] == NS
+                && p["verbs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["grants"].as_array().unwrap().contains(&json!(position)))
+        }),
+        "the bound Role's rules are in the answer: {out}"
+    );
+
+    // The same grant in reverse: the fixture's Role allows `list` on pods.
+    let out = h
+        .ok(
+            "k8s.whoCan",
+            json!({
+                "context": ctx, "verb": "list", "group": "", "resource": "pods",
+                "namespace": NS
+            }),
+        )
+        .await;
+    assert_eq!(out["unread"], json!([]));
+    assert!(
+        out["grants"].as_array().unwrap().iter().any(|g| {
+            g["name"] == ROLEBINDING
+                && g["resourceNames"] == json!([])
+                && g["matched"].as_array().unwrap().contains(
+                    &json!({ "kind": "ServiceAccount", "name": SA, "namespace": NS }),
+                )
+        }),
+        "the fixture's ServiceAccount may list pods: {out}"
+    );
+
     let out = h
         .ok(
             "k8s.podsForPvc",
@@ -1819,6 +2056,22 @@ async fn run_suite() {
     let deploy = nodes.iter().find(|n| n["id"] == json!(deploy_id)).unwrap();
     assert_eq!(deploy["desired"], json!(2), "{out}");
     assert_eq!(deploy["health"], json!("ok"), "{out}");
+
+    // --- resourceTree: traces ownerReferences and dependents for the fixture Deployment ---
+    let tree_out = h
+        .ok(
+            "k8s.resourceTree",
+            json!({
+                "context": ctx,
+                "kind": "Deployment",
+                "name": DEPLOY,
+                "namespace": NS,
+            }),
+        )
+        .await;
+    assert_eq!(tree_out["root"]["kind"], "Deployment");
+    assert_eq!(tree_out["root"]["name"], DEPLOY);
+    assert!(tree_out["totalNodes"].as_u64().unwrap_or(0) >= 1);
 
     // The probe is the same graph read with one exec per pod, and a
     // capability of its own so the consent layer can gate it. On the fixture
@@ -1950,6 +2203,27 @@ async fn run_suite() {
         out["logs"].as_str().unwrap_or_default().contains("hello"),
         "expected the busybox loop's output: {out}"
     );
+    // Page mode: a workload's pods, filtered on the server, and a cursor that
+    // reads on — every answer under the MCP cap.
+    let by_workload = json!({
+        "context": ctx, "namespace": NS,
+        "workload": { "kind": "Deployment", "name": DEPLOY },
+        "grep": "hello", "max_bytes": 2000
+    });
+    let first = h.ok("k8s.podLogs", by_workload.clone()).await;
+    let shown = first["logs"].as_str().unwrap_or_default();
+    assert!(
+        shown.lines().count() > 0
+            && shown
+                .lines()
+                .all(|l| l.contains("hello") && l.starts_with('[')),
+        "{first}"
+    );
+    assert!(first.to_string().len() <= 50_000, "{first}");
+    let mut next = by_workload;
+    next["cursor"] = first["next_cursor"].clone();
+    let next = h.ok("k8s.podLogs", next).await;
+    assert!(next["next_cursor"].is_string(), "{next}");
 
     // === MCP resources (#24) ===================================================
     // srelens's k8s:// resource-addressing feature, exercised end to end
@@ -2072,6 +2346,7 @@ async fn run_suite() {
     println!("=== mcp resources (#24) ===");
     mcp_resource_reads(&ctx, &pod_name).await;
     mcp_resource_subscription(&ctx, &pod_name).await;
+    mcp_event_resource_subscription(&ctx, NS).await;
 
     // === 6. Metrics ============================================================
     // A bare kind cluster ships no metrics-server, so the metrics API may be
@@ -4511,6 +4786,173 @@ async fn mcp_resource_subscription(ctx: &str, pod: &str) {
     }
     handle.abort();
     println!("mcp resources: subscription fired on Apply after a label change");
+}
+
+/// A focused #197 live check, independent of the full capability suite's
+/// workloads, CRDs and node operations. Refuse an existing namespace so cleanup
+/// only removes fixtures this invocation owns.
+#[tokio::test]
+#[ignore = "needs an explicitly selected disposable cluster and kubectl"]
+async fn mcp_events_subscription_live() {
+    let ctx = std::env::var("SRELENS_E2E_CONTEXT")
+        .expect("set SRELENS_E2E_CONTEXT to an explicitly selected disposable cluster");
+    assert!(
+        !ctx.trim().is_empty(),
+        "SRELENS_E2E_CONTEXT must not be empty"
+    );
+    let namespace = "srelens-mcp-events-e2e";
+    let created = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::process::Command::new("kubectl")
+            .args([
+                "--context",
+                &ctx,
+                "--request-timeout=30s",
+                "create",
+                "namespace",
+                namespace,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("namespace creation completes")
+    .expect("kubectl runs");
+    assert!(
+        created.status.success(),
+        "cannot create isolated test namespace: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let result = std::panic::AssertUnwindSafe(mcp_event_resource_subscription(&ctx, namespace))
+        .catch_unwind()
+        .await;
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio::process::Command::new("kubectl")
+            .args([
+                "--context",
+                &ctx,
+                "--request-timeout=70s",
+                "delete",
+                "namespace",
+                namespace,
+                "--ignore-not-found",
+                "--wait=true",
+                "--timeout=60s",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("namespace cleanup completes")
+    .expect("kubectl runs");
+    assert!(
+        deleted.status.success(),
+        "test namespace cleanup failed: {}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+/// #197: a real Event change invalidates the event list without a parent
+/// mutation; parent-only and unrelated Event changes do not invalidate it.
+async fn mcp_event_resource_subscription(ctx: &str, namespace: &str) {
+    let server = srelens_mcp::McpServer::new(Arc::new(build_registry_with(cache())))
+        .with_kind_resolver(srelens_registry::kind_resolver())
+        .with_watcher(Arc::new(srelens_desktop_lib::mcp_watch::CacheWatcher::new(
+            cache(),
+        )));
+    let parent = "e2e-event-parent";
+    let parent_manifest = json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": parent, "namespace": namespace}
+    });
+    let apply = |manifest: Value| {
+        let server = &server;
+        async move {
+            let out = server
+                .call_tool(
+                    "k8s.applyManifest",
+                    json!({
+                        "context": ctx, "yaml": manifest.to_string()
+                    }),
+                )
+                .await
+                .expect("fixture apply succeeds");
+            assert_eq!(out["applied"], true, "{out}");
+        }
+    };
+    apply(parent_manifest.clone()).await;
+
+    // An accepted alias must select ConfigMap Events on both watch and read.
+    let uri_text = format!("k8s://{ctx}/{namespace}/cm/{parent}/events");
+    let uri = srelens_mcp::resources::ResourceUri::parse(&uri_text).unwrap();
+    assert!(srelens_mcp::resources::is_subscribable(&uri).is_ok());
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let dead = tx.clone();
+    let handle = srelens_mcp::resources::ObjectWatcher::watch(
+        server.watcher().as_ref(),
+        &uri,
+        Box::new(move || {
+            let _ = tx.send(Ok(()));
+        }),
+        Box::new(move |reason| {
+            let _ = dead.send(Err(reason));
+        }),
+    )
+    .expect("event watch spawns");
+    // Abort even if an assertion unwinds; namespace teardown owns the fixtures.
+    struct WatchGuard(tokio::task::AbortHandle);
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _guard = WatchGuard(handle);
+    tokio::time::timeout(Duration::from_secs(30), changes.recv())
+        .await
+        .expect("initial Event list completes")
+        .expect("watch stays open")
+        .expect("watch establishes successfully");
+
+    let mut changed_parent = parent_manifest;
+    changed_parent["metadata"]["labels"] = json!({"subscription-marker": "changed"});
+    apply(changed_parent).await;
+    let event = |name: &str, object: &str| {
+        json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": name, "namespace": namespace},
+            "involvedObject": {"apiVersion": "v1", "kind": "ConfigMap", "name": object, "namespace": namespace},
+            "reason": "SubscriptionTest", "message": "MCP event subscription fixture", "type": "Normal"
+        })
+    };
+    apply(event("e2e-unrelated-event", "another-configmap")).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), changes.recv())
+            .await
+            .is_err(),
+        "parent-only or unrelated Event changes must not notify"
+    );
+
+    apply(event("e2e-matching-event", parent)).await;
+    tokio::time::timeout(Duration::from_secs(30), changes.recv())
+        .await
+        .expect("matching Event notifies without changing the parent")
+        .expect("watch stays open")
+        .expect("watch remains healthy");
+    let response = srelens_mcp::stdio::handle_request(
+        &server,
+        &json!({"jsonrpc": "2.0", "id": 197, "method": "resources/read", "params": {"uri": uri_text}}),
+        srelens_mcp::Transport::Stdio,
+    ).await.expect("resource read response");
+    let text = response["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("event list re-read failed: {response}"));
+    assert!(text.contains("e2e-matching-event"), "{text}");
+    assert!(!text.contains("e2e-unrelated-event"), "{text}");
 }
 
 /// Delete the `srelens-e2e` namespace and its CRD, and make sure the node(s)

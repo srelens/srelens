@@ -4,11 +4,11 @@ import {
   deleteResource,
   describeError,
   diffManifest,
+  diffSecret,
   getManifest,
   getSecret,
   notify,
   parseResourceVersion,
-  redactSecretManifest,
   validateManifest,
   type ApplyDoc,
   type ClusterContext,
@@ -23,19 +23,20 @@ import {
   ConfirmDialog,
   DiffLines,
   EmptyState,
+  LoadingState,
   Screen,
   type EditorDiagnostic,
 } from "@srelens/ui-kit";
-import { useConsole } from "../console";
+import { useAsk } from "../console";
 import { getKubeconfigFiles, useActiveContext } from "../lib/clusters";
 import { useClusterGate } from "../lib/clusterMoved";
-import { SLUG_BY_K8S_KIND, isBuiltInKind, resolveCrdGvk } from "../lib/crdGvk";
+import { useProtection } from "../lib/protection";
+import { deleteTarget, isCustomKind, resolveCrdGvk } from "../lib/crdGvk";
 import { parseEditRoute, parseNewRoute, type EditRouteParts } from "../lib/detailRoute";
 import { FailureAlert } from "../lib/errorCopy";
 import { collapseDiff, diffCounts } from "../lib/diffCollapse";
 import { keysAt, schemaCompletions, useManifestSchema } from "../lib/manifestSchema";
-import { CUSTOM_RESOURCE_ACTIONS } from "../lib/kinds/custom";
-import { descriptorFor } from "../lib/kinds/descriptors";
+import { useTabState } from "../lib/tabState";
 import { useResource } from "../lib/useResource";
 import { EditAnalysis, ProblemsDot, type DryRunState } from "./EditAnalysis";
 import { NamespaceChoice, NoClusterScreen } from "./resourceShell";
@@ -98,9 +99,9 @@ export function EditResource({ route }: { route: string }) {
   // away, and made the gate see pinned === live — so Apply and Delete went to
   // the new cluster without the moved-cluster warning this screen promises.
   return parts ? (
-    <EditExisting key={route} context={context} parts={parts} />
+    <EditExisting key={route} route={route} context={context} parts={parts} />
   ) : (
-    <NewResource key={route} context={context} cluster={created?.cluster} />
+    <NewResource key={route} route={route} context={context} cluster={created?.cluster} />
   );
 }
 
@@ -155,6 +156,13 @@ function useApply({
   const [conflict, setConflict] = useState<{ docs: ApplyDoc[]; yaml: string } | null>(null);
   const conflicts = conflict !== null && conflict.yaml === yaml ? conflict.docs : [];
   const [applied, setApplied] = useState<{ kind: string; name: string } | null>(null);
+  /**
+   * On a protected cluster (#101), the two writes here with no confirm of
+   * their own — Force apply, and Create — get one, carrying the gate. `force`
+   * is what that confirm will send. Elsewhere each stays the one click it was.
+   */
+  const protection = useProtection(pinned);
+  const [asking, setAsking] = useState<{ force: boolean } | null>(null);
 
   async function apply(yaml: string, force: boolean) {
     // Asked before anything else: it is the only question whose answer changes
@@ -200,7 +208,46 @@ function useApply({
     return true;
   }
 
-  return { gate, busy, error, setError, conflicts, applied, apply };
+  /** Apply what the editor holds now — or, on a protected cluster, ask first. */
+  function request(force: boolean) {
+    if (!protection) {
+      void apply(yaml, force);
+      return;
+    }
+    setError("");
+    gate.reset();
+    setAsking({ force });
+  }
+
+  const dialog = asking && (
+    <ConfirmDialog
+      title={asking.force ? "Force apply?" : "Create resource?"}
+      confirmLabel={asking.force ? "Force apply" : "Create"}
+      danger={asking.force}
+      busy={busy}
+      // As the Apply confirm does: closed on any answer the server gave, kept
+      // open on the gate's own refusal, which is this dialog's question.
+      onConfirm={() =>
+        void apply(yaml, asking.force).then((ok) => {
+          if (ok || !gate.refusal) setAsking(null);
+        })
+      }
+      onCancel={() => setAsking(null)}
+      message={
+        <>
+          <p>
+            {asking.force ? "Force-apply the manifest on " : "Create what the manifest describes on "}
+            <code>{pinned}</code>
+            {asking.force ? ", taking over the fields another manager owns." : "."}
+          </p>
+          {gate.alert}
+          {error && <p className="mt-2 text-sev">{error}</p>}
+        </>
+      }
+    />
+  );
+
+  return { gate, busy, error, setError, conflicts, applied, apply, request, dialog, protection };
 }
 
 /** The dry-run validation the editor lints with: strict, against the API server. */
@@ -250,12 +297,14 @@ function useAnalysis(pinned: string, yaml: string) {
     else setDryRun({ status: "passed", errors: [] });
   }
 
-  const { ask } = useConsole();
-  function review(what: string) {
-    ask(
-      `Review this ${what} before I apply it to ${pinned}. Say what is risky, wrong, or missing, and why.\n\n\`\`\`yaml\n${yaml}\n\`\`\``,
-    );
-  }
+  // About the cluster the editor is pinned to; absent where the AI Assistant may not act (#968).
+  const ask = useAsk(pinned);
+  const review = ask
+    ? (what: string) =>
+        ask(
+          `Review this ${what} before I apply it to ${pinned}. Say what is risky, wrong, or missing, and why.\n\n\`\`\`yaml\n${yaml}\n\`\`\``,
+        )
+    : undefined;
 
   return {
     problems: problems ?? [],
@@ -385,8 +434,8 @@ function Changes({ docs, computing, error }: { docs: DiffDoc[] | null; computing
       </div>
     );
   }
-  if (computing && !docs) return <p className="p-3 text-sm text-muted">Comparing with the cluster…</p>;
-  if (!docs || docs.length === 0) return <p className="p-3 text-sm text-muted">No changes.</p>;
+  if (computing && !docs) return <LoadingState compact label="Comparing with the cluster" className="p-3" />;
+  if (!docs || docs.length === 0) return <EmptyState compact title="No changes" />;
   return (
     <div className="flex flex-col gap-4 p-3">
       {docs.map((d, i) => (
@@ -396,50 +445,41 @@ function Changes({ docs, computing, error }: { docs: DiffDoc[] | null; computing
   );
 }
 
-function EditExisting({ context, parts }: { context: ClusterContext; parts: EditRouteParts }) {
+function EditExisting({ route, context, parts }: { route: string; context: ClusterContext; parts: EditRouteParts }) {
   // The cluster this tab is FOR: the one in the route, which is the one the
   // resource was picked on. Reads and writes go here, whatever the rail does
   // later. Only a route an earlier build persisted has no cluster in it, and
   // that one pins whatever the rail was on when the tab came back.
-  const [pinned] = useState(parts.cluster ?? context.name);
+  const [pinned] = useTabState(route, "pinned", () => parts.cluster ?? context.name);
   const { kind, namespace, name } = parts;
 
   // Custom when the route says so — a group is carried only for a custom
   // kind, and it is what tells `Deployment` in `acme.io` from the built-in
   // — or, on a route with no group, when the kind is outside the built-in
   // table.
-  const custom = parts.group !== undefined || !isBuiltInKind(kind);
-
-  // Whether Delete is offered at all: the same verdict the list menu and the
-  // detail footer reach from the kind's descriptor. `k8s.deleteResource`
-  // resolves kinds from a closed table with no CRD path — the manifest read
-  // below is told a custom kind's group, delete cannot be — so for a custom
-  // resource it fails every time, after a confirm that read as real; and for
-  // a custom kind that shares a built-in's name it would delete the built-in.
-  // See `KindActions.delete`.
-  const actions = custom ? CUSTOM_RESOURCE_ACTIONS : descriptorFor(SLUG_BY_K8S_KIND[kind])?.actions;
-  const canDelete = actions?.delete !== false;
+  const custom = isCustomKind(kind, parts.group);
 
   /**
-   * A Secret's values stay out of the DOM until the reader reveals them.
-   *
-   * `k8s.getManifest` returns them in the clear, so the manifest is redacted
-   * on arrival — the same redactor the detail pane's YAML view uses, failing
-   * closed on any shape it does not understand — and the editor shows that,
-   * read-only, until Reveal. Reveal goes through `k8s.getSecret`, the
-   * consent-gated read, and only after it answers is the real manifest put
-   * in the editor. The real text is held here in the meantime, in state, and
-   * never rendered; and Apply is off while the editor shows placeholders,
-   * because applying a redacted manifest would write the placeholders over
-   * the values.
+   * A Secret opens with its values, editable (#1085). `k8s.getManifest` is
+   * an ungated read whose Secret the host blanks for every caller (#661), so
+   * it cannot be what the editor holds: Apply would write the blanks over the
+   * values. The manifest comes from `k8s.getSecret`, the audited read,
+   * instead, in the server's key order with nothing blanked. If that read
+   * refuses, the screen says so and opens nothing to edit.
    */
-  const isSecret = kind === "Secret";
-  const [revealed, setRevealed] = useState(!isSecret);
-  const [revealBusy, setRevealBusy] = useState(false);
-  const [revealError, setRevealError] = useState("");
+  const isSecret = !custom && kind === "Secret";
 
+  // Counts the applies that landed. Kept with the tab, so that one still
+  // running through a lock and an unlock makes the editor mounted NOW read the
+  // manifest again, not the one that sent it.
+  const [applies, setApplies] = useTabState(route, "applies", () => 0);
   const manifest = useResource(
     async () => {
+      if (isSecret) {
+        const secret = await getSecret(pinned, namespace ?? "", name);
+        if (secret.error) throw new Error(secret.error);
+        return secret.yaml ?? "";
+      }
       // A kind outside the built-in table has to be resolved to its group
       // first, or the read fails for every custom resource.
       let crd: DynamicGvk | undefined;
@@ -450,37 +490,32 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
       }
       const out = await getManifest(pinned, kind, namespace, name, undefined, crd);
       if (out.error) throw new Error(out.error);
-      const raw = out.yaml ?? "";
-      if (!isSecret) return { raw, shown: raw };
-      const redacted = redactSecretManifest(raw);
-      if (redacted.error !== undefined) throw new Error(redacted.error);
-      return { raw, shown: redacted.yaml ?? "" };
+      return out.yaml ?? "";
     },
-    [pinned, kind, namespace, name],
+    [pinned, kind, namespace, name, applies],
     // An empty manifest is still a manifest that loaded.
     () => false,
   );
-  const live = revealed ? manifest.data?.raw : manifest.data?.shown;
-
-  async function reveal() {
-    setRevealBusy(true);
-    setRevealError("");
-    const out = await getSecret(pinned, namespace ?? "", name);
-    setRevealBusy(false);
-    if (out.error) {
-      setRevealError(describeError(out.error).detail);
-      return;
-    }
-    setRevealed(true);
-  }
+  const live = manifest.data;
 
   // `null` is "the reader has not typed": the editor shows the live manifest,
   // Apply is off, and a reload from the cluster is not a lost draft.
-  const [draft, setDraft] = useState<string | null>(null);
-  const yaml = draft ?? live ?? "";
-  const dirty = draft !== null && draft !== live;
+  //
+  // Kept with the tab, so a lock does not lose it — and with the
+  // resourceVersion it was typed over, because the manifest is read again
+  // after the unlock: compared with that newer read, an object that changed
+  // while the workspace was locked would pass for unchanged.
+  const [draft, setDraft] = useTabState<{ yaml: string; rv: string | null } | null>(route, "draft", () => null);
+  const yaml = draft?.yaml ?? live ?? "";
+  const dirty = draft !== null && draft.yaml !== live;
+  /**
+   * Drop the draft a finished write was about, and no other: after a lock and
+   * an unlock the reader can type on while that write is still running.
+   */
+  const settleDraft = () => setDraft((now) => (now?.yaml === draft?.yaml ? null : now));
   const analysis = useAnalysis(pinned, yaml);
-  const loadedRv = useMemo(() => parseResourceVersion(manifest.data?.raw ?? ""), [manifest.data]);
+  const liveRv = useMemo(() => parseResourceVersion(manifest.data ?? ""), [manifest.data]);
+  const loadedRv = draft ? draft.rv : liveRv;
 
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -497,12 +532,12 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
     onApplied: () => {
       // The live object is now what was typed; the draft has nothing left to
       // say and the next load is the new baseline for "changed elsewhere".
-      setDraft(null);
+      settleDraft();
       setConfirming(false);
       // The panel closes with the draft it was comparing; left open, the
       // button read "Hide changes" over no panel at all.
       setShowChanges(false);
-      manifest.reload();
+      setApplies((n) => n + 1);
     },
   });
 
@@ -511,7 +546,13 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
    * open, because its side product — the live resourceVersion — is what says
    * the object changed under the reader, and that is worth knowing before
    * they open anything.
+   *
+   * A Secret's diff comes from `k8s.diffManifest` blanked on both sides, so
+   * while the panel is open it comes from `k8s.diffSecret` instead, which
+   * leaves the values in (#1085). That read is audited, so it runs only while
+   * the reader is looking at the diff, not on every pause in typing.
    */
+  const revealDiff = isSecret && showChanges;
   const [diff, setDiff] = useState<DiffDoc[] | null>(null);
   const [diffing, setDiffing] = useState(false);
   // Kept apart from `diff` rather than folded into an empty list: an empty
@@ -519,6 +560,12 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
   // shown as that answer was false reassurance right before Apply — and
   // silently switched off the "changed elsewhere" check with it.
   const [diffError, setDiffError] = useState("");
+  // Which comparison `diff` and `diffError` came from. Opening the panel on a
+  // Secret switches to the gated one; until it answers, the blanked
+  // background result reads a changed value as unchanged, so the panel shows
+  // only a result from the comparison it asked for.
+  const [diffRevealed, setDiffRevealed] = useState(false);
+  const panelCurrent = diffRevealed === revealDiff;
   useEffect(() => {
     if (!dirty) {
       setDiff(null);
@@ -528,10 +575,12 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
     let active = true;
     setDiffing(true);
     const t = setTimeout(() => {
-      void diffManifest(pinned, yaml).then((out) => {
+      const compare = revealDiff ? diffSecret(pinned, namespace ?? "", name, yaml) : diffManifest(pinned, yaml);
+      void compare.then((out) => {
         if (!active) return;
         setDiff(out.error ? null : (out.documents ?? []));
         setDiffError(out.error ? describeError(out.error).detail : "");
+        setDiffRevealed(revealDiff);
         setDiffing(false);
       });
     }, 600);
@@ -539,7 +588,7 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
       active = false;
       clearTimeout(t);
     };
-  }, [pinned, yaml, dirty]);
+  }, [pinned, yaml, dirty, revealDiff, namespace, name]);
   const stale = useMemo(
     () =>
       diff?.some(
@@ -555,12 +604,14 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
     }
     setDeleteBusy(true);
     setDeleteError("");
-    const out = await deleteResource(pinned, kind, namespace, name);
+    const { crd, error } = await deleteTarget(pinned, kind, parts.group);
+    const out = error ? { error } : await deleteResource(pinned, kind, namespace, name, undefined, crd);
     setDeleteBusy(false);
     if (out.error) {
       setDeleteError(describeError(out.error).detail);
       return;
     }
+    settleDraft();
     setDeleting(false);
     setDeleted(true);
     notify.success(`Deleted ${kind} ${name}`);
@@ -604,16 +655,6 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
               Changed elsewhere
             </span>
           )}
-          {isSecret && !revealed && (
-            <Button
-              variant="secondary"
-              onClick={() => void reveal()}
-              disabled={revealBusy || manifest.status !== "ready"}
-              title="Reads the Secret's values through the consent-gated read, then shows the real manifest"
-            >
-              {revealBusy ? "Revealing…" : "Reveal values"}
-            </Button>
-          )}
           <Button
             variant="ghost"
             onClick={() => {
@@ -627,38 +668,38 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
           <Button variant="ghost" onClick={() => setShowChanges((v) => !v)} disabled={!dirty}>
             {showChanges ? "Hide diff" : "Diff"}
           </Button>
-          <Button
-            variant="ghost"
-            onClick={() => analysis.review(`${kind} ${name}`)}
-            disabled={!revealed || !yaml.trim() || manifest.status !== "ready"}
-            title="Hand the manifest to the assistant to look over before you apply it"
-          >
-            Review
-          </Button>
+          {analysis.review && (
+            <Button
+              variant="ghost"
+              onClick={() => analysis.review?.(`${kind} ${name}`)}
+              disabled={!yaml.trim() || manifest.status !== "ready"}
+              title="Hand the manifest to the assistant to look over before you apply it"
+            >
+              Review
+            </Button>
+          )}
           <Button
             variant="ghost"
             onClick={() => void analysis.runDryRun()}
-            disabled={!revealed || !yaml.trim() || analysis.dryRun.status === "running" || manifest.status !== "ready"}
+            disabled={!yaml.trim() || analysis.dryRun.status === "running" || manifest.status !== "ready"}
             title="Send the manifest to the API server as a dry run — admission included, nothing written"
           >
             {analysis.dryRun.status === "running" ? "Dry run…" : "Dry run"}
           </Button>
-          {canDelete && (
-            <Button
-              variant="danger"
-              onClick={() => {
-                setDeleteError("");
-                editor.gate.reset();
-                setDeleting(true);
-              }}
-            >
-              Delete
-            </Button>
-          )}
+          <Button
+            variant="danger"
+            onClick={() => {
+              setDeleteError("");
+              editor.gate.reset();
+              setDeleting(true);
+            }}
+          >
+            Delete
+          </Button>
           <Button
             variant="primary"
             disabled={
-              !revealed || !dirty || !yaml.trim() || editor.busy || manifest.status !== "ready"
+              !dirty || !yaml.trim() || editor.busy || manifest.status !== "ready"
             }
             onClick={() => {
               editor.setError("");
@@ -675,20 +716,14 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
       <div className="flex h-full min-h-0 flex-col">
         <div className="flex flex-col gap-2 px-4 pt-3 empty:hidden">
           {manifest.status === "error" && (
-            <FailureAlert title={`Could not load ${kind} ${name}`} error={manifest.error} />
+            <FailureAlert title={`Could not load ${kind} ${name}`} error={manifest.error} onRetry={manifest.reload} />
           )}
-          {isSecret && !revealed && manifest.status === "ready" && (
-            <p className="text-sm text-muted" data-testid="secret-redacted">
-              Values are redacted. Reveal them to edit this Secret; applying is off until then.
-            </p>
-          )}
-          {revealError && <FailureAlert title={`Could not reveal ${name}`} error={revealError} />}
           <Conflicts
             conflicts={editor.conflicts}
             busy={editor.busy}
-            onForce={() => void editor.apply(yaml, true)}
+            onForce={() => editor.request(true)}
           />
-          {editor.error && !confirming && (
+          {editor.error && !confirming && !editor.dialog && (
             <FailureAlert title={`Could not apply ${name}`} error={editor.error} />
           )}
           {editor.applied && !dirty && (
@@ -704,17 +739,18 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
               card floating in a design that has none. Prose still gets a
               gutter; a document does not. */}
           <div className="min-h-0 min-w-0 flex-1">
-            {manifest.status === "loading" ? (
-              <p className="p-3 text-sm text-muted">Loading the manifest…</p>
-            ) : manifest.status === "error" ? null : (
+            {/* A draft is shown whatever the read says: after an unlock the
+                cluster may not answer, and the text is still the reader's. */}
+            {draft === null && manifest.status === "loading" ? (
+              <LoadingState label="Loading the manifest" />
+            ) : draft === null && manifest.status === "error" ? null : (
               <CodeEditor
                 value={yaml}
-                onChange={setDraft}
+                onChange={(text) => setDraft((now) => ({ yaml: text, rv: now ? now.rv : liveRv }))}
                 language="yaml"
                 fill
                 flush
                 copy
-                readOnly={!revealed}
                 ariaLabel={`${name} manifest`}
                 schemaValidate={analysis.schemaValidator}
                 completions={analysis.completions}
@@ -727,7 +763,11 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
               a manifest diff is wide, and 360px of it was unreadable. */}
           {showChanges && dirty && (
             <aside className="rule-l scroll w-[30rem] shrink-0" aria-label="Diff">
-              <Changes docs={diff} computing={diffing} error={diffError} />
+              <Changes
+                docs={panelCurrent ? diff : null}
+                computing={diffing || !panelCurrent}
+                error={panelCurrent ? diffError : ""}
+              />
             </aside>
           )}
           {manifest.status === "ready" && (
@@ -786,6 +826,7 @@ function EditExisting({ context, parts }: { context: ClusterContext; parts: Edit
           }
         />
       )}
+      {editor.dialog}
       {deleting && (
         <ConfirmDialog
           title={`Delete ${kind} ${name}?`}
@@ -896,16 +937,18 @@ metadata:
 
 export const TEMPLATE_ORDER = ["Deployment", "Service", "ConfigMap", "Secret", "Ingress", "Namespace", "Blank"];
 
-function NewResource({ context, cluster }: { context: ClusterContext; cluster?: string }) {
+function NewResource({ route, context, cluster }: { route: string; context: ClusterContext; cluster?: string }) {
   // The cluster in the route — the one the reader pressed New on — or, on the
   // bare `/new`, whatever the rail is on now. See `newRoute`.
-  const [pinned] = useState(cluster ?? context.name);
+  const [pinned] = useTabState(route, "pinned", () => cluster ?? context.name);
   const { namespaces } = useNamespaceOptions(pinned, getKubeconfigFiles());
   const options = namespaces ?? [];
 
-  const [namespace, setNamespace] = useState("default");
-  const [template, setTemplate] = useState(TEMPLATE_ORDER[0]);
-  const [yaml, setYaml] = useState(() => TEMPLATES[TEMPLATE_ORDER[0]](namespace));
+  // All three kept with the tab, so a lock does not lose them: whether the
+  // draft is still the untouched template is read from them together.
+  const [namespace, setNamespace] = useTabState(route, "namespace", () => "default");
+  const [template, setTemplate] = useTabState(route, "template", () => TEMPLATE_ORDER[0]);
+  const [yaml, setYaml] = useTabState(route, "yaml", () => TEMPLATES[TEMPLATE_ORDER[0]](namespace));
   // Once the cluster's namespaces are known, a `default` that does not exist
   // there is swapped for one that does — but only while the draft is still
   // the untouched template, so a reader who has typed keeps what they typed.
@@ -957,14 +1000,16 @@ function NewResource({ context, cluster }: { context: ClusterContext; cluster?: 
             <NamespaceChoice namespaces={namespaces} value={namespace} onChange={pickNamespace} />
           </span>
           <ProblemsDot problems={analysis.problems} checked={analysis.checked} />
-          <Button
-            variant="ghost"
-            onClick={() => analysis.review("new manifest")}
-            disabled={!yaml.trim()}
-            title="Hand the manifest to the assistant to look over before you create it"
-          >
-            Review
-          </Button>
+          {analysis.review && (
+            <Button
+              variant="ghost"
+              onClick={() => analysis.review?.("new manifest")}
+              disabled={!yaml.trim()}
+              title="Hand the manifest to the assistant to look over before you create it"
+            >
+              Review
+            </Button>
+          )}
           <Button
             variant="ghost"
             onClick={() => void analysis.runDryRun()}
@@ -978,7 +1023,7 @@ function NewResource({ context, cluster }: { context: ClusterContext; cluster?: 
             disabled={!yaml.trim() || editor.busy}
             onClick={() => {
               editor.setError("");
-              void editor.apply(yaml, false);
+              editor.request(false);
             }}
           >
             {editor.busy ? "Creating…" : "Create"}
@@ -989,13 +1034,16 @@ function NewResource({ context, cluster }: { context: ClusterContext; cluster?: 
     >
       <div className="flex h-full min-h-0 flex-col">
         <div className="flex flex-col gap-2 px-4 pt-3 empty:hidden">
-          {editor.gate.alert}
+          {/* On a protected cluster the gate is asked in Create's own confirm
+              instead; drawn here too it would be a second field for one
+              question. */}
+          {editor.protection ? null : editor.gate.alert}
           <Conflicts
             conflicts={editor.conflicts}
             busy={editor.busy}
-            onForce={() => void editor.apply(yaml, true)}
+            onForce={() => editor.request(true)}
           />
-          {editor.error && <FailureAlert title="Could not create the resource" error={editor.error} />}
+          {editor.error && !editor.dialog && <FailureAlert title="Could not create the resource" error={editor.error} />}
           {editor.applied && (
             <p className="text-sm text-ok" role="status">
               Created {editor.applied.kind} {editor.applied.name}.{" "}
@@ -1032,6 +1080,7 @@ function NewResource({ context, cluster }: { context: ClusterContext; cluster?: 
           />
         </div>
       </div>
+      {editor.dialog}
     </Screen>
   );
 }

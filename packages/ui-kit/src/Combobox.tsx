@@ -1,4 +1,4 @@
-import { Picker, PickerRow, optionLabel, type ComboboxOption } from "./picker";
+import { Picker, PickerCustomRow, PickerRow, optionLabel, type ComboboxOption } from "./picker";
 
 // The option shape is shared with `MultiSelect` and so is declared alongside
 // the shell they share, but it is named for this component and belongs to its
@@ -17,6 +17,12 @@ export interface ComboboxProps {
   ariaRequired?: boolean;
   ariaDescribedBy?: string;
   className?: string;
+  /**
+   * Lets a value that no option carries be typed in. Names the row that takes
+   * it ("Use maria"), or answers null for text that cannot be a value. The
+   * trigger shows such a value once the caller adds it to `options`.
+   */
+  custom?: (typed: string) => string | null;
 }
 
 /**
@@ -49,6 +55,7 @@ export function Combobox({
   ariaRequired,
   ariaDescribedBy,
   className,
+  custom,
 }: ComboboxProps) {
   const selected = options.find((option) => option.value === value);
 
@@ -62,20 +69,32 @@ export function Combobox({
       searchPlaceholder={searchPlaceholder}
       className={className}
     >
-      {(close) =>
-        options.map((option) => (
-          <PickerRow
-            key={option.value}
-            value={option.value}
-            label={optionLabel(option)}
-            checked={option.value === value}
-            onSelect={() => {
-              onValueChange(option.value);
-              close();
-            }}
-          />
-        ))
-      }
+      {(close) => (
+        <>
+          {options.map((option) => (
+            <PickerRow
+              key={option.value}
+              value={option.value}
+              label={optionLabel(option)}
+              checked={option.value === value}
+              onSelect={() => {
+                onValueChange(option.value);
+                close();
+              }}
+            />
+          ))}
+          {custom && (
+            <PickerCustomRow
+              taken={(typed) => options.some((option) => option.value === typed)}
+              label={custom}
+              onSelect={(typed) => {
+                onValueChange(typed);
+                close();
+              }}
+            />
+          )}
+        </>
+      )}
     </Picker>
   );
 }

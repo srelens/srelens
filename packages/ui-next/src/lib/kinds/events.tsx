@@ -21,6 +21,9 @@ export interface EventRow extends ListRow {
   object: string;
   message: string;
   count: number;
+  /** API version of the involved object, needed to route a custom kind without
+   *  collapsing it onto a built-in kind with the same name. */
+  objectApiVersion?: string;
   /** `creationTimestamp` (RFC 3339), for a LIVE age (#405). */
   created?: string | null;
   age: string;
@@ -217,8 +220,10 @@ export function eventAskQuestion(row: EventRow): string {
  */
 export function withEventAsk(
   columns: Column<EventRow>[],
-  ask: (question: string) => void,
+  // Absent where the AI Assistant may not act (#968).
+  ask?: (question: string) => void,
 ): Column<EventRow>[] {
+  if (!ask) return columns;
   return [
     ...columns,
     {

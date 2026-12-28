@@ -2,10 +2,33 @@
 
 ## Unreleased
 
+### Audit export
+
+The new desktop design can export the local audit trail as JSONL or CSV from
+Settings → AI Assistant. The default includes all retained entries, with
+arguments and error details omitted unless explicitly selected (#371).
+
 Release notes are otherwise generated from commit subjects when `release.yml` publishes a
 release: its Features and Fixes lists. This file holds what a subject cannot say, such as
 what to do when upgrading and which features are previews. Issue and pull request numbers
 are in srelens/srelens.
+
+### The workspace locks itself when idle
+
+The new desktop design now locks after 15 minutes without a key, click or scroll in any
+srelens window. **Settings → Security → Lock when idle** changes the time or turns it off.
+Port-forwards, shells and Helm operations keep running behind the lock, and manifests,
+Helm values and Secret values you are editing are still there when you unlock. Other text you
+have not applied, such as a pasted kubeconfig, is dropped. *Lock now* does the same (srelens/srelens#367).
+
+### App updates and older versions
+
+**Settings → Apps → Updates** lists the installed apps the catalog has a newer version of.
+Nothing installs by itself. Installing or rolling back to an older version than srelens has
+verified for that app now needs a separate confirmation, and `extensions.configure` refuses
+it unless the call names the version it goes back from as `downgradeFrom`. An older srelens
+cannot read the app inventory once this release has recorded a verified version in it
+(srelens/srelens#563).
 
 ### The new design is the default
 
@@ -17,6 +40,10 @@ The classic design is deprecated and will be removed in a future version. While 
 banner says so and offers **Switch to the new design**; dismissing the banner hides it for
 the rest of the session. **Settings → Appearance → Design** still switches between the two
 and labels classic **Classic (deprecated)**.
+
+Apps are in the new design only ([#1001](https://github.com/srelens/srelens/issues/1001)).
+In classic, an app tab and **Settings → Apps** say **Apps open in the new design** and offer
+the same switch; the sidebar's Apps group and the app views in resource details are gone.
 
 ### Extension platform
 
@@ -33,8 +60,8 @@ Reinstall Flux and Argo CD from **Settings → Apps → Catalog**. The reinstall
 quarantine and keeps each app's cluster selection and its **Allow plain HTTP to this
 computer** choice. A saved setting is kept only if the new release still declares it, and
 the current Flux and Argo CD releases declare none, so settings saved under 0.15.0 are
-dropped. Until an Updates view exists (srelens/srelens#563), srelens does not look for new
-releases or offer them, so the reinstall is by hand. The details are in
+dropped. **Settings → Apps → Updates** offers new releases (srelens/srelens#563) but
+installs none by itself, so the reinstall is by hand. The details are in
 [migration.md](docs/extensions/migration.md#upgrading-from-0150).
 
 #### Preview
@@ -120,6 +147,11 @@ listed in [security.md](docs/extensions/security.md#not-yet-protected).
   ([specification.md](docs/extensions/specification.md#versioning)).
 - Flux and Argo CD actions moved from core into app manifests (srelens/srelens#674). Fields
   first added to 0.3 moved to a new 0.4 line (srelens/srelens#715).
+- App pages use the same filter row, count and namespace picker as built-in lists, and
+  several namespaces can be selected (srelens/srelens#1001). A page follows its tab's
+  namespaces, so a saved tab whose app route names a namespace opens on the tab's selection
+  instead. Over several namespaces a page keeps one cluster-wide watch: a credential that
+  cannot watch the whole cluster sees it as not live, and Refresh still reads each namespace.
 - App logos come from packages, not the bundle (srelens/srelens#741). Flux and Argo CD show
   their initials until their releases ship as packages.
 - The sidecar protocol crate's JSON Schema generation, `schema()` and the `JsonSchema`

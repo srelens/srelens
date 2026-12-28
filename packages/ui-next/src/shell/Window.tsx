@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   checkForUpdateAndNotify,
   cleanErrorMessage,
@@ -48,7 +48,7 @@ import {
 } from "../lib/clusters";
 import { loadColumnPrefs } from "../lib/columnPrefs";
 import { loadRecentLogSubjects } from "../lib/logRecents";
-import { getMark, getContextLabel, loadMarks, useMark } from "../lib/marks";
+import { getMark, loadMarks, useMark } from "../lib/marks";
 import { useContextLabel } from "../lib/contextLabel";
 import { mcpAutoStartSettled, mcpAutoStartStarting } from "../lib/mcpAutoStart";
 import { openCluster } from "../lib/openCluster";
@@ -58,6 +58,8 @@ import { loadSectionFolds } from "../lib/sectionFolds";
 import { loadExpanded } from "../lib/workspace";
 import { TabScope } from "../lib/tabScope";
 import { getInfo, probeCluster } from "../lib/probe";
+import { followMainProtection } from "../lib/protection";
+import { followAssistantSetting } from "../lib/assistant";
 import { defaultState, makeTab, reconcile, type TabsState } from "../lib/tabs";
 import { parseEditRoute, parseNewRoute } from "../lib/detailRoute";
 import { isClusterScopedRoute, keepsManagementWhenPaused, tabDetail } from "../lib/routes";
@@ -110,12 +112,17 @@ import { hint, matchWindowKey, type WindowAction } from "../lib/shortcuts";
 import { AgentConsent } from "./AgentConsent";
 import { Body } from "./Body";
 import { Chrome, zoom } from "./Chrome";
+import { ClusterTerminalConfirm } from "./ClusterTerminalConfirm";
 import { Console } from "./Console";
+import { useIdleLock } from "./useIdleLock";
 import { isWorkspaceSealed, LockGate, lockWorkspace, useWorkspaceSealed } from "./LockGate";
 import { Nav } from "./Nav";
+import { clusterContextForRoute, ProtectedStrip, protectedStripCluster } from "./ProtectedStrip";
 import { Rail } from "./Rail";
 import { Status } from "./Status";
 import { TabSurface } from "./TabSurface";
+import { PageWithTerminal } from "./TerminalPanel";
+import { consoleSpareAbove, setConsoleMaximized, useConsoleMaximized } from "../lib/consoleLayout";
 import { useDeepLinks } from "./useDeepLinks";
 
 /** One toast in the window's queue: a host notice, or a `notify` call. */
@@ -220,14 +227,45 @@ export function Window({
   
   const { setOpen, setScope } = useConsole();
   const { tabs, activeId, workspace } = useTabs();
+  // Subscribe once for the whole strip; individual tabs read their context's
+  // mark below, and any mark edit must rebuild both the labels and collisions.
   useMark("", "");
   const activeIdCluster = useActiveCluster();
   const activeCtx = resolveContext(contexts, activeIdCluster) ?? null;
+  const stripMarks = new Map<string, ReturnType<typeof getMark>>();
+  const contextNameCounts = new Map<string, number>();
+  const markNameCounts = new Map<string, number>();
+  for (const context of contexts) {
+    const mark = getMark(context.stableId, context.name);
+    stripMarks.set(context.key, mark);
+    contextNameCounts.set(context.name, (contextNameCounts.get(context.name) ?? 0) + 1);
+    markNameCounts.set(mark.name, (markNameCounts.get(mark.name) ?? 0) + 1);
+  }
   // The console dock's own scope label — `Window`'s job because it is the one
   // place that already knows both the active tab's route and the active
   // cluster's name; `Console` itself only reads `scope` back off the provider.
   const activeTabRoute = tabs.find((t) => t.id === activeId)?.route ?? "/";
   const activeTab = tabs.find((t) => t.id === activeId);
+  const consoleMaximized = useConsoleMaximized();
+  // The content area's height, so the console under it is held to what it
+  // can actually spare (#948). Measured, because what it holds — tab strip,
+  // page header, a terminal panel — is not something the window knows.
+  const bandRef = useRef<HTMLDivElement>(null);
+  const [bandHeight, setBandHeight] = useState(0);
+  useLayoutEffect(() => {
+    const band = bandRef.current;
+    if (!band || typeof ResizeObserver === "undefined") return undefined;
+    const measure = () => setBandHeight(band.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(band);
+    return () => observer.disconnect();
+  }, [booted, active]);
+  // A tab picked while the console fills the content area is a page the
+  // reader wants to see: the console steps back to its size (#944).
+  useEffect(() => {
+    setConsoleMaximized(false);
+  }, [activeId]);
   const routeCluster = parseEditRoute(activeTabRoute)?.cluster ?? parseNewRoute(activeTabRoute)?.cluster ?? activeTab?.sub;
   const probeContext = isClusterScopedRoute(activeTabRoute)
     ? (routeCluster ? contexts.find(c => c.name === routeCluster) : activeCtx)
@@ -550,6 +588,12 @@ export function Window({
     };
   }, [booted]);
 
+  // #101: a context window copied main's workspaces when it opened. It reads
+  // main's save again whenever it is focused, so protection turned on in main
+  // since then applies here before the reader acts.
+  useEffect(() => followMainProtection(windowLabel), [windowLabel]);
+  useEffect(() => followAssistantSetting(), []);
+
   useEffect(() => {
     return onWindowCloseRequested(async () => {
       flushSave();
@@ -686,24 +730,26 @@ export function Window({
    * in one direction and a sealed vault under a live window says it in the
    * other.
    *
-   * **A refusal goes to the console, and that is not a good answer.** The toast
-   * host lives in the classic tree — `NextApp` renders its own failure at the
-   * window root for exactly this reason — so `notify` from here reaches nobody.
-   * The Security pane's button has a `sev` alert of its own beside it and needs
-   * no such path; a chord does, and #367, which owns the rest of the locking
-   * story, is where a shell-level surface for it belongs.
+   * A refusal is a notice that stays until dismissed: a reader who asked for a
+   * lock and walked away believing they had one is the failure to prevent.
    */
+  function seal(): Promise<void> {
+    return vaultLock().then(() => lockWorkspace());
+  }
+
+  function reportUnlocked(error: unknown): void {
+    notify.error("The workspace could not be locked", describeError(error).detail);
+  }
+
   function lockNow(): void {
     // Already covered: the chord can be pressed again on the lock screen
     // itself, and `vault_lock` with no key to discard rejects — an error the
     // reader would have caused by pressing a key that had already worked.
     if (isWorkspaceSealed()) return;
-    void vaultLock()
-      .then(() => lockWorkspace())
-      .catch((error) => {
-        console.error("the workspace could not be locked:", describeError(error).title, error);
-      });
+    seal().catch(reportUnlocked);
   }
+
+  useIdleLock(seal, reportUnlocked);
 
   // Read at call time rather than closed over: an effect installed once must
   // act on whatever the strip shows now, not whatever it showed at mount.
@@ -750,8 +796,7 @@ export function Window({
     // chord's own action, so the sealed rule in `run` covers it too. Classic's
     // fallback comes with it: Close on the last tab closes the window, as
     // macOS does when nothing is left in one. Not under the cover, where the
-    // chord does nothing either. A refused close goes to the console, as
-    // `lockNow`'s refusal does, and for the reason it gives.
+    // chord does nothing either. A refused close goes to the console.
     const offMenuClose = desktop
       ? on("close-active-tab", () => {
           if (isWorkspaceSealed() || currentWorkspace().tabs.length !== 1) return runRef.current({ type: "close-tab" });
@@ -777,10 +822,8 @@ export function Window({
    * over a locked vault cannot read or mint one and nothing retries. Hence the
    * gate's `onReady` rather than an effect on mount.
    *
-   * The refusal is swallowed, as classic swallows it. There is no shell-level
-   * surface to report it on — `notify` reaches nobody in this tree, which is the
-   * same gap `lockNow` names — and the pane's own Start button is where a reader
-   * finds out and tries again. What must not happen is an unhandled rejection
+   * The refusal is swallowed, as classic swallows it: the pane's own Start
+   * button is where a reader finds out and tries again. What must not happen is an unhandled rejection
    * out of an effect on the way in.
    *
    * **No `isTauri()` check of its own**, unlike every other desktop-only path in
@@ -901,13 +944,22 @@ export function Window({
         {active && (
           <TabStrip
             tabs={tabs.map(tab => {
-              const context = contexts.find(c => c.name === tab.sub);
-              const tooltipName = parseEditRoute(tab.route)?.cluster ?? parseNewRoute(tab.route)?.cluster ?? tab.sub
-                ?? (isClusterScopedRoute(tab.route) ? activeCtx?.name : undefined);
-              const tooltipContext = contexts.find(c => c.name === tooltipName);
+              const context = clusterContextForRoute(tab.route, activeCtx, contexts);
+              const fallbackContext = protectedStripCluster(tab.route, activeCtx?.name ?? null, contexts) ?? tab.sub;
+              if (!context) return { ...tab, context: fallbackContext, detail: tabDetail(tab.route) };
+              const mark = stripMarks.get(context.key) ?? getMark(context.stableId, context.name);
+              // A context name is normally enough. When kubeconfig identities
+              // collide, only the route key is unique (#623).
+              const identity = (contextNameCounts.get(context.name) ?? 0) > 1 ? context.key : context.name;
+              // Custom display names are presentation, not identity. If two
+              // contexts choose the same one, write the identity beside it so
+              // colour is never the only way to tell same-title tabs apart.
+              const collides = (markNameCounts.get(mark.name) ?? 0) > 1;
+              const label = collides ? `${mark.name} (${identity})` : mark.name;
               return { ...tab,
-                sub: context ? getMark(context.stableId, context.name).name : tab.sub,
-                context: tooltipContext ? getContextLabel(tooltipContext.stableId, tooltipContext.name) : tooltipName,
+                sub: label,
+                clusterColor: mark.color,
+                context: collides ? label : identity,
                 detail: tabDetail(tab.route),
               };
             })}
@@ -921,7 +973,13 @@ export function Window({
             label="Open tabs"
           />
         )}
-        <div className="relative min-h-0 flex-1">
+        {/* #101: between the strip and the tab, about the active tab's own cluster. */}
+        {active && <ProtectedStrip contextName={protectedStripCluster(activeTabRoute, activeCtx?.name ?? null, contexts)} />}
+        {/* Hidden, not unmounted, while the agent console fills the content
+            area (#944): every tab keeps its page, scroll and watches for when
+            the console is restored. */}
+        <div ref={bandRef} className="relative min-h-0 flex-1" hidden={consoleMaximized && activeTabRoute !== "/agent"}>
+
           {tabs.map((tab) => {
             // An editor's target is pinned in its route. Its tab label follows
             // the rail, so it cannot decide whether the editor's readers are
@@ -941,6 +999,7 @@ export function Window({
             return (
             <TabSurface key={tab.id} visible={tab.id === activeId}>
               <TabScope.Provider value={tab.id}>
+              <PageWithTerminal tabId={tab.id}>
               {/* A placeholder tab without a cluster of its own still leaves
                   via the cluster this window is looking at — that is the
                   context classic reopens onto. */}
@@ -959,6 +1018,7 @@ export function Window({
                 // non-throwing and idempotent: the whole of the contract.
                 onLocked={lockWorkspace}
               />
+              </PageWithTerminal>
               </TabScope.Provider>
             </TabSurface>
             );
@@ -973,7 +1033,9 @@ export function Window({
             while its tab is the one showing, because `TabSurface` keeps hidden
             tabs mounted and a hidden `/agent` otherwise kept a second console
             alive behind this one. */}
-        {active && activeTabRoute !== "/agent" && <Console />}
+        {active && activeTabRoute !== "/agent" && (
+          <Console spareAbove={bandHeight > 0 ? consoleSpareAbove(bandHeight) : undefined} />
+        )}
       </div>
       <Drawer open={creating} title="New workspace" onClose={() => setCreating(false)}>
         <div className="flex flex-col gap-3 px-3 py-3">
@@ -1000,6 +1062,10 @@ export function Window({
           </div>
         </div>
       </Drawer>
+      {/* A protected cluster's local shell, asked for from the status bar or
+          ⌘J on Windows, waits here for its typed name (#101). In the band, so
+          a raised cover takes the question down with everything else. */}
+      <ClusterTerminalConfirm />
     </>
   ) : (
     // `flex-1`, because this is now a flex item of the band's own row rather

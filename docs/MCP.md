@@ -146,7 +146,7 @@ limits do.
   it, or having no srelens window open at all count as **deny**. Confirmation
   requests from concurrent calls queue rather than colliding.
 - **The assistant's own agents are told apart from other clients.** When the
-  assistant launches Claude, Codex or Cursor for a turn, it hands that CLI a
+  assistant launches Claude, Codex, Cursor or Copilot for a turn, it hands that CLI a
   token minted for the turn — not the token from Settings — and revokes it
   when the turn ends, or as soon as you revoke or rotate the Settings token. A confirmation raised under that token is recorded in
   that conversation's transcript. One raised with the Settings token, by any
@@ -161,7 +161,7 @@ limits do.
   | Flag | Authorizes |
   | --- | --- |
   | `--mcp-allow-destructive` | anything that changes state — delete, drain, scale, apply, helm install, installing local tooling |
-  | `--mcp-allow-sensitive-reads` | reads that return secret material — `k8s.getSecret`, or the SSH node diagnostics, whose host logs and process arguments can carry credentials (the full set is under "sensitive read" in [mcp-catalog.md](mcp-catalog.md)) |
+  | `--mcp-allow-sensitive-reads` | reads that return secret material — `k8s.getSecret` and `k8s.diffSecret`, or the SSH node diagnostics, whose host logs and process arguments can carry credentials (the full set is under "sensitive read" in [mcp-catalog.md](mcp-catalog.md)) |
 
   So an agent allowed to read a Secret still cannot drain a node, and an
   agent allowed to drain nodes cannot read your Secrets. Both flags apply to
@@ -264,6 +264,37 @@ flag plus `_confirm: true` on that call.
 Review tool calls and use appropriate Kubernetes RBAC, especially with
 critical clusters.
 
+## Exporting the local audit trail
+
+In the desktop app's new design, open **Settings → AI Assistant → Audit**.
+Choose **All retained entries** (the default) or **Current view**, select
+JSONL or CSV, then **Export audit trail** to choose a destination in the
+native save dialog. Web mode has no audit pane or audit export endpoint.
+
+All retained entries reads the active log and its one retained rotation,
+oldest file first. Current view exports the loaded rows without refreshing
+them. Deleted rotations cannot be recovered. Malformed lines are skipped and
+their count is included in an all-retained export. A read or save failure is
+reported as a failure; cancelling the save dialog produces no success notice.
+
+JSONL starts with an `audit-export` metadata record (version, scope, count,
+first/last Unix timestamps, skipped-line count, and whether details are included),
+followed by one JSON object per entry. CSV repeats the scope metadata in each
+row; an empty export has one metadata-only row. CSV cells that could be
+interpreted as spreadsheet formulas are prefixed with an apostrophe; use JSONL
+when exact text matters.
+
+Both formats preserve the authorization decision and execution outcome as
+separate fields. Arguments and error details are omitted unless you select
+**Include arguments and error details**. Existing log redaction is preserved,
+but retained details may still contain sensitive information: review any file
+before sharing it. Export files are replaced atomically and created with
+owner-only permissions on Unix.
+
+This is a local diagnostic snapshot, not a tamper-evident or compliance-verifiable
+record. Reads coordinate with the desktop's audit writer, but a separately
+running headless process has its own lock and can rotate concurrently.
+
 ## The catalog and its safety classes
 
 [mcp-catalog.md](mcp-catalog.md) enumerates every tool, the built-in prompts,
@@ -312,11 +343,19 @@ has both combinations, on purpose:
   reaches the response. `k8s.getManifest` runs the same redactor for the
   same reason.
 - `k8s.getSecret` is sensitive **and** confirm-gated, because unlike a diff
-  it returns actual secret values. That combination is its own class,
+  it returns the Secret whole: its values, its annotations and its manifest,
+  nothing redacted. That combination is its own class,
   **sensitive read**, gated behind `--mcp-allow-sensitive-reads` rather than
   `--mcp-allow-destructive` — reading a Secret is not a mutation, so it
   would be wrong to lump it in with tools that drain nodes or delete
   resources.
+- `k8s.diffSecret` is the same dry-run diff as `k8s.diffManifest`, for one
+  Secret with its values left in on both sides. It reveals what
+  `k8s.getSecret` does, so it is a **sensitive read** too, behind the same
+  flag and confirm. It takes the Secret's `namespace` and `name` as
+  arguments, so the confirm and the audit record name it, and refuses YAML
+  that is not exactly that one Secret. The desktop's Edit screen calls it only while its diff
+  panel is open on a Secret.
 
 If you only remember one thing from this section: don't infer whether a
 tool needs confirmation from whether the catalog marked it `sensitive` — go
@@ -394,12 +433,85 @@ warnings](https://code.claude.com/docs/en/mcp.md)); srelens' agent cannot read
 files, so a larger answer was lost to it. A tool that is not read-only always
 has its answer sent, at any size: refusing the output of a change that
 happened would tell the agent it did not, and invite it to make the change
-again.
+again. For a log, page mode (below) makes every answer fit.
 
 Not covered: `resources/read`, which renders its text separately, and the
 YAML string `k8s.getManifest` returns, which is sent as it is (the size limit
 still applies to it). The audit log's `resultBytes`, where it records one, is the
 answer's size before trimming.
+
+### Reading a large log
+
+`k8s.podLogs` answers in one of two ways. Asked only for a `pod` and,
+optionally, `container`, `tail_lines`, `all_lines`, `since_seconds`,
+`previous` or `timestamps`, it returns the log as one string. For a busy pod
+that is often over the size limit above, and is refused. Any of the fields
+below switches it to **page mode**, where every answer fits:
+
+| Field | What it does |
+| --- | --- |
+| `max_bytes` | Size of one page's `logs`: 1,000–40,000 bytes, default 12,000. |
+| `cursor` | Read on from where the last page stopped: pass back its `next_cursor`. |
+| `grep` | Keep only lines matching a regex (Rust `regex` syntax; `(?i)` ignores case), searched on the server across the whole log. |
+| `context_lines` | 0–10 lines kept before and after each match. |
+| `wait_seconds` | Once the end of the log is reached, wait up to 60 seconds for new lines: a bounded follow. |
+| `since_time` | Start at an RFC 3339 time. |
+| `selector`, `matchExpressions` | Read every pod a label selector matches (at most 20), merged in time order, each line prefixed `[pod] `. |
+| `workload` | `{ "kind": …, "name": … }` of a Deployment, StatefulSet, DaemonSet, ReplicaSet or Job: its pods, read as `selector` would read them. |
+
+A page answers with `logs` and:
+
+- `next_cursor`: pass it back as `cursor` to read on.
+- `end`: every log was read to its end as of this call. Call again with
+  `wait_seconds` to follow.
+- `lines` and `scanned`: the lines returned, and the lines read to find them.
+- `notices`: what happened to the logs under the cursor (below).
+
+Without a cursor, a page starts at `since_time`, `since_seconds` or
+`tail_lines`, or else at the oldest line the kubelet still holds. So `grep`
+alone searches everything that can be read. With a cursor those fields are
+ignored, so an agent can resend its arguments with the cursor added.
+
+```json
+{ "context": "prod", "namespace": "payments",
+  "workload": { "kind": "Deployment", "name": "cmi" },
+  "grep": "webhook.*(5[0-9][0-9]|timeout)", "context_lines": 2 }
+```
+
+**When the log moves on under a cursor**, the next page carries on and says
+what happened in `notices`. The cursor records, per pod, the pod's uid, the
+container instance (by restart count) and the last line read.
+
+- The kubelet rotated the log past the cursor. The lines between the cursor
+  and the oldest line still readable are gone: the API cannot read rotated
+  files.
+- The container restarted. The page reads the rest of the instance that
+  ended, then the new one from its first line. After more than one restart,
+  the lines in between are lost.
+- The pod was replaced (same name, new uid), or a selector's pod is gone or
+  new. A new pod is read from its first line.
+- One pod of several could not be read. The others still are, `end` stays
+  `false`, and the next page tries that pod again.
+- A pod's stream sent nothing for 10 seconds, or the 20-second backlog
+  deadline passed. The page holds what was read by then, `end` is `false`,
+  and the next page reads on from the cursor.
+- The instance a restart ended has no log any more. The read goes on in the
+  new one.
+
+A cursor the call cannot use is refused, in one line ending "call again
+without `cursor`". That covers a cursor srelens did not write, one from
+another version, and one from another read (another pod, selector, workload,
+container, or `previous`). Changing `grep` keeps a cursor usable.
+
+**Bounds.** A page stops reading the API server as soon as it is full, so no
+log is held whole. It reads the backlog for at most 20 seconds, then follows
+for at most `wait_seconds`. `grep` searches each line whole, up to 64 KiB;
+a page shows a line longer than itself cut and marked, and counts in
+`notices` any longer line it could search only in part.
+
+srelens' own agent keeps at most 16 KB of one result. It refuses a bigger
+page whole and names a `max_bytes` that fits, rather than cut the page and
+skip its lines.
 
 ## Installed apps' tools
 
@@ -438,10 +550,17 @@ is gated at its primitive's impact, in its primitive's own confirmation sentence
 has no kubeconfig, no network and no path but its own data directory, and reaches the
 host only through the broker ([#573](https://github.com/srelens/srelens/issues/573)):
 what its app's readers read, and its app's declared actions. So an operation of an
-app that declares no action is read-only and not gated; one of an app that declares
-actions is gated as the strongest of them, in the host's own sentence for an
-operation. Either way it is **sensitive**: its arguments are the app's own
-vocabulary, so the audit log redacts them whole.
+app that declares no action is read-only and not gated, unless it binds a
+[pod connection](extensions/manifest.md#pod-connections), which makes it not read-only,
+high impact and gated: an agent's call stops at the host confirmation, in the host's
+sentence ("Let this app's program run its operation? It may send data to the pods it
+can connect to."), and headless it is refused unless the process was started with
+`--mcp-allow-destructive` and the call says `_confirm`. The app's own pages run it
+without a prompt: the person granted the connection at install. One of an app that
+declares actions is gated as the strongest of them, in the host's own sentence for an
+operation, and never below high when the app binds a pod connection too. Either way it
+is **sensitive**: its arguments are the app's own vocabulary, so the audit log redacts
+them whole.
 
 **A sidecar's writes are asked about again, naming the app.** Every write a sidecar
 asks the broker for is put to a person before it runs. In the app that is the same
@@ -674,14 +793,35 @@ notification carries only the URI, and the client re-reads to get the new
 content. Over stdio, notifications arrive on the server's stdout. Over HTTP
 ([issue #193](https://github.com/srelens/srelens/issues/193)), the client
 first opens the push channel — `GET /mcp` with `Accept: text/event-stream`,
-authenticated with the same bearer token and covered by the same loopback
-`Host` check — and notifications arrive as SSE events on that stream.
+authenticated with the same bearer token, carrying the `Mcp-Session-Id` from
+its successful `initialize` response, and covered by the same loopback `Host`
+check — and notifications arrive as SSE events on that stream.
 Subscribing with no stream connected is refused rather than silently
 accepted, since the notifications would have nowhere to go, and
 subscriptions live exactly as long as the stream that carries them: a
 disconnect, a reconnect replacing the stream, or a token rotation (which
 restarts the server) releases every watch, and the client re-subscribes on
-its new stream. Up to 32
+its new stream. Every HTTP request after `initialize` must carry the
+server-minted session ID. Missing IDs are rejected; unknown or ended IDs return
+404 so the client initializes again. `DELETE /mcp` with that bearer token and
+session ID explicitly ends the session and its stream.
+
+**Settings → MCP → HTTP client sessions** is a local view of those server-held
+sessions. It shows the bounded, control-stripped `clientInfo.name` and
+`clientInfo.version` a client supplied during `initialize`, when that session
+last made a request, and whether its notification stream is open. The labels
+are self-reported, not authenticated identities. Session IDs, bearer tokens,
+request headers and peer addresses are never included. A row represents a
+server-held session, not proof that the client process is still running. The
+list is bounded by the same 64-session LRU registry as the transport;
+`DELETE`, capacity-driven idle retirement, server stop and token rotation
+remove the corresponding rows. Each refresh reads listener liveness, its URL,
+and that listener generation's sessions as one atomic snapshot. A running
+server with no sessions therefore remains distinct from a stopped server, and
+the Settings status and session view update together if another window stops
+the listener.
+
+Up to 32
 subscriptions can be live at once; re-subscribing to a URI you already hold
 replaces it in place rather than counting twice, and past the cap you need
 to unsubscribe from something before adding another.

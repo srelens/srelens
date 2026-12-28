@@ -147,6 +147,18 @@ export function describeError(
   const raw = cleanErrorMessage(input);
   const lower = raw.toLowerCase();
 
+  // The host's refusal of an app's read (#1024) names the CRD, and a CRD's
+  // name is free text the substring tests below would misread:
+  // `certificates.cert-manager.io` as TLS, `dnsendpoints.externaldns.k8s.io` as DNS.
+  const crd = /No CustomResourceDefinition (\S+) serving (.+?) on this cluster/.exec(raw);
+  if (crd) {
+    return {
+      title: "Not on this cluster",
+      detail: `This cluster doesn't serve ${crd[1]} at ${crd[2]}, so the app has nothing to read here. Install the operator that provides it, or use a cluster that has it.`,
+      raw,
+    };
+  }
+
   if (isExecAuthError(raw)) {
     // The right guidance differs by platform: desktop can install and run the
     // plugin locally; the web container can't run exec plugins at all, so an
@@ -157,6 +169,16 @@ export function describeError(
         title: "This cluster needs OIDC sign-in",
         detail:
           "This context authenticates through an exec plugin (e.g. kubelogin), which can't run in the srelens container. If it's an OIDC cluster, add it under Settings → Contexts → Add cluster with its API server, issuer and client ID, then sign in through your browser. (Non-OIDC plugins like aws or gke-gcloud-auth-plugin need the image extended with the tool and cloud credentials.)",
+        raw,
+      };
+    }
+    // The backend names a plugin it could not find (`connect::build_client`).
+    // The PATH it searched stays in `raw`, behind "Original error".
+    const missing = /exec plugin '([^']+)' was not found on srelens's PATH/.exec(raw)?.[1];
+    if (missing) {
+      return {
+        title: `${missing} not found`,
+        detail: `This context authenticates through ${missing}, and srelens couldn't find it on the PATH it started with. If a terminal finds it, add that folder to PATH where apps read it (your shell profile on macOS and Linux, the environment variables on Windows) and restart srelens, or set the full path as the kubeconfig's exec command.`,
         raw,
       };
     }
@@ -227,11 +249,17 @@ export function describeError(
       raw,
     };
   }
+  // Kubeconfig and RBAC are only the remedy when a cluster said it: a GitHub
+  // 403 read as an RBAC problem in Settings › Updates (#926).
   if (/unauthorized|\b401\b|invalid bearer|expired token/.test(lower)) {
     return {
       title: "Not authorized",
       detail:
-        "The cluster rejected your credentials. Your token or client certificate may have expired — refresh your kubeconfig credentials and try again.",
+        domain === "cluster"
+          ? "The cluster rejected your credentials. Your token or client certificate may have expired — refresh your kubeconfig credentials and try again."
+          : domain === "http"
+            ? "The server rejected the request's credentials."
+            : "The credentials this operation used were rejected.",
       raw,
     };
   }
@@ -239,8 +267,12 @@ export function describeError(
     return {
       title: "Access denied",
       detail:
-        describeForbidden(raw) ??
-        "Your account doesn't have permission for this on the cluster. Check your RBAC roles, or switch to a context with the right access.",
+        domain === "cluster"
+          ? describeForbidden(raw) ??
+            "Your account doesn't have permission for this on the cluster. Check your RBAC roles, or switch to a context with the right access."
+          : domain === "http"
+            ? "The server refused this request. Try again later; if it keeps happening, check that your network allows it."
+            : "The operation was refused. Check that you have permission to do this on this machine.",
       raw,
     };
   }

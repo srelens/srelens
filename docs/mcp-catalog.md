@@ -7,11 +7,11 @@ Everything this server exposes over MCP, generated from the live registry so it 
 
 ## Tools
 
-135 tools, grouped by area and then by how a call is gated. Argument schemas are not reproduced here — call `tools/list` for those, which cannot go stale.
+145 tools, grouped by area and then by how a call is gated. Argument schemas are not reproduced here — call `tools/list` for those, which cannot go stale.
 
 **Impact** is how much a successful call disturbs — `low`, `medium` or `high` — and is a different question from the section heading, which is how the call is gated. A capability that accepts several named operations carries the highest level any of them reaches; the per-operation level travels with the resource.
 
-### Kubernetes — read-only (63)
+### Kubernetes — read-only (70)
 
 | Tool | Impact | Summary |
 | --- | --- | --- |
@@ -19,13 +19,15 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.canI` | low | check whether the current user can perform actions (SelfSubjectAccessReview, batched) |
 | `k8s.clusterFacts` | low | report a cluster's provider, region and metrics-server availability |
 | `k8s.clusterInfo` | low | connect to a kube context and report server version and reachability |
+| `k8s.costOverview` | low | compute capacity, what pods request, idle compute and an estimated cost for a cluster, plus real per-namespace spend when Kubecost or OpenCost is installed |
+| `k8s.countResources` | low | how many objects of each kind there are, counted without listing them: one metadata-only request per kind (and per namespace) asking for a single object, plus the API server's remainingItemCount. Omit `namespaces` to count all namespaces; cluster-scoped kinds ignore it. For a custom resource pass `group`, `version`, `plural` and `namespaced` as well as `kind`. A kind that could not be counted (refused, timed out, or the server did not say) has `count: null` and an `error`, never 0. |
 | `k8s.diffManifest` | low | diff a manifest against the cluster via server dry-run apply (per document) |
 | `k8s.getCustomResource` | low | Inspect one custom resource and its events |
 | `k8s.getManifest` | low | fetch a resource's manifest as YAML (any supported kind) |
 | `k8s.getObject` | low | fetch one resource as a structured JSON object (any supported kind). Pass `fields` (kubectl-style JSONPath such as .status.allocatable) to get only those paths, keyed by path, with null where the object has none. To read a field across many objects, use k8s.listResource with `fields` instead of calling this once per object. |
 | `k8s.gpuInventory` | low | cluster-wide physical and virtual GPU inventory, VRAM allocations, and GPU pods |
 | `k8s.listCRDs` | low | list installed CustomResourceDefinitions (group, kind, plural, scope) |
-| `k8s.listChanges` | low | holistic deployment and change incident triage: evaluates recent rollouts, GitOps release info, pod crash loops, compute/storage blockers, and error log snippets |
+| `k8s.listChanges` | low | holistic deployment and change incident triage: evaluates recent rollouts (Deployments, DaemonSets, StatefulSets, CronJobs, Jobs), GitOps release info, pod crash loops, compute/storage blockers, ConfigMap/Secret changes, and error log snippets |
 | `k8s.listClusterRoleBindings` | low | list ClusterRoleBindings of a connected kube context (cluster-scoped) |
 | `k8s.listClusterRoles` | low | list ClusterRoles of a connected kube context (cluster-scoped) |
 | `k8s.listConfigMaps` | low | list ConfigMaps in a namespace of a connected kube context |
@@ -47,7 +49,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.listPersistentVolumes` | low | list PersistentVolumes of a connected kube context (cluster-scoped) |
 | `k8s.listPods` | low | list pods in a namespace of a connected kube context |
 | `k8s.listReplicaSets` | low | list the ReplicaSets owned by a Deployment (its rollout revisions) |
-| `k8s.listResource` | low | list any supported resource kind (name + namespace), optionally filtered by `labelSelector`/`fieldSelector`. Pass `fields` (kubectl-style JSONPath such as .status.allocatable or .spec.taints) to get those paths for every item in one call, keyed by path in each row's `fields`, with null where an item has none. Prefer this over one getObject call per item when a summary tool lacks a field you need. |
+| `k8s.listResource` | low | list resources of a kind (name + namespace), optionally filtered by `labelSelector`/`fieldSelector` or client-side `fieldFilter` (e.g. {"status.nodeName": "node-1"}). For a custom resource, pass its `group`, `version` and `plural` as well as `kind` (e.g. traefik.io / v1alpha1 / ingressroutes for IngressRoute), as getObject takes them. Pass `fields` (kubectl-style JSONPath such as .status.allocatable or .spec.taints) to get those paths for every item in one call, keyed by path in each row's `fields`, with null where an item has none. Prefer this over one getObject call per item when a summary tool lacks a field you need. |
 | `k8s.listResourceQuotas` | low | list ResourceQuotas in a namespace of a connected kube context |
 | `k8s.listRoleBindings` | low | list RoleBindings in a namespace of a connected kube context |
 | `k8s.listRoles` | low | list Roles in a namespace of a connected kube context |
@@ -57,11 +59,12 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.listStatefulSets` | low | list StatefulSets in a namespace of a connected kube context |
 | `k8s.listStorageClasses` | low | list StorageClasses of a connected kube context (cluster-scoped) |
 | `k8s.listWorkloadImages` | low | List regular and init-container images from a fixed workload kind |
+| `k8s.nodeCapacityOverview` | low | cluster-wide node capacity overview: reports allocatable, requested, and remaining CPU (millicores) and Memory (MiB), usage percentages, and pod / VM counts (including individual VM resource allocations) for nodes. Fast single-call alternative to listing all pods per node for capacity planning and VM/workload migration. Pass optional `node` to filter to a specific node. |
 | `k8s.nodeInspect` | low | comprehensive inspection of a node allocatable, requests, GPU, taints, conditions, and pods |
 | `k8s.nodeMetrics` | low | node CPU/memory usage (requires metrics-server) |
 | `k8s.openApiSchema` | low | fetch the OpenAPI schema for a resource kind (for field autocomplete) |
 | `k8s.podCount` | low | running vs total pod counts for a cluster, counted without listing pod bodies |
-| `k8s.podLogs` | low | fetch logs for a pod in a connected kube context: the last 200 lines by default (tail_lines to change), or set all_lines to get everything the runtime still retains (can be large) |
+| `k8s.podLogs` | low | fetch logs for a pod in a connected kube context: the last 200 lines by default (tail_lines to change), or set all_lines to get everything the runtime still retains (can be large). For a log bigger than one answer, use page mode — any of max_bytes, cursor, grep, wait_seconds, since_time, selector or workload: each answer fits under 50,000 bytes and carries next_cursor to read on, search or follow; a selector or workload reads up to 20 pods merged in time order |
 | `k8s.podMetrics` | low | pod CPU/memory usage (requires metrics-server) |
 | `k8s.podOverview` | low | pod totals, per-node counts and the pods that are not running, without listing pod bodies |
 | `k8s.podsForPvc` | low | list pods in a namespace that mount a given PersistentVolumeClaim |
@@ -71,26 +74,31 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.prometheusDiscover` | low | find a Prometheus-compatible query API running in the cluster |
 | `k8s.prometheusQuery` | low | run a PromQL instant query against an in-cluster Prometheus |
 | `k8s.queryPodEndpoint` | low | Query an HTTP endpoint (such as /metrics, /healthz, or custom app endpoints) inside any running pod via an on-demand API port-forward tunnel. Automatically resolves pod by selector or name, auto-detects metric/service ports, and supports line filtering. |
+| `k8s.rbacSubjects` | low | list every ServiceAccount, and every User and Group that an RBAC binding names |
+| `k8s.resourceTree` | low | fetch relationship lineage tree (ancestors via ownerReferences and dependents) for any resource |
 | `k8s.serviceHealthProbe` | low | evaluates service port mapping, targetPort alignment with containerPorts, and EndpointSlice readiness |
+| `k8s.subjectAccess` | low | show what RBAC grants a ServiceAccount, User or Group across the cluster, and which bindings grant it |
 | `k8s.synthesizeClusterKubeconfig` | low | synthesize a one-context kubeconfig from Add-cluster form fields |
 | `k8s.testClusterConnection` | low | probe a kubeconfig context's server reachability (no exec plugins run) |
 | `k8s.topologyGraph` | low | graph the ingresses, services, workloads and dependencies of one or more namespaces |
 | `k8s.validateManifest` | low | validate a resource manifest against the API server (dry-run, strict) |
+| `k8s.whoCan` | low | list the ServiceAccounts, Users and Groups that RBAC allows a verb on a resource, and which bindings allow it |
 | `k8s.whyNotReady` | low | assembles structured root-cause evidence for unready or crashing pods (container states, exit codes, failing probes, warning events, and capped log tail) |
 | `k8s.whyPending` | low | diagnoses why a pod is stuck pending by evaluating scheduler node rejection counts, pod resource requests, unbound PVCs, and scheduling events |
 
-### Kubernetes — sensitive read (6)
+### Kubernetes — sensitive read (7)
 
 | Tool | Impact | Summary |
 | --- | --- | --- |
-| `k8s.getSecret` | medium | read a Secret's values (sensitive; returns base64-encoded data) |
+| `k8s.diffSecret` | medium | diff one Secret's draft against the cluster via server dry-run apply, values included (sensitive) |
+| `k8s.getSecret` | medium | read a Secret's values, annotations and manifest (sensitive; data is base64-encoded) |
 | `k8s.nodeJournalLogs` | medium | retrieve journalctl logs for a service on a node via SSH |
 | `k8s.nodeRuntimeDiagnostics` | medium | run non-invasive host diagnostics (containers, dmesg, disk, memory, process) on a node via SSH |
 | `k8s.nodeServiceStatus` | medium | check the status of a systemd service (e.g. rke2-server, kubelet) on a node via SSH |
 | `k8s.podConnections` | medium | read the established TCP connections of pods, from their own /proc/net/tcp |
 | `k8s.topologyProbe` | medium | the topology graph, plus each pod's open connections read over pods/exec (one exec per pod) |
 
-### Kubernetes — needs confirmation (14)
+### Kubernetes — needs confirmation (15)
 
 | Tool | Impact | Summary |
 | --- | --- | --- |
@@ -104,6 +112,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.requestRolloutRestart` | high | Request a rolling restart of the reviewed built-in workload; requires confirmation |
 | `k8s.rolloutRestart` | medium | trigger a rolling restart of a workload |
 | `k8s.rolloutUndo` | medium | roll a Deployment back to an earlier revision (kubectl rollout undo --to-revision) |
+| `k8s.runKubeBench` | high | run the CIS Kubernetes Benchmark (kube-bench) on a node as a one-off Job, wait for it, and return the failed and manual-review checks with their remediation |
 | `k8s.scale` | medium | set the replica count of a workload (Deployment/StatefulSet/ReplicaSet) |
 | `k8s.setFields` | medium | Set fixed spec fields on the reviewed resource, as an app's action declares them; requires confirmation |
 | `k8s.setStatusCondition` | medium | Write one status condition on the reviewed resource through the status subresource, as an app's action declares it; requires confirmation |
@@ -117,7 +126,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `k8s.debugPod` | high | attach an ephemeral debug container to a running pod and return its name; exec into that container for a debugger shell (destructive) |
 | `k8s.deleteContext` | high | delete a context and its associated cluster and user from its kubeconfig source |
 | `k8s.deletePod` | high | delete a pod in a connected kube context (destructive) |
-| `k8s.deleteResource` | high | delete any supported resource by kind/namespace/name (destructive) |
+| `k8s.deleteResource` | high | delete any supported resource by kind/namespace/name (destructive); a custom resource also takes its group, version and plural |
 | `k8s.drainNode` | high | cordon a node and evict its evictable pods (destructive) |
 | `k8s.evictPod` | high | evict a pod via the eviction API (respects PodDisruptionBudgets) |
 | `k8s.nodeServiceRestart` | high | restart a system service (e.g. rke2-server, kubelet) on a node via SSH (confirm-gated) |
@@ -167,7 +176,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `toolbox.removePlugin` | medium | remove an installed krew plugin |
 | `toolbox.upgradePlugin` | medium | upgrade an installed krew plugin |
 
-### Server — read-only (19)
+### Server — read-only (20)
 
 | Tool | Impact | Summary |
 | --- | --- | --- |
@@ -190,6 +199,7 @@ Everything this server exposes over MCP, generated from the live registry so it 
 | `github.rolloutCause` | low | why an Argo sync rolled out: the github.com commits between the previous and the synced revision that touched the app's path, and the pull requests they came from |
 | `ping` | low | health check; echoes the input back as { pong: <input> } |
 | `settings.get` | low | read durable desktop settings; omit key to return the complete map |
+| `skills.get` | low | retrieve an SRE playbook or diagnostic skill by name (e.g. crashloop-triage, pending-pod, oomkilled, node-pressure, service-no-endpoints, rollout-stuck, cluster-summary, argo-triage) |
 
 ### Server — needs confirmation (5)
 
@@ -224,9 +234,10 @@ A tool's schema and its gate are the host's, never the app's. A reader takes `co
 | declared action | `k8s.requestRolloutRestart` | needs confirmation | high |
 | declared action | `k8s.requestCordonNode` | needs confirmation | medium |
 | sidecar operation, of an app that declares no action | its app's readers, through the broker | read-only | low |
+| sidecar operation, of an app that declares no action and binds `k8s.connectPod` | its app's readers, through the broker, and tunnels to the pods it is scoped to | needs confirmation | high |
 | sidecar operation, of an app that declares actions | its app's readers and declared actions, through the broker | needs confirmation | at least medium, and at least its highest action's |
 
-An executable app's sidecar reaches the host only through the broker ([#573](https://github.com/srelens/srelens/issues/573)): what its app's readers read, and its app's declared actions. So an operation of an app that declares none is not gated: it can change nothing outside its sandbox. One of an app that declares actions is gated as the strongest of them, and each write the sidecar then asks for is put to a person again, naming the app; where nobody can be asked, headless, it is refused. Either way an operation's arguments are the app's own vocabulary, so the audit log redacts them whole.
+An executable app's sidecar reaches the host only through the broker ([#573](https://github.com/srelens/srelens/issues/573)): what its app's readers read, and its app's declared actions. So an operation of an app that declares none is not gated, and it changes nothing outside its sandbox unless the app binds `k8s.connectPod`: a sidecar that connects to a pod can send it anything, so the app's operations are not read-only, are high impact, and an agent's call to one is confirmed per call; where nobody can be asked, headless, it is refused unless the process was started with `--mcp-allow-destructive` and the call says `_confirm`. The app's own pages run them without a prompt, on the grant given at install, and what the sidecar sends is never confirmed byte by byte. One of an app that declares actions, and binds it too, is never below high. One of an app that declares actions is gated as the strongest of them, and each write the sidecar then asks for is put to a person again, naming the app; where nobody can be asked, headless, it is refused. Either way an operation's arguments are the app's own vocabulary, so the audit log redacts them whole.
 
 ## Prompts
 

@@ -1,4 +1,3 @@
-import { ClassicAppPage } from "./components/Extensions";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -7,6 +6,7 @@ import { ResourceTabs, type TabDescriptor } from "./components/ResourceTabs";
 import { Sidebar } from "./components/Sidebar";
 import { ResourceBrowser } from "./components/ResourceBrowser";
 import { K8S_KIND, RESOURCE_LABELS, type ResourceKind } from "@srelens/core";
+import { assistantAllowedFor, readAssistantSetting } from "@srelens/core";
 import { CustomResourceBrowser } from "./components/CustomResourceBrowser";
 import { ClusterOverview } from "./components/ClusterOverview";
 import { PortForwardsView } from "./components/PortForwardsView";
@@ -26,7 +26,7 @@ import { Toaster } from "./components/ui/sonner";
 import { Dock, type DockSession, type DockKind } from "./components/Dock";
 import { StatusBar } from "./components/StatusBar";
 import { LandingPage } from "./components/LandingPage";
-import { ClassicDeprecationBanner } from "./components/ClassicDeprecationBanner";
+import { ClassicAppsNotice, ClassicDeprecationBanner } from "./components/ClassicDeprecationBanner";
 import { getInitialTheme, applyTheme, type Theme, type ThemeMode, type ThemeName } from "./ui";
 import { listCrds, type CrdRef } from "@srelens/core";
 import { targetNamespace, type ResourceTarget } from "@srelens/core";
@@ -746,6 +746,16 @@ export function App() {
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const activeCluster = activeTab?.cluster ?? null;
+  // Switching design reloads the window, and session restore leaves out create
+  // and edit tabs, so every switch asks first while these are open.
+  const unsavedDrafts = tabs.filter(
+    (tab) =>
+      tab.create?.draft !== undefined ||
+      (tab.edit?.draft !== undefined && tab.edit.draft !== tab.edit.loaded),
+  ).length;
+  // #968: read each render — the switches live in the new design, and switching design reloads.
+  const assistant = readAssistantSetting();
+  const assistantHere = assistantAllowedFor(assistant, contexts ?? [], activeCluster);
   // Sort, search text and filtered column belong to the ACTIVE tab (#254).
   // Previously sort/filter lived in the unmounted-on-switch view components
   // and the search box was one App-level value shared by every tab, so the
@@ -796,14 +806,6 @@ export function App() {
     setActiveTabId(id);
   }
 
-  function openAppPage(cluster:string, appId:string, page:string, namespace="", resourceName?:string) {
-    const existing=tabs.find(t=>t.cluster===cluster && t.app?.id===appId && t.app.page===page && (t.namespace??"")===namespace && t.app.resourceName===resourceName);
-    if(existing){setActiveTabId(existing.id);return;}
-    const id=tabIdRef.current++;
-    setTabs(ts=>[...ts,{id,cluster,clusterId:stableIdOf(cluster),kind:"overview",namespace,app:{id:appId,page,resourceName}}]);
-    setActiveTabId(id);
-  }
-
   /** Open the single workspace-level Settings tab, optionally at a section. */
   function openSettings(section?: SettingsSection) {
     if (section) {
@@ -847,6 +849,8 @@ export function App() {
     // agent list and Send permanently disabled — don't open it there. This also
     // backstops the command-palette and search paths that funnel here.
     if (!isTauri()) return;
+    // #968: switched off in the new design's Settings, the classic design offers none either.
+    if (!readAssistantSetting().enabled) return;
     const existing = tabs.find((t) => t.kind === "assistant" && !t.cluster);
     if (existing) {
       setActiveTabId(existing.id);
@@ -1141,7 +1145,7 @@ export function App() {
         onToggleTheme={toggleThemeMode}
         onOpenSettings={openSettings}
         onOpenToolbox={openToolbox}
-        onOpenAssistant={isTauri() ? openAssistant : undefined}
+        onOpenAssistant={isTauri() && assistant.enabled ? openAssistant : undefined}
         contextProfiles={contextProfiles}
         kubeconfigFiles={kubeconfigFiles}
         contextOrder={contextOrder}
@@ -1155,7 +1159,6 @@ export function App() {
           activeCrd={activeCrd}
           onSelect={(c, k) => openView(c, k)}
           onSelectCrd={(c, crd) => openCrdView(c, crd)}
-          onOpenApp={openAppPage}
           contextProfiles={contextProfiles}
           contextKey={contextKeyOf}
           width={sidebarWidth}
@@ -1163,15 +1166,7 @@ export function App() {
         />
       )}
       <div className="fl-main">
-        <ClassicDeprecationBanner
-          unsavedDrafts={
-            tabs.filter(
-              (tab) =>
-                tab.create?.draft !== undefined ||
-                (tab.edit?.draft !== undefined && tab.edit.draft !== tab.edit.loaded),
-            ).length
-          }
-        />
+        <ClassicDeprecationBanner unsavedDrafts={unsavedDrafts} />
         {tabs.length > 0 ? (
           <>
             <ResourceTabs
@@ -1186,7 +1181,7 @@ export function App() {
             {activeTab && (
               <>
                 <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-                  {activeTab.app && activeCluster ? <ClassicAppPage key={activeTab.id} context={activeCluster} id={activeTab.app.id} page={activeTab.app.page} namespace={activeTab.namespace} onNamespace={namespace=>setTabs(ts=>ts.map(t=>t.id===activeTab.id?{...t,namespace}:t))} resourceName={activeTab.app.resourceName} onOpenResource={(name,namespace)=>openAppPage(activeCluster,activeTab.app!.id,activeTab.app!.page,namespace,name)} onPage={(page,namespace)=>openAppPage(activeCluster,activeTab.app!.id,page,namespace)}/> : activeKind === "settings" ? (
+                  {activeTab.app ? <ClassicAppsNotice unsavedDrafts={unsavedDrafts} /> : activeKind === "settings" ? (
                     <SettingsView
                       key={`${activeTab.id}:${settingsSectionNonce}`}
                       initialSection={settingsInitialSection}
@@ -1206,17 +1201,22 @@ export function App() {
                       contexts={contexts}
                       contextsError={contextsError}
                       onDeleteContext={handleDeleteContext}
+                      unsavedDrafts={unsavedDrafts}
                     />
                   ) : activeKind === "toolbox" ? (
                     <ToolboxView key={activeTab.id} initialContext={toolboxContext} />
                   ) : activeKind === "assistant" ? (
-                    <div className="min-h-0 flex-1 overflow-hidden">
-                      <AssistantTab
-                        cluster={activeCluster}
-                        namespace={activeTab.namespace}
-                        availableContexts={contexts?.map((c) => c.name) ?? []}
-                      />
-                    </div>
+                    assistantHere ? (
+                      <div className="min-h-0 flex-1 overflow-hidden">
+                        <AssistantTab
+                          cluster={activeCluster}
+                          namespace={activeTab.namespace}
+                          availableContexts={contexts?.map((c) => c.name) ?? []}
+                        />
+                      </div>
+                    ) : (
+                      <p className="p-4 text-sm text-muted-foreground">AI Assistant is off</p>
+                    )
                   ) : activeTab.crd && activeCluster ? (
                     <CustomResourceBrowser
                       key={activeTab.id}
@@ -1279,6 +1279,7 @@ export function App() {
                     <ResourceBrowser
                       key={`${activeTab.id}:${viewReloadNonce}`}
                       context={activeCluster}
+                      assistantAllowed={assistantHere}
                       kind={activeKind}
                       query={query}
                       onQueryChange={(q) => updateActiveView({ query: q })}

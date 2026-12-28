@@ -34,6 +34,13 @@ export interface PodOverview {
    * a whole one is the failure the cap would otherwise introduce.
    */
   truncated: boolean;
+  /**
+   * How often each pod that is running and fully ready has restarted: one entry
+   * per pod that has restarted at all, none for a pod already in
+   * {@link unsettled}. Counts and no names, because they come off the printed
+   * table; how many are too many is the reader's to say.
+   */
+  readyRestarts: number[];
 }
 
 export interface PodOverviewOutcome {

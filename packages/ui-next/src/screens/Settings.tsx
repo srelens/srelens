@@ -5,10 +5,13 @@ import { useTabScope } from "../lib/tabScope";
 import { openTab } from "../lib/tabsStore";
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { isTauri } from "@srelens/core";
-import { Screen } from "@srelens/ui-kit";
+import { Panel, Screen, Switch } from "@srelens/ui-kit";
+import { FailureAlert } from "../lib/errorCopy";
+import { getAssistantSaveError, setAssistantEnabled, useAssistant } from "../lib/assistant";
 import type { RoutedScreenProps } from "../lib/routes";
 import { ApplicationLogsPane, KubernetesPane, WorkspacePane } from "./settings/PreferencePanes";
 import { SkillsPane } from "./settings/SkillsPane";
+import { CollectionsPane } from "./settings/CollectionsPane";
 import { UpdatesPane } from "./settings/UpdatesPane";
 import { AgentAccess } from "./settings/AgentAccess";
 import { AgentPane } from "./settings/AgentPane";
@@ -24,7 +27,7 @@ import { AccessibilityPane, ClustersPane, DeepLinksPane, ShortcutsPane } from ".
 /** §23's rail width for this screen, and this screen's alone (§A.1's table). */
 const NAV_WIDTH = 196;
 
-type SectionId = "extensions" | "agent" | "skills" | "security" | "backup" | "appearance" | "accessibility" | "shortcuts" | "deeplinks" | "workspace" | "workspaces" | "kubernetes" | "logs" | "updates" | "clusters";
+type SectionId = "extensions" | "collections" | "agent" | "skills" | "security" | "backup" | "appearance" | "accessibility" | "shortcuts" | "deeplinks" | "workspace" | "workspaces" | "kubernetes" | "logs" | "updates" | "clusters";
 
 /**
  * §23's nav, in §23's order.
@@ -59,7 +62,7 @@ type SectionId = "extensions" | "agent" | "skills" | "security" | "backup" | "ap
  * machine's disk, neither of which a browser has. There is nothing left over
  * to draw, so the entry is not drawn.
  *
- * **`Agent & MCP` keeps its entry on the web, and loses two of its four
+ * **`AI Assistant` (once `Agent & MCP`) keeps its entry on the web, and loses two of its four
  * panes.** It is the section this screen OPENS ON, and `McpServer` and
  * `AuditPane` were mounted there unconditionally — but `getMcpToken()`,
  * `mcpHttpStatus()` and `auditTail()` are direct `invoke`s from
@@ -89,7 +92,9 @@ type SectionId = "extensions" | "agent" | "skills" | "security" | "backup" | "ap
  * web as they are on the desktop.
  */
 const SECTIONS: ReadonlyArray<{ id: SectionId; label: string; desktopOnly?: true }> = [
-  { id: "agent", label: "Agent & MCP" },
+  // The AI Assistant's switch and everything it runs on (#968). The id is older
+  // than the label and stays, so openSettings("agent") still lands here.
+  { id: "agent", label: "AI Assistant" },
   // Desktop-only: the skill store is a set of files on this machine, read
   // through commands the web server does not have.
   { id: "skills", label: "Skills", desktopOnly: true },
@@ -105,10 +110,15 @@ const SECTIONS: ReadonlyArray<{ id: SectionId; label: string; desktopOnly?: true
   { id: "logs", label: "Application logs" },
   { id: "updates", label: "Updates", desktopOnly: true },
   { id: "workspaces", label: "Workspaces" },
+  // Saved namespace groups every namespace picker offers (#881).
+  { id: "collections", label: "Collections" },
   { id: "clusters", label: "Clusters" },
   // Not desktop-only: the web server keeps each user's own apps (#515).
   { id: "extensions", label: "Apps" },
 ];
+
+/** Panes made of ruled bands, opened by a PaneIntro: they run to the column's edges. The rest are cards on an inset. */
+const UNPADDED = new Set<SectionId>(["extensions", "updates", "clusters", "agent", "skills", "collections", "workspaces"]);
 
 /**
  * Nothing of its own. The four fields every routed screen is handed —
@@ -126,6 +136,8 @@ export type SettingsProps = RoutedScreenProps;
 export function Settings({ ported, onSwitchToClassic, onLocked }: SettingsProps) {
   const desktop = isTauri();
   const contexts = useContexts();
+  const assistant = useAssistant();
+  const saveError = getAssistantSaveError();
   const visible = SECTIONS.filter((s) => !s.desktopOnly || desktop);
 
   const [updatesOpened, setUpdatesOpened] = useState(false);
@@ -215,6 +227,26 @@ export function Settings({ ported, onSwitchToClassic, onLocked }: SettingsProps)
         // `isTauri` and no backend command at all.
         return (
           <div className="settings-agent flex flex-col">
+            {/* #968: first, the switch. Off keeps every pane below with its
+                values, so switching back on finds them as they were. */}
+            <Panel title="Availability">
+              <Switch
+                label="AI Assistant"
+                hint="Hides the assistant everywhere and makes srelens's MCP server refuse every tool call."
+                on={assistant.enabled}
+                onChange={setAssistantEnabled}
+              />
+              {!assistant.enabled && (
+                <p className="mt-3 text-[0.75rem] leading-relaxed text-muted">
+                  Turned off. These settings are kept for when it is switched back on.
+                </p>
+              )}
+              {/* The switch shows what the file holds; when a change did not
+                  reach it, say so rather than let the switch flip back silently. */}
+              {saveError !== null && (
+                <FailureAlert tone="sev" className="mt-3" title="Could not save the AI Assistant setting" error={saveError} domain="local" />
+              )}
+            </Panel>
             <AgentAccess />
             {desktop ? (
               <>
@@ -241,6 +273,8 @@ export function Settings({ ported, onSwitchToClassic, onLocked }: SettingsProps)
         );
       case "skills":
         return <SkillsPane />;
+      case "collections":
+        return <CollectionsPane />;
       case "security":
         return <SecurityPane onLocked={onLocked} />;
       case "backup":
@@ -353,7 +387,7 @@ export function Settings({ ported, onSwitchToClassic, onLocked }: SettingsProps)
           // The one Tab stop into the pane's own content, so a reader arrowing
           // to a section can Tab straight into it.
           tabIndex={0}
-          className={`scroll min-h-0 min-w-0 flex-1${active === "extensions" || active === "updates" || active === "clusters" || active === "agent" ? "" : " p-3"}`}
+          className={`scroll min-h-0 min-w-0 flex-1${UNPADDED.has(active) ? "" : " p-3"}`}
         >
           {pane(active)}
           {desktop && updatesOpened && (

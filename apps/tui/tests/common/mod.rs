@@ -16,6 +16,7 @@ use ratatui::buffer::Buffer;
 use ratatui::{Frame, Terminal};
 use srectl::app::App;
 use srectl::event::AppEvent;
+use srelens_kube::toolbox::SearchPaths;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 /// An `App` with no kubeconfig, no cluster, and the given context/namespace,
@@ -23,7 +24,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 /// app emitted.
 pub async fn app_with(context: &str, namespace: &str) -> (App, UnboundedReceiver<AppEvent>) {
     let (tx, rx) = unbounded_channel();
-    let app = theme::new_app(
+    let mut app = theme::new_app(
         Some(context.to_string()),
         Some(namespace.to_string()),
         false,
@@ -33,12 +34,32 @@ pub async fn app_with(context: &str, namespace: &str) -> (App, UnboundedReceiver
     )
     .await
     .expect("App::new never needs a cluster");
+    // No agent CLI installed on the machine running the tests is ever found
+    // (or run); a test that wants one puts it in a directory of its own.
+    app.agent_search = no_agents();
     (app, rx)
 }
 
 /// `app_with("test-cluster", "default")`.
 pub async fn app() -> (App, UnboundedReceiver<AppEvent>) {
     app_with("test-cluster", "default").await
+}
+
+/// Agent search paths holding only `dir`, so a test finds exactly the agent
+/// CLIs it put there and never one installed on the machine running it.
+pub fn agents_only_in(dir: &std::path::Path) -> SearchPaths {
+    SearchPaths {
+        app_path: dir.to_string_lossy().into_owned(),
+        system_path: String::new(),
+    }
+}
+
+/// Agent search paths that find no agent at all.
+pub fn no_agents() -> SearchPaths {
+    SearchPaths {
+        app_path: String::new(),
+        system_path: String::new(),
+    }
 }
 
 /// A plain key press.
@@ -61,11 +82,42 @@ pub fn shift(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::SHIFT)
 }
 
+/// Send a single key event through `App::handle_key_event`.
+pub async fn press(app: &mut App, k: KeyEvent) {
+    app.handle_key_event(k).await;
+}
+
 /// Type a string one character at a time through `App::handle_key_event`.
 pub async fn type_str(app: &mut App, s: &str) {
     for c in s.chars() {
         app.handle_key_event(ch(c)).await;
     }
+}
+
+/// A kubeconfig context named `name`, for tests that need more than one.
+pub fn context_named(name: &str) -> srelens_kube::contexts::ContextDto {
+    srelens_kube::contexts::ContextDto {
+        name: name.to_string(),
+        stable_id: format!("file/{name}"),
+        key: format!("file/{name}"),
+        pinned_id: None,
+        cluster: format!("c-{name}"),
+        server: format!("https://{name}.example.invalid"),
+        namespace: String::new(),
+        is_current: false,
+        is_local: false,
+        provider: None,
+        distribution: None,
+        source_file: "cluster-config.yaml".to_string(),
+        auth_kind: "token".to_string(),
+    }
+}
+
+/// Type `:command` into the command bar and press Enter, as a person does.
+pub async fn run_command(app: &mut App, command: &str) {
+    app.handle_key_event(ch(':')).await;
+    type_str(app, command).await;
+    app.handle_key_event(key(KeyCode::Enter)).await;
 }
 
 /// A left-button mouse event of the given kind at a cell.

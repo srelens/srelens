@@ -17,7 +17,7 @@ export type AgentEvent =
 /** Agent kinds: the three vendor CLIs plus srelens's own native in-process
  * agent (`srelens`), which talks directly to a provider API with the user's
  * key and needs no installed binary. */
-export type AgentKind = "claude" | "codex" | "cursor" | "srelens";
+export type AgentKind = "claude" | "codex" | "cursor" | "copilot" | "srelens";
 
 export interface AgentInfo {
   kind: AgentKind;
@@ -27,7 +27,7 @@ export interface AgentInfo {
   version: string | null;
   installUrl: string;
   /** Installed but not yet selectable — currently always `false` for every
-   * kind (Claude, Codex, and Cursor are all boxed to srelens's MCP tools and
+   * kind (Claude, Codex, Cursor and Copilot are all boxed to srelens's MCP tools and
    * shipped); kept so a future agent whose sandbox story isn't solved yet has
    * a place to gate from without a UI/wire-format change. */
   gated: boolean;
@@ -92,7 +92,7 @@ export function startChat(): Promise<string> {
  * first streamed event can't race the listener (the logs pattern).
  *
  * `agentKind` selects which CLI + MCP wiring `chat_send` uses — "claude",
- * "codex", or "cursor", all accepted server-side. Defaults to `"claude"` so
+ * "codex", "cursor", or "copilot", all accepted server-side. Defaults to `"claude"` so
  * an existing caller that hasn't been updated to pass an
  * agent's kind (e.g. `SkillsPanel`'s one-shot generation turn) keeps its prior
  * behavior rather than failing to compile or silently misrouting.
@@ -108,10 +108,16 @@ export function startChat(): Promise<string> {
  * follow-up turns keep their context. Resolves to what the caller should now
  * store as the conversation's id: the id captured from this turn's stream, the
  * echoed `resume` when the turn was cancelled or ran clean without yielding
- * one, or `null` — meaning CLEAR — for agents with no id (native srelens
- * agent, Codex) and for a crashed resume (the CLI lost the session; retrying
- * the same id would fail forever). A REJECTION, by contrast, says nothing
+ * one, or `null` — meaning CLEAR — for a crashed resume (the CLI lost the
+ * session; retrying the same id would fail forever). The native srelens
+ * agent's id names the history it keeps, so dropping it on an agent switch
+ * starts that agent afresh too. A REJECTION, by contrast, says nothing
  * about the stored id — keep it.
+ *
+ * `conversation` is the id the conversation is saved under (`saveSession`).
+ * Cursor keeps its chat and the srelens agent its history under it, so a
+ * reopened conversation, which gets a new `session`, still resumes (#952,
+ * #215). Callers with nothing saved omit it.
  */
 export async function sendChat(
   session: string,
@@ -122,13 +128,23 @@ export async function sendChat(
   agentKind: string = "claude",
   turn: number = 0,
   resume: string | null = null,
+  conversation: string | null = null,
 ): Promise<string | null> {
   const unsub = await subscribe(`chat://${session}`, (payload: unknown) => {
     const e = parseAgentEvent(payload);
     if (e) onEvent(e);
   });
   try {
-    return await invokeCommand("chat_send", { session, prompt, images: images ?? [], agentPath, agentKind, turn, resume });
+    return await invokeCommand("chat_send", {
+      session,
+      prompt,
+      images: images ?? [],
+      agentPath,
+      agentKind,
+      turn,
+      resume,
+      conversation,
+    });
   } finally {
     unsub();
   }

@@ -38,6 +38,12 @@ pub struct Session {
     /// session files written before this field existed.
     #[serde(default)]
     pub agent_kind: Option<String>,
+    /// Every Copilot session the conversation has been held in (#1125), kept
+    /// by `save_session` across agent switches and fresh sessions, which save
+    /// over `cli_session_id`: deleting the chat removes them all. The
+    /// frontend never sends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copilot_sessions: Vec<String>,
     /// How many tool calls the conversation made, written by the frontend at
     /// save time (#386). Absent for sessions saved before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,7 +87,7 @@ fn index_path(dir: &Path) -> PathBuf {
 /// can never resolve outside the sessions directory via `/`, `\`, or an
 /// absolute path — the same guard `assistant_skills::validate_name` gives
 /// skill names. Real ids are `startChat`-minted uuids, which pass.
-fn validate_id(id: &str) -> Result<(), String> {
+pub(crate) fn validate_id(id: &str) -> Result<(), String> {
     let ok = !id.is_empty()
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if ok {
@@ -165,10 +171,19 @@ pub(crate) fn write_private(path: &Path, contents: &str) -> std::io::Result<()> 
 fn write_session_atomic(dir: &Path, session: &Session) -> Result<(), String> {
     let path = session_path(dir, &session.id)?;
     fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!("{}.json.tmp", session.id));
     let raw = serde_json::to_string_pretty(session).map_err(|e| e.to_string())?;
-    write_private(&tmp, &raw).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("could not finalize {}: {e}", path.display()))
+    write_private_atomic(&path, &raw).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// `write_private` to `<path>.tmp`, then rename it onto `path`, so the file is
+/// replaced in one step: a reader, or a crash, finds the old contents or the
+/// new, never a truncated file. Shared with the srelens agent's history.
+pub(crate) fn write_private_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    write_private(&tmp, contents)?;
+    fs::rename(&tmp, path)
 }
 
 /// Read one session's full file back off disk. A missing file (unknown id)
@@ -179,18 +194,93 @@ fn read_session(dir: &Path, id: &str) -> Result<Session, String> {
     serde_json::from_str(&raw).map_err(|e| format!("corrupt session {}: {e}", path.display()))
 }
 
-/// Remove a session's file and its `index.json` entry. Removing an id that
-/// has no file is not an error — deleting is idempotent.
-fn delete_session(dir: &Path, id: &str) -> Result<(), String> {
+/// The Copilot sessions a saved chat was held in: what `chat_history_delete`
+/// removes from Copilot's own store with the chat.
+fn copilot_sessions_of(dir: &Path, id: &str) -> Vec<String> {
+    read_session(dir, id).map(|session| held_copilot_sessions(&session)).unwrap_or_default()
+}
+
+/// The Copilot sessions the saved file of chat `id` names, for a save to keep.
+/// Only a missing file names none: one that cannot be read fails the save
+/// rather than lose them. A corrupt one names none it can give.
+fn saved_copilot_sessions(dir: &Path, id: &str) -> Result<Vec<String>, String> {
     let path = session_path(dir, id)?;
-    if let Err(e) = fs::remove_file(&path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(format!("could not delete {}: {e}", path.display()));
+    match fs::read_to_string(&path) {
+        Ok(raw) => Ok(serde_json::from_str(&raw).map(|session| held_copilot_sessions(&session)).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
+/// `session.copilot_sessions`, plus the one it is held in now if Copilot is
+/// its agent.
+fn held_copilot_sessions(session: &Session) -> Vec<String> {
+    let mut held = session.copilot_sessions.clone();
+    if session.agent_kind.as_deref() == Some("copilot") {
+        held.extend(session.cli_session_id.clone().filter(|id| !held.contains(id)));
+    }
+    held
+}
+
+/// Remove `session` from Copilot's store under `home`, unless a turn is
+/// running in `chat` (another window's): that turn keeps its session, as it
+/// keeps its Cursor chat. If it saves the chat back, deleting that removes
+/// the session; if not, the session stays in Copilot's store. A failure is
+/// logged, not returned: the chat itself is already deleted.
+fn remove_idle_copilot_session(in_use: &crate::assistant::CursorChatsInUse, home: &Path, chat: &str, session: &str) {
+    // Held while removing, so no turn starts in a session half-deleted.
+    let Some(_claim) = in_use.claim(chat) else {
+        log::warn!("kept the Copilot session of chat {chat} for the turn running in it");
+        return;
+    };
+    if let Err(e) = srelens_agent::remove_copilot_session(home, session) {
+        log::warn!("chat {chat}: {e}");
+    }
+}
+
+/// Whether a session with this id is saved — what keeps its Cursor chat
+/// across a restart (`assistant::sweep_cursor_state`).
+pub(crate) fn is_saved(dir: &Path, id: &str) -> bool {
+    session_path(dir, id).is_ok_and(|path| path.exists())
+}
+
+/// Remove a session's file, its `index.json` entry, the srelens agent's
+/// history kept for it under `native_chats` (#215), and the Cursor chat kept
+/// for it under `cursor_chats` (#952) — each agent's own store of the
+/// conversation, tool results included, lasts exactly as long as the saved
+/// chat. Removing an id that has no file is not an error — deleting is
+/// idempotent.
+///
+/// Except while another window has a turn running in that chat: its Cursor
+/// files stay with the turn, and the launch sweep removes them (and any
+/// history that turn writes back) once no saved session holds them.
+fn delete_session(
+    dir: &Path,
+    cursor_chats: &Path,
+    native_chats: &Path,
+    in_use: &crate::assistant::CursorChatsInUse,
+    id: &str,
+) -> Result<(), String> {
+    let path = session_path(dir, id)?;
+    // Before anything goes: `.` and `..` pass `validate_id`.
+    let cursor_chat = crate::assistant::cursor_chat_dir(cursor_chats, id)?;
+    for file in [path, crate::llm_agent::native_chat_path(native_chats, id)] {
+        if let Err(e) = fs::remove_file(&file) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("could not delete {}: {e}", file.display()));
+            }
         }
     }
     let mut metas = read_index(dir)?;
     metas.retain(|m| m.id != id);
-    write_index(dir, &metas)
+    write_index(dir, &metas)?;
+    // Held while removing, so no turn starts in the chat half-deleted.
+    let Some(_claim) = in_use.claim(id) else {
+        log::warn!("kept {} for the turn running in it", cursor_chat.display());
+        return Ok(());
+    };
+    crate::assistant::remove_cursor_chats(&cursor_chat)
+        .map_err(|e| format!("could not delete {}: {e}", cursor_chat.display()))
 }
 
 /// Metas sorted newest-first by `updated_at`, for the session picker.
@@ -205,6 +295,14 @@ fn list_sessions(dir: &Path) -> Result<Vec<SessionMeta>, String> {
 /// lags a session file that's already safely on disk, rather than pointing
 /// at an id with no backing file.
 fn save_session(dir: &Path, session: &Session) -> Result<(), String> {
+    // The Copilot sessions saved before, which this save may name no longer.
+    let mut held = saved_copilot_sessions(dir, &session.id)?;
+    for id in held_copilot_sessions(session) {
+        if !held.contains(&id) {
+            held.push(id);
+        }
+    }
+    let session = &Session { copilot_sessions: held, ..session.clone() };
     write_session_atomic(dir, session)?;
     let meta = SessionMeta {
         id: session.id.clone(),
@@ -219,7 +317,7 @@ fn save_session(dir: &Path, session: &Session) -> Result<(), String> {
 
 /// Resolve `<app config dir>/assistant/sessions`, creating it if needed —
 /// the one bit of app-specific wiring the pure helpers above don't do.
-fn resolve_sessions_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn resolve_sessions_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let dir = sessions_dir(&base);
     fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
@@ -245,10 +343,30 @@ pub fn chat_history_save(app: AppHandle, session: Session) -> Result<(), String>
     save_session(&resolve_sessions_dir(&app)?, &session)
 }
 
-/// Delete a chat session's file and its index entry.
+/// Delete a chat session's file, its index entry, its Cursor chat, and the
+/// Copilot session it was held in (#1120).
 #[tauri::command]
-pub fn chat_history_delete(app: AppHandle, id: String) -> Result<(), String> {
-    delete_session(&resolve_sessions_dir(&app)?, &id)
+pub fn chat_history_delete(
+    app: AppHandle,
+    id: String,
+    chats: tauri::State<'_, crate::assistant::ChatManager>,
+) -> Result<(), String> {
+    let dir = resolve_sessions_dir(&app)?;
+    // Read before the file that names it goes.
+    let copilot_sessions = copilot_sessions_of(&dir, &id);
+    delete_session(
+        &dir,
+        &crate::assistant::cursor_state_dir(&app)?,
+        &crate::llm_agent::native_state_dir(&app)?,
+        &chats.cursor_chats,
+        &id,
+    )?;
+    if let Some(home) = srelens_agent::copilot_home() {
+        for session in copilot_sessions {
+            remove_idle_copilot_session(&chats.cursor_chats, &home, &id, &session);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -288,6 +406,7 @@ mod tests {
             skills: vec!["skill-a".to_string()],
             cli_session_id: Some("cli-123".to_string()),
             agent_kind: Some("codex".to_string()),
+            copilot_sessions: Vec::new(),
             calls: None,
             duration_ms: None,
             messages: vec![serde_json::json!({"role": "user", "text": "hi"})],
@@ -416,11 +535,153 @@ mod tests {
         save_session(&dir, &sample_session("gone", 1)).unwrap();
         save_session(&dir, &sample_session("stays", 2)).unwrap();
 
-        delete_session(&dir, "gone").unwrap();
+        delete_session(&dir, &tmp.path().join("cursor-chats"), &tmp.path().join("native-chats"), &crate::assistant::CursorChatsInUse::default(), "gone").unwrap();
 
         assert!(!session_path(&dir, "gone").unwrap().exists(), "session file should be removed");
         let remaining_ids: Vec<String> = read_index(&dir).unwrap().into_iter().map(|m| m.id).collect();
         assert_eq!(remaining_ids, vec!["stays"]);
+    }
+
+    #[test]
+    fn deleting_a_chat_deletes_the_cursor_chat_kept_for_it() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let cursor_chats = tmp.path().join("cursor-chats");
+        for id in ["gone", "stays"] {
+            save_session(&dir, &sample_session(id, 1)).unwrap();
+            fs::create_dir_all(cursor_chats.join(id).join("config")).unwrap();
+        }
+
+        delete_session(&dir, &cursor_chats, &tmp.path().join("native-chats"), &crate::assistant::CursorChatsInUse::default(), "gone").unwrap();
+
+        assert!(!cursor_chats.join("gone").exists(), "Cursor's store, tool results and all, goes with the chat (#952)");
+        assert!(cursor_chats.join("stays").exists());
+    }
+
+    /// Only a Copilot chat names a Copilot session to remove with it: another
+    /// agent's id is not one, and Codex's is a UUID too.
+    #[test]
+    fn only_a_copilot_chat_names_a_copilot_session() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let mut copilot = sample_session("mine", 1);
+        copilot.agent_kind = Some("copilot".to_string());
+        copilot.cli_session_id = Some("a4f16191-3faf-498d-88d0-f62020151070".to_string());
+        save_session(&dir, &copilot).unwrap();
+        save_session(&dir, &sample_session("codex", 1)).unwrap();
+
+        assert_eq!(copilot_sessions_of(&dir, "mine"), ["a4f16191-3faf-498d-88d0-f62020151070"]);
+        assert!(copilot_sessions_of(&dir, "codex").is_empty());
+        assert!(copilot_sessions_of(&dir, "never-saved").is_empty());
+        assert!(copilot_sessions_of(&dir, "..").is_empty());
+    }
+
+    /// #1125: a switch away from Copilot, or a fresh Copilot session, saves
+    /// over the id the chat was held in. Deleting the chat still finds it.
+    #[test]
+    fn a_chat_names_every_copilot_session_it_was_held_in() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let mut chat = sample_session("mine", 1);
+        chat.agent_kind = Some("copilot".to_string());
+        chat.cli_session_id = Some("first".to_string());
+        save_session(&dir, &chat).unwrap();
+        chat.cli_session_id = Some("second".to_string());
+        save_session(&dir, &chat).unwrap();
+        // Switched to Codex: the frontend saves the chat without either id.
+        save_session(&dir, &sample_session("mine", 2)).unwrap();
+
+        assert_eq!(copilot_sessions_of(&dir, "mine"), ["first", "second"]);
+    }
+
+    /// PR #1126 review: a save that cannot read the chat it replaces would
+    /// drop the Copilot sessions it names, so it fails instead. A chat never
+    /// saved names none, and one whose file is corrupt names none it can give.
+    #[test]
+    fn a_save_reads_the_copilot_sessions_it_replaces_or_fails() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        fs::create_dir_all(dir.join("unreadable.json")).unwrap();
+        fs::write(dir.join("corrupt.json"), "{").unwrap();
+
+        assert!(saved_copilot_sessions(&dir, "unreadable").is_err());
+        assert_eq!(saved_copilot_sessions(&dir, "never-saved"), Ok(Vec::new()));
+        assert_eq!(saved_copilot_sessions(&dir, "corrupt"), Ok(Vec::new()));
+    }
+
+    /// A turn answering in the chat from another window still needs its
+    /// Copilot session: on Unix the directory would go from under it.
+    #[test]
+    fn a_copilot_session_is_removed_with_its_chat_unless_a_turn_is_running_in_it() {
+        let tmp = TempDir::new();
+        let session = "a4f16191-3faf-498d-88d0-f62020151070";
+        let dir = tmp.path().join("session-state").join(session);
+        fs::create_dir_all(&dir).unwrap();
+        let in_use = crate::assistant::CursorChatsInUse::default();
+
+        let turn = in_use.claim("chat").unwrap();
+        remove_idle_copilot_session(&in_use, tmp.path(), "chat", session);
+        assert!(dir.exists(), "the running turn keeps its session");
+
+        drop(turn);
+        remove_idle_copilot_session(&in_use, tmp.path(), "chat", session);
+        assert!(!dir.exists());
+        assert!(in_use.claim("chat").is_some(), "the delete's own claim is released");
+    }
+
+    #[test]
+    fn deleting_a_chat_deletes_the_srelens_agent_history_kept_for_it() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let cursor_chats = tmp.path().join("cursor-chats");
+        let native_chats = tmp.path().join("native-chats");
+        fs::create_dir_all(&native_chats).unwrap();
+        for id in ["gone", "stays"] {
+            save_session(&dir, &sample_session(id, 1)).unwrap();
+            fs::write(crate::llm_agent::native_chat_path(&native_chats, id), "[]").unwrap();
+        }
+
+        delete_session(&dir, &cursor_chats, &native_chats, &crate::assistant::CursorChatsInUse::default(), "gone").unwrap();
+
+        assert!(
+            !crate::llm_agent::native_chat_path(&native_chats, "gone").exists(),
+            "the srelens agent's history, tool results and all, goes with the chat (#215)"
+        );
+        assert!(crate::llm_agent::native_chat_path(&native_chats, "stays").exists());
+    }
+
+    #[test]
+    fn deleting_a_chat_mid_turn_leaves_the_turn_its_cursor_chat() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let cursor_chats = tmp.path().join("cursor-chats");
+        save_session(&dir, &sample_session("busy", 1)).unwrap();
+        fs::create_dir_all(cursor_chats.join("busy").join("workspace")).unwrap();
+        let in_use = crate::assistant::CursorChatsInUse::default();
+        // Another window is answering in it.
+        let _turn = in_use.claim("busy").unwrap();
+
+        delete_session(&dir, &cursor_chats, &tmp.path().join("native-chats"), &in_use, "busy").unwrap();
+
+        assert!(!session_path(&dir, "busy").unwrap().exists());
+        assert!(
+            cursor_chats.join("busy").join("workspace").exists(),
+            "the running turn keeps its files; the next launch sweeps them"
+        );
+    }
+
+    #[test]
+    fn a_chat_id_cannot_take_a_delete_out_of_the_cursor_chats_root() {
+        let tmp = TempDir::new();
+        let dir = sessions_dir(tmp.path());
+        let cursor_chats = tmp.path().join("cursor-chats");
+        fs::create_dir_all(&cursor_chats).unwrap();
+        // Both pass `validate_id`'s charset, and joined to the root they name
+        // the root itself and the app's whole data dir.
+        for id in [".", ".."] {
+            assert!(delete_session(&dir, &cursor_chats, &tmp.path().join("native-chats"), &crate::assistant::CursorChatsInUse::default(), id).is_err(), "{id:?} must be refused");
+        }
+        assert!(cursor_chats.exists());
     }
 
     #[test]
@@ -445,7 +706,10 @@ mod tests {
 
         for bad in ["../evil", "a/b", "a\\b", "/etc/passwd", "../../secret", ""] {
             assert!(read_session(&dir, bad).is_err(), "read({bad:?}) must be rejected");
-            assert!(delete_session(&dir, bad).is_err(), "delete({bad:?}) must be rejected");
+            assert!(
+                delete_session(&dir, &tmp.path().join("cursor-chats"), &tmp.path().join("native-chats"), &crate::assistant::CursorChatsInUse::default(), bad).is_err(),
+                "delete({bad:?}) must be rejected"
+            );
             let mut s = sample_session("valid", 1);
             s.id = bad.to_string();
             assert!(write_session_atomic(&dir, &s).is_err(), "save({bad:?}) must be rejected");

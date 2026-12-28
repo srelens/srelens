@@ -129,6 +129,42 @@ The selection belongs to the tab. In the new design a tab opened from another, s
 as Deployments from the sidebar while you are on Pods, starts with that tab's
 selection and is independent from then on.
 
+**Namespace collections.** In the new design the namespace selector also offers
+*collections*: saved groups of namespaces, on a **Collections** tab beside the
+**Namespaces** tab, most recently used first. Each tab counts what is chosen on
+it. A collection is any mix of:
+
+- **members**: namespaces that are always included;
+- **patterns**: names with `*` for any run of characters (`prod-*`, `*-canary`,
+  `team-*-staging`), case-sensitive;
+- **a label selector**, as `kubectl get -l` takes it (`env=prod`,
+  `team in (shop,data)`).
+
+A namespace is in the collection if it is a member, or if it matches the patterns
+and the selector (both, when both are set). Choosing one or more collections
+scopes the list to whatever they match on the cluster you are looking at — their
+union — so one collection works on every cluster; picking namespaces by hand
+replaces it again. If a collection matches nothing there, the list is empty and
+says so, rather than falling back to all namespaces.
+
+Pick namespaces and choose **Save as collection…** in the selector to save them
+as one, or manage them all in **Settings → Collections**, where the editor checks
+each pattern and selector as you type and previews what the collection matches on
+the cluster in focus, marking each member found or not found. Tick a namespace in
+the preview to keep it as a member. Members can be
+pasted as a list separated by commas or new lines. Collections are kept with your
+settings, so they are the same in every window and survive a restart.
+
+A collection can also **filter resources**. Switch on *Filter resources* in its
+editor, choose the kinds it applies to from the ones the cluster serves, and give
+a regular expression for resource names (`^payment-` for names that start so,
+`canary` for names that contain it). With the collection chosen in the namespace
+selector, the lists of those kinds show only the resources, inside its
+namespaces, whose name matches; a line above the list says so. Other kinds' lists
+are only scoped to the namespaces. With several collections chosen, a list is
+narrowed only when each of them filters its kind, and shows a name any of their
+expressions matches.
+
 **Bulk actions.** Select rows with their checkboxes to reveal a bar with **Delete**,
 **Evict** (Pods), and **Rollout restart** (Deployments, StatefulSets, DaemonSets).
 Each is confirmation-gated and reports partial failures.
@@ -152,7 +188,9 @@ The detail drawer has three tabs:
 CPU and memory sparklines with a 5m/10m/30m/1h range picker, when a metrics server
 is installed.
 
-**Secrets.** Secret values are masked; use **Reveal**/**Hide** per key. Secrets and
+**Secrets.** On a Secret's Overview each value is masked until you press its
+**Reveal**, which shows it decoded; **Hide** masks it again. Its annotations, its YAML tab and the
+editor show the Secret as the cluster has it, with nothing redacted. Secrets and
 ConfigMaps can be edited inline — only the keys you changed are sent, and the edit
 respects your RBAC permissions.
 
@@ -262,7 +300,8 @@ srelens opens interactive sessions in the dock:
 - **Local terminal** — your own shell on your machine, bound to one cluster. Open
   it with **Terminal** in the status bar (or **Cmd/Ctrl-J**) for the cluster you
   are looking at, or from **Terminals → New session → Local shell**. See
-  [A terminal bound to one cluster](#a-terminal-bound-to-one-cluster).
+  [A terminal bound to one cluster](#a-terminal-bound-to-one-cluster) and
+  [The terminal panel](#the-terminal-panel).
 - **Node shell** — a privileged debug pod pinned to a node that enters the host
   namespaces (via `nsenter`), for node-level troubleshooting. Open it from a
   Node's **Node shell** action; the pod is deleted automatically when you close the
@@ -271,6 +310,34 @@ srelens opens interactive sessions in the dock:
 Dock sessions stay alive when you switch tabs, so scrollback and live streams are
 preserved. Resize the dock by dragging its top edge; close individual sessions or
 the whole dock.
+
+### The terminal panel
+
+In the new design, **Terminal** in the status bar (or **Cmd/Ctrl-J**) opens the
+shell in a panel at the bottom of the page you are on — under the Pods list, if
+that is where you are — so the list stays in view while you type.
+
+- The panel takes half the page. Drag its top edge (or focus the edge and use the
+  arrow keys) to resize it; the size is kept.
+- **Maximize** fills the page with the terminal; **Restore** brings the page back.
+- **Minimize** folds the panel down to its header, giving the page (and an agent
+  answer in the console below) the room back; the shell keeps running.
+  **Terminal** or **Cmd/Ctrl-J** brings it back up.
+- **Open in tab** moves the shell to the Terminals tab, scrollback and all.
+- **Close** hides the panel and leaves the shell running. **Terminal** or
+  **Cmd/Ctrl-J** on the same tab shows it again; the shell is also listed in
+  Terminals. **Detach** ends it.
+- Each tab has its own panel, kept while you are on other tabs.
+
+The agent console along the bottom of the window (framed in the accent colour,
+so it is easy to tell apart) has the same controls in its header: **Minimize**
+folds it down to its prompt (typing in the prompt opens it again), **Maximize**
+fills the content area with the conversation, **Open in full view** opens the
+Agent tab, and **Clear** clears the conversation. Drag its top edge to make the
+conversation taller or shorter; the size is kept.
+
+Terminals are drawn in the app's own monospace font and size, in the panel and
+in the Terminals tab alike.
 
 ### A terminal bound to one cluster
 
@@ -290,6 +357,13 @@ there does not land on another cluster by accident:
   `unset KUBECONFIG` fail instead of quietly leaving the cluster.
 - The terminal opens with a line saying which cluster it is bound to, and in bash
   and zsh the prompt starts with `[cluster/namespace]`.
+- On a cluster that a protected workspace holds, the terminal is also read-only
+  (on macOS and Linux; on Windows, see below). `kubectl` and `helm` run only the
+  subcommands that read, such as `get`, `describe`, `logs`, `rollout status` and
+  `helm list`. Anything else is refused with a line saying the cluster is
+  protected. The opening line says the terminal is read-only, and in bash and
+  zsh the prompt tag reads `[cluster/namespace read-only]`. A terminal keeps the
+  mode it opened in.
 - Opened from a tab that is looking at exactly one namespace, the terminal starts
   in that namespace.
 
@@ -301,12 +375,22 @@ a guard against accidents, not a sandbox. It does not cover:
 - tools other than `kubectl` and `helm` that are given another kubeconfig through
   their own flags;
 - shells other than bash and zsh (fish, for example), which get the private
-  kubeconfig and the `kubectl`/`helm` guards but not the read-only variable or the
-  prompt tag;
+  kubeconfig and the `kubectl`/`helm` guards but not the read-only `KUBECONFIG`
+  or the prompt tag;
+- in a read-only terminal, a shell other than bash, zsh and fish whose own
+  config puts another `kubectl` or `helm` ahead of srelens's guards on `PATH`.
+  bash and zsh put the guards back first at every prompt, and fish after
+  reading its config; in any other shell the read-only guard holds only while
+  the shell's own config leaves srelens's directory first on `PATH`;
+- in a read-only terminal, programs other than `kubectl` and `helm` (k9s, the
+  `argocd` and `flux` CLIs, scripts that use `$KUBECONFIG`), and `kubectl` or
+  `helm` run by their full path: these can still change a protected cluster;
 - prompt themes that redraw the whole prompt and drop the tag;
 - deliberately calling the real binary by its full path, or starting a new shell
   with a clean environment;
-- the Windows desktop, where the terminal gets the private kubeconfig only.
+- the Windows desktop, where the terminal gets the private kubeconfig only. A
+  protected cluster's terminal can't be made read-only there, so it opens only
+  after you type the cluster's name.
 
 ## Port forwarding
 
@@ -476,11 +560,19 @@ AI clients, using your locally authenticated cluster contexts. Open
   is never sent anywhere.
 
 Both transports support **resource subscriptions** (`resources/subscribe` on
-`k8s://` object URIs): the server pushes a `notifications/resources/updated`
-when the watched object changes, and the client re-reads. Over stdio,
+`k8s://` object URIs, including `/events`): the server pushes a
+`notifications/resources/updated` when the watched object or its matching Event
+collection changes, and the client re-reads. An `/events` subscription watches
+Events filtered by the involved object's name and kind, in its namespace (or
+across namespaces for a cluster-scoped object). A change to the parent object
+alone does not trigger an event-list notification. Initial lists and relists
+also notify, so changes between reading and subscribing are not missed. The
+32-subscription limit and existing resource restrictions still apply; pod log
+resources remain readable but cannot be subscribed to. Over stdio,
 notifications arrive on the server's stdout. Over HTTP, the client first opens
-the push channel — `GET /mcp` with `Accept: text/event-stream`, same bearer
-token — and notifications arrive as SSE events on that stream; subscribing
+the push channel — `GET /mcp` with `Accept: text/event-stream`, the same bearer
+token, and the `Mcp-Session-Id` returned by its successful `initialize` request
+— and notifications arrive as SSE events on that stream; subscribing
 without the stream connected is refused, since the notifications would have
 nowhere to go. Subscriptions live exactly as long as the stream that carries
 them: if the stream drops — client disconnect, a reconnect replacing it, or
@@ -489,6 +581,10 @@ stops being accepted immediately — every watch it carried is released, and the
 client is expected to reconnect (with the new token, after a rotation) and
 subscribe again. That is deliberate: rotation is meant to cut off existing
 clients, and a subscription that silently survived it would be a leak.
+HTTP clients include that server-minted session ID on every request after
+`initialize`; a missing ID is rejected, and an expired or ended ID returns 404
+so the client can initialize again. A client can end its session explicitly
+with `DELETE /mcp` carrying the same bearer token and session ID.
 
 You can also start a server directly:
 
@@ -519,7 +615,8 @@ catalog and worked examples — is documented in [MCP.md](MCP.md).
 Beyond the standalone MCP server above, srelens also has an in-app assistant:
 a chat drawer, opened from a resource's **Ask assistant** action, that drives
 srelens's own capabilities through your own installed coding-agent CLI —
-Claude Code today, with other agents following later. It needs two things to
+Claude Code, Codex, Cursor or GitHub Copilot (the `copilot` CLI, signed in
+to a GitHub account that has Copilot). It needs two things to
 be usable: that CLI installed and on your PATH, and the MCP server running
 (**Settings → MCP**, [above](#mcp-server-for-ai-agents)) — until both are
 true the drawer shows what's missing and disables sending.
@@ -597,6 +694,14 @@ as the others.
    ([above](#application-logs)).
 8. **Updates** — version, release channel, and the in-app updater
    ([below](#updating)).
+
+In the new design, **Settings → Security** also has **Lock when idle**: Never, or
+after 5, 15, 30 or 60 minutes without a key, click or scroll in any srelens window
+(15 unless you change it). The lock asks for your passphrase again. Port-forwards,
+shells and Helm operations keep running behind it, and manifests, Helm values and Secret
+values you are editing are still there when you unlock. They are kept in memory only, so
+quitting srelens or closing the tab loses them. Other text you have not applied, such as a
+pasted kubeconfig, is dropped.
 
 Desktop preferences are stored in a schema-versioned `settings.json` under the
 OS application-config directory (`app.srelens.desktop`). That location is tied

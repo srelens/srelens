@@ -11,7 +11,7 @@ use srelens_plugin_host::{
     is_format_character, negotiate_api_version_in, MAX_MANIFEST_BYTES, SUPPORTED_API_VERSIONS,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Read as _,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -84,6 +84,14 @@ struct ReleasePackage {
     url: String,
     /// SHA-256 of the package file, lowercase hex.
     sha256: String,
+}
+/// A catalog release newer than the installed version of its app (#563): what
+/// `extensions.catalogManifest` takes to review it.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub(super) struct Update {
+    pub(super) version: String,
+    sha256: String,
+    prerelease: bool,
 }
 /// A catalog whose signatures, publishers and fields have all been checked.
 struct Verified {
@@ -610,6 +618,34 @@ impl CatalogCache {
                     .as_ref()
                     .is_some_and(|package| package.sha256 == sha256)
         })
+    }
+    /// The release the cached catalog, fresh or stale, lists for each app whose API range
+    /// this host supports, by app ID. Never fetches, and takes no lock, so listing apps
+    /// does not wait for a catalog being downloaded; the cache is replaced whole.
+    pub(super) fn installable(&self) -> BTreeMap<String, Update> {
+        let Some((verified, _)) = read_cache(self.path(), self.trust()) else {
+            return BTreeMap::new();
+        };
+        let releases = verified.catalog.extensions.into_iter();
+        releases
+            .filter(|entry| compatible(&entry.release.srelens_api_version))
+            .map(|entry| {
+                let Release {
+                    version,
+                    sha256,
+                    prerelease,
+                    ..
+                } = entry.release;
+                (
+                    entry.id,
+                    Update {
+                        version,
+                        sha256,
+                        prerelease,
+                    },
+                )
+            })
+            .collect()
     }
     /// Whether the cached catalog, fresh or stale, has an entry `matches`. Never fetches.
     fn cached_entry(&self, matches: impl Fn(&Entry) -> bool) -> bool {

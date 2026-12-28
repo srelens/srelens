@@ -147,8 +147,8 @@ proto.releasePointerCapture ??= () => {};
 import { describeError, type ClusterContext, type CrdRef, type K8sObject } from "@srelens/core";
 import { ResourceDetailScreen, Resources } from "./Resources";
 import { ConsoleProvider, useConsole } from "../console";
+import { setClusterAssistant } from "../lib/assistant";
 import * as store from "../lib/tabsStore";
-import { TabScope } from "../lib/tabScope";
 import { defaultState } from "../lib/tabs";
 import { detailRoute } from "../lib/detailRoute";
 import { resetContexts, setContexts, setKubeconfigFiles } from "../lib/clusters";
@@ -161,6 +161,8 @@ import {
   PEEK_WIDTH_KEY,
   loadPeekWidth,
 } from "../lib/peekWidth";
+import { TabScope } from "../lib/tabScope";
+import { lockWorkspace, resetLock } from "../shell/LockGate";
 import { resetListCache } from "../lib/resourceList";
 import { resetView, setNamespaces } from "../lib/workspace";
 
@@ -419,12 +421,6 @@ function openDetailTab(route: string) {
 const listCount = () =>
   document.querySelector('[data-slot="list-count"] [aria-hidden="true"]')?.textContent ?? null;
 
-/** One row of the "About this kind" rail, by its key. */
-const railRow = (rail: HTMLElement, key: string) =>
-  Array.from(rail.querySelectorAll("dl.kv"))
-    .find((kv) => kv.querySelector(".kv-k")?.textContent === key)
-    ?.querySelector(".kv-v")?.textContent;
-
 /** Open the column picker and hand back its panel. */
 async function openColumns() {
   await userEvent.click(screen.getByRole("button", { name: /Columns/ }));
@@ -603,6 +599,23 @@ describe("Resources", () => {
   // Correction 3: every row gets a trailing ask chip that hands the row to
   // the console dock, naming the actual resource and its state — "Why is X
   // unhealthy?" for a bad row, a resource-use question otherwise.
+  it("draws no ask chip on rows while the AI Assistant is off for the cluster (#968)", async () => {
+    setClusterAssistant(CTX.stableId, false);
+    watchResource.mockImplementation(
+      async (_c: string, _n: string, _k: string, onRows: (rows: unknown[]) => void) => {
+        onRows([
+          { name: "bad-1", namespace: "default", ready: "0/1", phase: "CrashLoopBackOff", restarts: 9, node: "n1", age: "2d", image: "acme/checkout-worker:118a7e" },
+        ]);
+        return { stop };
+      },
+    );
+    open("/k/pods");
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+
+    const badRow = within(screen.getByText("bad-1").closest("tr")!);
+    expect(badRow.queryByRole("button", { name: /Why is bad-1 unhealthy\?/ })).toBeNull();
+  });
+
   it("offers an ask chip on each row that names the resource and its state", async () => {
     watchResource.mockImplementation(
       async (_c: string, _n: string, _k: string, onRows: (rows: unknown[]) => void) => {
@@ -666,7 +679,9 @@ describe("Resources", () => {
     expect(screen.queryByText(/Showing the first/i)).toBeNull();
   });
 
-  it("tells the reader what a custom kind is, in a rail beside its list", async () => {
+  it("gives a custom kind's list the whole width, with no rail beside it", async () => {
+    // The "About this kind" rail took a column down the side of the list to
+    // repeat what the title (`widgets.example.com`) and the table already say.
     listCrds.mockResolvedValue({
       crds: [{ ...WIDGETS, versions: ["v1", "v1beta1"], storageVersion: "v1" }],
     });
@@ -677,15 +692,34 @@ describe("Resources", () => {
     open("/k/widgets.example.com");
 
     await waitFor(() => expect(rowNames()).toEqual(["left"]));
-    const rail = screen.getByRole("complementary", { name: "About this kind" });
-    expect(railRow(rail, "Kind")).toBe("Widget");
-    expect(railRow(rail, "Scope")).toBe("Namespaced");
-    expect(railRow(rail, "Served versions")).toBe("v1, v1beta1");
-    expect(railRow(rail, "Storage version")).toBe("v1");
-    // The count is the header's, not the rail's (#402): one figure, one place.
-    expect(rail.textContent).not.toContain("Objects");
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(document.querySelector("[data-slot='rail-main']")).toBeNull();
+    expect(document.body.textContent).not.toContain("custom resource");
     expect(listCount()).toBe("1 item");
-    expect(within(rail).getByText(/kubectl --context prod-eu get widgets.example.com -A -o wide/)).toBeDefined();
+  });
+
+  it("deletes the ticked custom resources from their list, telling the backend their CRD", async () => {
+    listCrds.mockResolvedValue({ crds: [WIDGETS] });
+    listCustomResource.mockResolvedValue({
+      items: [
+        { name: "left", namespace: "default", age: "1d", columns: ["Ready"] },
+        { name: "right", namespace: "default", age: "1d", columns: ["Ready"] },
+      ],
+    });
+
+    open("/k/widgets.example.com");
+    await waitFor(() => expect(rowNames()).toEqual(["left", "right"]));
+    await userEvent.click(screen.getByRole("checkbox", { name: "Select default/left" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: "Select default/right" }));
+
+    await userEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Delete 2 widgets.example.com?" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Delete" }));
+
+    const crd = { group: "example.com", version: "v1", plural: "widgets" };
+    await waitFor(() => expect(deleteResource).toHaveBeenCalledTimes(2));
+    expect(deleteResource).toHaveBeenCalledWith("prod-eu", "Widget", "default", "left", undefined, crd);
+    expect(deleteResource).toHaveBeenCalledWith("prod-eu", "Widget", "default", "right", undefined, crd);
   });
 
   it("counts no objects until the list has answered, rather than saying nought", async () => {
@@ -696,33 +730,14 @@ describe("Resources", () => {
 
     open("/k/widgets.example.com");
 
-    const rail = await screen.findByRole("complementary", { name: "About this kind" });
-    expect(railRow(rail, "Kind")).toBe("Widget");
+    await waitFor(() => expect(listCustomResource).toHaveBeenCalled());
     expect(listCount()).toBeNull();
   });
 
-  it("heads the custom list's own pane with the kind, not the slug", async () => {
-    listCrds.mockResolvedValue({ crds: [WIDGETS] });
-    listCustomResource.mockResolvedValue({
-      items: [{ name: "left", namespace: "default", age: "1d", columns: ["Ready"] }],
-    });
-
-    open("/k/widgets.example.com");
-
-    await waitFor(() => expect(rowNames()).toEqual(["left"]));
-    expect(document.querySelector("[data-slot='rail-main'] .pane-head")?.textContent).toBe(
-      "Widget \u00b7 custom resource",
-    );
-  });
-
-  it("gives a built-in kind no rail — there is no CRD behind one", async () => {
+  it("never pays for CRD discovery on a built-in kind's list", async () => {
     open("/k/pods");
 
     await waitFor(() => expect(rowNames()).toEqual(["web-1", "api-7"]));
-    expect(screen.queryByRole("complementary", { name: "About this kind" })).toBeNull();
-    expect(document.body.textContent).not.toContain("custom resource");
-    // Discovery is what a rail would have to be built from, and a built-in
-    // kind must never pay for it.
     expect(listCrds).not.toHaveBeenCalled();
   });
 
@@ -1589,7 +1604,7 @@ describe("Resources", () => {
     await userEvent.click(dialog.getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(deleteResource).toHaveBeenCalledTimes(1));
-    expect(deleteResource).toHaveBeenCalledWith("prod-eu", "Pod", "billing", "web-0");
+    expect(deleteResource).toHaveBeenCalledWith("prod-eu", "Pod", "billing", "web-0", undefined, undefined);
   });
 });
 
@@ -1613,6 +1628,28 @@ describe("the detail pane's two hosts", () => {
     // A single click peeks; it never navigates. Opening a tab from it would
     // make scanning a list a pile of tabs the reader never asked for.
     expect(store.currentWorkspace().tabs.map((t) => t.route)).toEqual(before);
+  });
+
+  it("opens the peek again after a lock, which replaces the tabs (#367)", async () => {
+    store.openTab("/k/pods");
+    const mount = () =>
+      render(
+        <ConsoleProvider>
+          <TabScope.Provider value={store.currentWorkspace().activeId}>
+            <Resources route="/k/pods" />
+          </TabScope.Provider>
+        </ConsoleProvider>,
+      );
+    resetLock();
+    const view = mount();
+    await waitFor(() => expect(rowNames()).toEqual(["web-1", "api-7"]));
+    fireEvent.click(row("web-1"));
+    await paneReadyFor("web-1");
+    lockWorkspace();
+    view.unmount();
+    resetLock();
+    mount();
+    await paneReadyFor("web-1");
   });
 
   it("dismisses the peek on request", async () => {
@@ -1933,6 +1970,41 @@ describe("the detail pane's two hosts", () => {
     expect(fromTab).toEqual(subject);
   });
 
+  it("reads a grouped detail tab in its own group, and hands the group to the tab (#919)", async () => {
+    listCrds.mockResolvedValue({
+      crds: [
+        { name: "deployments.acme.io", group: "acme.io", version: "v1", kind: "Deployment", plural: "deployments", namespaced: true },
+      ],
+    });
+    getObject.mockResolvedValue({ object: { kind: "Deployment", metadata: { name: "api", namespace: "default" } } });
+    openDetailTab("/k/prod-eu/acme.io%2FDeployment/default/api");
+    await waitFor(() =>
+      expect(getObject).toHaveBeenCalledWith("prod-eu", "Deployment", "default", "api", undefined, {
+        group: "acme.io",
+        version: "v1",
+        plural: "deployments",
+      }),
+    );
+    expect(tabProps.at(-1)).toMatchObject({ kind: "Deployment", group: "acme.io" });
+  });
+
+  it("hands a custom resource's group to its peek and to the tab it opens (#919)", async () => {
+    listCrds.mockResolvedValue({ crds: [WIDGETS] });
+    listCustomResource.mockResolvedValue({
+      items: [{ name: "left", namespace: "default", age: "1d", columns: ["Ready"] }],
+    });
+    open("/k/widgets.example.com");
+    await waitFor(() => expect(rowNames()).toEqual(["left"]));
+
+    fireEvent.click(row("left"));
+    await waitFor(() =>
+      expect(lastDetailProps()).toMatchObject({ kind: "Widget", group: "example.com", name: "left" }),
+    );
+
+    fireEvent.doubleClick(row("left"));
+    await waitFor(() => expect(tabFor("/k/prod-eu/example.com%2FWidget/default/left")).toBeTruthy());
+  });
+
   it("promotes the peeked row to its own tab, at the very route a double click opens", async () => {
     open("/k/pods");
     await waitFor(() => expect(rowNames()).toEqual(["web-1", "api-7"]));
@@ -1966,18 +2038,16 @@ describe("the detail pane's two hosts", () => {
     expect(screen.queryByRole("button", { name: "Open tab" })).toBeNull();
   });
 
-  it("offers the same data panes in both hosts, under the names each screen gives them", async () => {
-    // Not the same STRIP any more: the design's full tab heads its first pane
-    // Overview and folds the containers table into it, where the peek calls it
-    // Details and gives Containers a tab of its own. What must still hold is
-    // that neither host offers a pane the other cannot reach — the panes are
-    // the kind's, and only their labels and their grouping are the screen's.
+  it("offers the same data panes in both hosts, under one set of names", async () => {
+    // Not the same STRIP: the design's full tab folds the containers table into
+    // Overview, where the peek gives Containers a tab of its own. What must
+    // still hold is that neither host offers a pane the other cannot reach.
     const list = open("/k/pods");
     await waitFor(() => expect(rowNames()).toEqual(["web-1", "api-7"]));
     fireEvent.click(row("web-1"));
     await paneReadyFor("web-1");
     const peekTabs = paneTabs();
-    expect(peekTabs).toContain("Details");
+    expect(peekTabs).toContain("Overview");
     expect(peekTabs).toContain("YAML");
     expect(peekTabs).toContain("Events");
     list.unmount();
@@ -1986,13 +2056,8 @@ describe("the detail pane's two hosts", () => {
     await paneReadyFor("web-1");
 
     const tabTabs = paneTabs();
-    expect(tabTabs).toContain("Overview");
-    expect(tabTabs).not.toContain("Details");
-    // Every pane the peek offers beyond its first is offered here too, by the
-    // same name.
-    for (const label of peekTabs.filter((t) => t !== "Details" && t !== "Containers")) {
-      expect(tabTabs).toContain(label);
-    }
+    // Every pane the peek offers is offered here too, by the same name.
+    expect(tabTabs).toEqual(peekTabs.filter((t) => t !== "Containers"));
   });
 });
 

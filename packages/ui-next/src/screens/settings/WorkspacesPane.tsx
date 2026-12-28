@@ -1,13 +1,13 @@
 import { useId, useState } from "react";
 import { describeError, plural, type ClusterContext } from "@srelens/core";
-import { Button, Combobox, ConfirmDialog, IconButton, TextInput } from "@srelens/ui-kit";
+import { Button, Combobox, ConfirmDialog, IconButton, PaneIntro, Switch, TextInput } from "@srelens/ui-kit";
 import { useContexts, useContextsError, useContextsStatus } from "../../lib/clusters";
 import { useOrderedContexts } from "../../lib/contextOrder";
 import { Icons } from "../../lib/icons";
 import { getMark, useMark } from "../../lib/marks";
 import { PALETTE } from "../../lib/markSymbols";
 import { workspaceTabCount, type Workspace } from "../../lib/tabs";
-import { removeWorkspace, renameWorkspace, setWorkspaceClusters, setWorkspaceColor, useTabs } from "../../lib/tabsStore";
+import { removeWorkspace, renameWorkspace, setWorkspaceClusters, setWorkspaceColor, setWorkspaceProtected, useTabs } from "../../lib/tabsStore";
 
 const COLOURS: ReadonlyArray<{ value: string | undefined; label: string }> = [{ value: undefined, label: "None" }, ...PALETTE];
 
@@ -74,6 +74,15 @@ function WorkspaceRow({ workspace, contexts, current, lone, onDelete }: {
           </span>}
       </>}
     </div>
+    {/* The hint says what the switch covers, in the names the rail shows, and
+        only while it is on: off, it covers nothing. */}
+    <Switch label="Protected" on={workspace.protected === true}
+      onChange={(on) => setWorkspaceProtected(workspace.id, on)}
+      hint={workspace.protected
+        ? workspace.clusters.length
+          ? `Protects ${workspace.clusters.map(nameOf).join(", ")}.`
+          : "Protects no clusters yet."
+        : undefined} />
   </li>;
 }
 
@@ -95,10 +104,7 @@ export function WorkspacesPane() {
   const rest = workspaces.filter((w) => w !== target);
   const landing = target?.id === current.id ? rest[Math.min(workspaces.indexOf(target), rest.length - 1)] : undefined;
   return <div className="flex h-full min-h-0 flex-col">
-    <header className="border-b border-rule px-3 py-2">
-      <h2 className="text-[0.8125rem] font-semibold">Workspaces</h2>
-      <p className="text-[0.75rem] text-muted">Each workspace has its own clusters and tabs. Switch between them from the title bar.</p>
-    </header>
+    <PaneIntro title="Workspaces" description="Each workspace has its own clusters and tabs. Switch between them from the title bar." />
     <ul aria-label="Workspaces" className="scroll min-h-0 flex-1">
       {workspaces.map((w) => <WorkspaceRow key={w.id} workspace={w} contexts={contexts} current={w.id === current.id}
         lone={workspaces.length <= 1} onDelete={() => setDeleting(w.id)} />)}

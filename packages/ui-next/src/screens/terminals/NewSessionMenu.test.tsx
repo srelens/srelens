@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
@@ -37,6 +37,10 @@ const sessions = vi.hoisted(() => ({
 vi.mock("../../lib/sessions", () => sessions);
 
 import { NewSessionMenu } from "./NewSessionMenu";
+import { interactiveShell, type ClusterContext } from "@srelens/core";
+import { resetContexts, setContexts } from "../../lib/clusters";
+import { defaultState } from "../../lib/tabs";
+import { getState, setState, setWorkspaceProtected } from "../../lib/tabsStore";
 
 const CONTEXT = "prod-eu";
 const NAMESPACE = "checkout";
@@ -93,7 +97,28 @@ describe("NewSessionMenu", () => {
       <NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />,
     );
 
-    expect(screen.getByRole("button", { name: "Local shell" })).not.toBeNull();
+    // A choice of one, so the kit's segmented radio group (#1001, step 7c).
+    const kinds = within(screen.getByRole("radiogroup", { name: "Session kind" })).getAllByRole("radio");
+    expect(kinds.map((kind) => [kind.textContent, kind.getAttribute("aria-checked")])).toEqual([
+      ["Pod", "true"],
+      ["Node", "false"],
+      ["Local shell", "false"],
+    ]);
+  });
+
+  it("keeps the kind chosen when its caption is pressed", async () => {
+    // A caption that is a <label> around the group hands its clicks, and its
+    // hover, to the first option: pressing "Kind" chose Pod, and Pod lit up
+    // under the pointer whatever segment it was over.
+    core.isTauri.mockReturnValue(true);
+    render(
+      <NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />,
+    );
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("radio", { name: "Node" }));
+    await user.click(screen.getByText("Kind"));
+    expect(screen.getByRole("radio", { name: "Node" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radiogroup", { name: "Session kind" }).closest("label")).toBeNull();
   });
 
   it("does not offer a local shell in the browser, and says once why", () => {
@@ -102,7 +127,7 @@ describe("NewSessionMenu", () => {
       <NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />,
     );
 
-    expect(screen.queryByRole("button", { name: "Local shell" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Local shell" })).toBeNull();
     // Said once for the whole menu — not a sentence that would have to repeat
     // itself for Pod and again for Node.
     expect(
@@ -156,7 +181,7 @@ describe("NewSessionMenu", () => {
       <NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Node" }));
+    await user.click(screen.getByRole("radio", { name: "Node" }));
     await waitFor(() => expect((screen.getByLabelText("Node") as HTMLSelectElement).disabled).toBe(false));
     await user.selectOptions(screen.getByLabelText("Node"), "eu-w4-c3-standard-a1");
     await user.click(screen.getByRole("button", { name: "Start session" }));
@@ -169,6 +194,8 @@ describe("NewSessionMenu", () => {
         namespace: "kube-system",
         pod: "node-debug-abc12",
         kind: "node",
+        // The host's shell, by the reader's OS, as a pod shell picks one (#1040).
+        command: ["nsenter", "--target", "1", "--mount", "--uts", "--ipc", "--net", "--pid", "--", ...interactiveShell()],
       }),
     );
     expect(onStarted).toHaveBeenCalledWith(9);
@@ -185,7 +212,7 @@ describe("NewSessionMenu", () => {
     const user = userEvent.setup();
     render(<NewSessionMenu context="" onStarted={onStarted} onClose={onClose} />);
 
-    await user.click(screen.getByRole("button", { name: "Local shell" }));
+    await user.click(screen.getByRole("radio", { name: "Local shell" }));
     const start = screen.getByRole("button", { name: "Start session" });
     expect(start.hasAttribute("disabled")).toBe(true);
 
@@ -202,7 +229,7 @@ describe("NewSessionMenu", () => {
       <NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Local shell" }));
+    await user.click(screen.getByRole("radio", { name: "Local shell" }));
     await user.click(screen.getByRole("button", { name: "Start session" }));
 
     await waitFor(() => expect(sessions.startLocalSession).toHaveBeenCalledTimes(1));
@@ -211,5 +238,135 @@ describe("NewSessionMenu", () => {
     );
     expect(onStarted).toHaveBeenCalledWith(11);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * On a protected cluster (#101) a pod or node shell opens only after the
+ * cluster's name is typed: a shell there is a way to change it that no other
+ * confirm reaches. The local shell's guard is the read-only terminal (Phase
+ * 3b), so it asks nothing here.
+ */
+describe("NewSessionMenu — on a protected cluster (#101)", () => {
+  const PROD: ClusterContext = { name: CONTEXT, stableId: "prod", key: "prod", cluster: "prod", server: "", isCurrent: true, sourceFile: "", authKind: "token" };
+  const start = () => screen.getByRole("button", { name: "Start session" });
+  const typed = () => screen.getByRole("textbox", { name: `Type ${CONTEXT} to confirm` });
+
+  beforeEach(() => {
+    setContexts([PROD]);
+    setState(defaultState([PROD]));
+    setWorkspaceProtected(getState().currentId, true);
+  });
+  afterEach(() => {
+    resetContexts();
+    setState(defaultState([]));
+  });
+
+  it("starts no pod shell until the cluster's name is typed", async () => {
+    const user = userEvent.setup();
+    render(<NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />);
+    await pickPodAndContainer(user);
+    expect(screen.getByText(`${CONTEXT} is protected (workspace Default).`)).toBeTruthy();
+    expect(start().hasAttribute("disabled")).toBe(true);
+    await user.click(start());
+    expect(sessions.startPodSession).not.toHaveBeenCalled();
+
+    await user.type(typed(), CONTEXT);
+    expect(start().hasAttribute("disabled")).toBe(false);
+    await user.click(start());
+    await waitFor(() => expect(sessions.startPodSession).toHaveBeenCalledTimes(1));
+  });
+
+  it("creates no debug pod for a node shell until the cluster's name is typed", async () => {
+    const user = userEvent.setup();
+    render(<NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />);
+    await user.click(screen.getByRole("radio", { name: "Node" }));
+    await waitFor(() => expect((screen.getByLabelText("Node") as HTMLSelectElement).disabled).toBe(false));
+    await user.selectOptions(screen.getByLabelText("Node"), "eu-w4-c3-standard-a1");
+    expect(start().hasAttribute("disabled")).toBe(true);
+    await user.click(start());
+    expect(core.createNodeDebugPod).not.toHaveBeenCalled();
+
+    await user.type(typed(), CONTEXT);
+    await user.click(start());
+    await waitFor(() => expect(sessions.startPodSession).toHaveBeenCalledTimes(1));
+    expect(core.createNodeDebugPod).toHaveBeenCalledWith(CONTEXT, "eu-w4-c3-standard-a1");
+  });
+
+  it("asks nothing of the local shell, whose guard is the read-only terminal", async () => {
+    const user = userEvent.setup();
+    render(<NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />);
+    await user.click(screen.getByRole("radio", { name: "Local shell" }));
+    expect(screen.queryByRole("textbox", { name: `Type ${CONTEXT} to confirm` })).toBeNull();
+    await user.click(start());
+    await waitFor(() => expect(sessions.startLocalSession).toHaveBeenCalledTimes(1));
+  });
+});
+
+/**
+ * A protected cluster's local shell (#101). Real stores rather than a doubled
+ * `protectionFor`: what the menu shows is `useProtectedConfirm`'s, and that
+ * reads the workspaces and the contexts.
+ */
+describe("NewSessionMenu — a local shell on a protected cluster (#101)", () => {
+  const PROD: ClusterContext = { name: CONTEXT, stableId: "prod", key: "prod", cluster: "prod", server: "", isCurrent: true, sourceFile: "", authKind: "token" };
+  const WINDOWS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+  const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15";
+  const WARNING = `On Windows this terminal can't be made read-only. kubectl in it can change ${CONTEXT}.`;
+  const FIELD = `Type ${CONTEXT} to confirm`;
+  let agent: { mockRestore(): void };
+
+  function on(userAgent: string, protect: boolean) {
+    agent = vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(userAgent);
+    setContexts([PROD]);
+    setState(defaultState([PROD]));
+    if (protect) setWorkspaceProtected(getState().currentId, true);
+  }
+
+  afterEach(() => {
+    agent.mockRestore();
+    resetContexts();
+    setState(defaultState([]));
+  });
+
+  it("on Windows, starts only once the cluster's name is typed, and says why", async () => {
+    on(WINDOWS, true);
+    const user = userEvent.setup();
+    render(<NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />);
+
+    await user.click(screen.getByRole("radio", { name: "Local shell" }));
+    expect(screen.getByText(WARNING)).toBeTruthy();
+    const start = screen.getByRole("button", { name: "Start session" });
+    expect(start.hasAttribute("disabled")).toBe(true);
+    await user.click(start);
+    expect(sessions.startLocalSession).not.toHaveBeenCalled();
+
+    await user.type(screen.getByRole("textbox", { name: FIELD }), CONTEXT);
+    expect(start.hasAttribute("disabled")).toBe(false);
+    await user.click(start);
+    await waitFor(() =>
+      expect(sessions.startLocalSession).toHaveBeenCalledWith(expect.objectContaining({ context: CONTEXT })),
+    );
+  });
+
+  it("asks nothing where the host makes the shell read-only instead", async () => {
+    on(MAC, true);
+    const user = userEvent.setup();
+    render(<NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />);
+
+    await user.click(screen.getByRole("radio", { name: "Local shell" }));
+    expect(screen.queryByText(WARNING)).toBeNull();
+    expect(screen.queryByRole("textbox", { name: FIELD })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start session" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("asks nothing on Windows for a cluster no workspace protects", async () => {
+    on(WINDOWS, false);
+    const user = userEvent.setup();
+    render(<NewSessionMenu context={CONTEXT} namespace={NAMESPACE} onStarted={onStarted} onClose={onClose} />);
+
+    await user.click(screen.getByRole("radio", { name: "Local shell" }));
+    expect(screen.queryByText(WARNING)).toBeNull();
+    expect(screen.getByRole("button", { name: "Start session" }).hasAttribute("disabled")).toBe(false);
   });
 });

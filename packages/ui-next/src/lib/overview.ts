@@ -5,6 +5,7 @@ import {
   clusterFacts,
   listDaemonSets,
   listDeployments,
+  listEvents,
   listNamespaces,
   listNodes,
   listResource,
@@ -22,7 +23,10 @@ import {
   type ResourceKind,
   type StatefulSetSummary,
 } from "@srelens/core";
+import { useNow } from "./ageCell";
 import { readCached, useCachedResource } from "./cachedResource";
+import type { EventRow } from "./kinds/events";
+import { deriveProblems, HIGH_RESTART_COUNT } from "./problems";
 import type { ResourceStatus } from "./useResource";
 
 /**
@@ -192,6 +196,8 @@ export interface OverviewPods {
   unsettled?: PodSummary[];
   /** Whether {@link unsettled} is shorter than the truth — see `podOverview`. */
   truncated: boolean;
+  /** Restarts of the ready pods that have any — see `PodOverview.readyRestarts`. */
+  readyRestarts?: number[];
   error?: string;
   stale: boolean;
   reload(): void;
@@ -238,10 +244,85 @@ export function useOverviewPods(context: string): OverviewPods {
     byNode,
     unsettled: data?.unsettled,
     truncated: data?.truncated ?? false,
+    readyRestarts: data?.readyRestarts,
     error: pods.error,
     stale: pods.stale,
     reload: pods.reload,
   };
+}
+
+export interface OverviewProblems {
+  /**
+   * How many rows the Problems screen has for the whole cluster, or `null` while
+   * that is not known: a source has yet to answer, or one was refused and the
+   * others found nothing. Never `0` for either.
+   */
+  count: number | null;
+  critical: number;
+  /** The sources that were refused. While there are any, `count` is a minimum. */
+  unchecked: string[];
+  /** A source stopped at the backend's cap, which makes `count` a minimum too. */
+  truncated: boolean;
+  error?: string;
+  stale: boolean;
+  reload(): void;
+}
+
+/**
+ * The Problems screen's own count, off the pods and nodes this screen already
+ * loads and one event list.
+ *
+ * `deriveProblems` decides, so the figure and the list it opens cannot apply two
+ * rules. It gets `unsettled` rather than every pod: the only pods it would name
+ * that are not in there are ready ones with many restarts, and `podOverview`
+ * counts those.
+ */
+export function useOverviewProblems(context: string, pods: OverviewPods, nodes: OverviewNodes): OverviewProblems {
+  const events = useCachedResource(
+    key("events", context),
+    () =>
+      listEvents(context, null).then((o) => ({
+        rows: unwrap(o.events, o.error, "listEvents") as EventRow[],
+        truncated: o.truncated ?? false,
+      })),
+    () => false,
+  );
+
+  const { unsettled, readyRestarts, truncated } = pods;
+  const nodeRows = nodes.nodes;
+  const nodesAnswered = nodeRows.length > 0 || (nodes.status !== "loading" && !nodes.error);
+  const warnings = events.data;
+  const pending =
+    (!unsettled && !pods.error) || (!nodesAnswered && !nodes.error) || (!warnings && !events.error);
+
+  // Warnings age out of the count while the screen stays open. In steps, because
+  // each one renders the whole Overview.
+  const now = useNow(10_000);
+
+  const counted = useMemo(() => {
+    if (pending) return { count: null, critical: 0, unchecked: [], truncated: false };
+    const unchecked = [
+      ...(unsettled ? [] : ["pods"]),
+      ...(nodesAnswered ? [] : ["nodes"]),
+      ...(warnings ? [] : ["events"]),
+    ];
+    const short = truncated || (warnings?.truncated ?? false);
+    const rows = deriveProblems({
+      pods: unsettled ?? [],
+      nodes: nodeRows.map((row) => row.node),
+      events: warnings?.rows ?? [],
+      now,
+    });
+    const count = rows.length + (readyRestarts ?? []).filter((n) => n >= HIGH_RESTART_COUNT).length;
+    return {
+      count: count === 0 && (short || unchecked.length > 0) ? null : count,
+      critical: rows.filter((row) => row.severity === "critical").length,
+      unchecked,
+      truncated: short,
+    };
+  }, [pending, unsettled, readyRestarts, truncated, nodeRows, nodesAnswered, warnings, now]);
+
+  return { ...counted, error: events.error, stale: events.stale, reload: events.reload };
 }
 
 export interface NamespaceCount {
@@ -512,6 +593,7 @@ export interface Overview {
   nodes: OverviewNodes;
   pods: OverviewPods;
   workloads: OverviewWorkloads;
+  problems: OverviewProblems;
   namespaces: NamespaceCount;
   objects: ObjectCounts;
   facts: OverviewFacts;
@@ -541,6 +623,8 @@ export function useOverview(context: string): Overview {
   const pods = useOverviewPods(context);
   const nodes = useOverviewNodes(context, pods.byNode);
   const workloads = useOverviewWorkloads(context);
+  // Fed the pods and nodes already loaded: the tile adds one request, for events.
+  const problems = useOverviewProblems(context, pods, nodes);
   const namespaces = useNamespaceCount(context);
   // Fed the two loaders whose kinds it would otherwise list a second time.
   const objects = useObjectCounts(context, workloads, pods);
@@ -553,6 +637,7 @@ export function useOverview(context: string): Overview {
         nodes.stale ? nodes.metricsError : undefined,
         pods.stale ? pods.error : undefined,
         workloads.stale ? workloads.error : undefined,
+        problems.stale ? problems.error : undefined,
         namespaces.stale ? namespaces.error : undefined,
         objects.stale ? objects.error : undefined,
         facts.stale ? facts.error : undefined,
@@ -565,6 +650,8 @@ export function useOverview(context: string): Overview {
       pods.error,
       workloads.stale,
       workloads.error,
+      problems.stale,
+      problems.error,
       namespaces.stale,
       namespaces.error,
       objects.stale,
@@ -577,6 +664,7 @@ export function useOverview(context: string): Overview {
   const reloadNodes = nodes.reload;
   const reloadPods = pods.reload;
   const reloadWorkloads = workloads.reload;
+  const reloadProblems = problems.reload;
   const reloadNamespaces = namespaces.reload;
   const reloadObjects = objects.reload;
   const reloadFacts = facts.reload;
@@ -584,10 +672,11 @@ export function useOverview(context: string): Overview {
     reloadNodes();
     reloadPods();
     reloadWorkloads();
+    reloadProblems();
     reloadNamespaces();
     reloadObjects();
     reloadFacts();
-  }, [reloadNodes, reloadPods, reloadWorkloads, reloadNamespaces, reloadObjects, reloadFacts]);
+  }, [reloadNodes, reloadPods, reloadWorkloads, reloadProblems, reloadNamespaces, reloadObjects, reloadFacts]);
 
-  return { nodes, pods, workloads, namespaces, objects, facts, staleReasons, reload };
+  return { nodes, pods, workloads, problems, namespaces, objects, facts, staleReasons, reload };
 }

@@ -1,7 +1,7 @@
 import { appNavigation } from "../extensions/appNavigation";
 import { useExtensions } from "../extensions/Extensions";
 import { symbolFor } from "../lib/markSymbols";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { listCrds, type ClusterContext, type CrdRef } from "@srelens/core";
 import { Mark, ResourceTree, Sidebar, StatusPill, type ResourceNode, type StatusKind } from "@srelens/ui-kit";
 import { saveNavigationWidth, setNavigationWidth, useNavigationWidth } from "../lib/navigationWidth";
@@ -9,12 +9,18 @@ import { Icons } from "../lib/icons";
 import { useMark } from "../lib/marks";
 import { resolveContext } from "../lib/clusters";
 import { openTab, useActiveCluster, useTabs } from "../lib/tabsStore";
-import { crdNodes, glyph, INVESTIGATE, kindNodes, routeForNode } from "../lib/tree";
+import { crdNodes, gatewayNodes, navNodes, routeForNode } from "../lib/tree";
+import { splitGatewayCrds } from "../lib/gatewayApi";
+import { useAssistantAllowed } from "../lib/assistant";
 import { useResource } from "../lib/useResource";
+import { useSidebarCounts } from "../lib/sidebarCounts";
 import { toggleExpanded, useWorkspaceView, type LinkState } from "../lib/workspace";
 
 /** The one leaf the "Custom resources" group holds when discovery has failed. */
 const CRD_ERROR_ID = "crd-error";
+
+/** No folds open, as one array, so a cluster with none saved asks the same question every render. */
+const NO_FOLDS: string[] = [];
 
 export interface NavProps {
   /** Every cluster the machine knows. The active one is looked up in here by `stableId`. */
@@ -77,6 +83,7 @@ export function Nav({ contexts }: NavProps) {
   const view = useWorkspaceView();
   const [query, setQuery] = useState("");
   const mark = useMark(ctx?.stableId ?? "", ctx?.name ?? "");
+  const assistantOn = useAssistantAllowed(ctx?.stableId);
 
   // Subscribes the sidebar to the strip: which row is highlighted is a fact
   // about the active tab, and that changes from a dozen places that are not here.
@@ -96,7 +103,19 @@ export function Nav({ contexts }: NavProps) {
     },
     [name, paused],
   );
+  // App pages are hidden by this list (#1024), so it is read again, quietly, when the
+  // window gets focus: that is where a CRD installed by another process, helm in a
+  // terminal say, shows — as the app inventory does.
+  const { refresh: rediscover } = discovery;
+  useEffect(() => {
+    window.addEventListener("focus", rediscover);
+    return () => window.removeEventListener("focus", rediscover);
+  }, [rediscover]);
   const crds = useMemo(() => discovery.data ?? [], [discovery.data]);
+  // The Gateway API kinds stand in a group of their own, and so not under Custom resources (#1089).
+  const split = useMemo(() => splitGatewayCrds(crds), [crds]);
+  // How many of each kind, for the rows under an open fold (#402).
+  const counts = useSidebarCounts({ ctx, paused, expanded: ctx ? view.expanded[ctx.stableId] ?? NO_FOLDS : NO_FOLDS, crds });
 
   // A failed discovery is not rendered as the tree-level `error` — that kit
   // prop replaces the whole tree with an announced failure, and CRD discovery
@@ -107,25 +126,19 @@ export function Nav({ contexts }: NavProps) {
   const crdChildren: ResourceNode[] =
     discovery.status === "error"
       ? [{ id: CRD_ERROR_ID, label: "Custom resources unavailable — retry", icon: Icons.warn }]
-      : crdNodes(crds);
+      : crdNodes(split.rest, counts);
 
   const nodes = useMemo<ResourceNode[]>(() => {
     // App routes and app scope both name the cluster by its key, which no two contexts share
     // (#623, #695); a window opened for one of two sharing a stable ID pins its key.
-    const apps = ctx && extensions.data ? appNavigation(extensions.data.plugins, ctx.key) : null;
-    return [
-      ...kindNodes().slice(0, 1),
-      ...(apps ? [apps] : []),
-      ...kindNodes().slice(1),
-      { id: "crds", label: "Custom resources", icon: Icons.crds, defaultExpanded: false, children: crdChildren },
-      {
-        id: "investigate",
-        label: "Investigate",
-        icon: Icons.investigate,
-        children: INVESTIGATE.map((i) => ({ id: `route:${i.route}`, label: i.label, icon: glyph(i.id) })),
-      },
-    ];
-  }, [crds, crdChildren, ctx, extensions.data]);
+    // A page reading a CRD the cluster doesn't serve is left out (#1024), and one that may
+    // is held back until discovery answers: a row that appears is easier on the pointer than
+    // one that vanishes from under it. A failed discovery, or a paused cluster that is not
+    // asked, is unknown rather than missing, so every page shows.
+    const served = discovery.status === "error" || paused ? undefined : discovery.data ?? [];
+    const apps = ctx && extensions.data ? appNavigation(extensions.data.plugins, ctx.key, served) : [];
+    return navNodes({ counts, apps, crds: crdChildren, gateway: gatewayNodes(split.gateway, counts), agent: assistantOn });
+  }, [crdChildren, split, ctx, extensions.data, counts, assistantOn, discovery.status, discovery.data, paused]);
 
   const link = ctx
     ? (paused ? { word: "Paused", kind: "neutral" as const } : view.links[ctx.stableId] ? LINK[view.links[ctx.stableId].state] : UNKNOWN)

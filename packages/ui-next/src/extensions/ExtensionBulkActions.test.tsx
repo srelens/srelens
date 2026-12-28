@@ -1,9 +1,9 @@
 import fluxManifest from "../../../../examples/extensions/flux.json";
 import argoManifest from "../../../../examples/extensions/argocd.json";
 const declaredMeta = Object.fromEntries([...fluxManifest.actions.filter(action=>action.resource==="helmreleases").map(action=>({...action,name:action.name.replace("helmreleases-","")})),...argoManifest.actions].map(action=>[action.name,{title:action.title,availableWhen:("availableWhen" in action?action.availableWhen:[]) as import("@srelens/core").ActionPredicate[],impact:"medium" as const,confirm:null}]));
-import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@srelens/core", async (original) => ({
   ...(await original<typeof import("@srelens/core")>()),
   inspectExtensionResource: vi.fn(),
@@ -12,7 +12,12 @@ vi.mock("@srelens/core", async (original) => ({
 }));
 import { actOnExtensionResource, inspectExtensionResource, listExtensions } from "@srelens/core";
 import { ExtensionBulkActions } from "./ExtensionBulkActions";
+import { ResourceBulk } from "../screens/ResourceBulk";
 import type { BulkResource } from "./bulkActions";
+import type { ClusterContext } from "@srelens/core";
+import { resetContexts, setContexts } from "../lib/clusters";
+import { defaultState } from "../lib/tabs";
+import { getState, setState, setWorkspaceProtected } from "../lib/tabsStore";
 
 const target = {
   id: "org.srelens.flux",
@@ -61,6 +66,57 @@ const openConfirmation = async (label = "Reconcile") => {
   fireEvent.click(await screen.findByRole("button", { name: label }));
   return screen.findByRole("dialog");
 };
+
+describe("in a list's filter row", () => {
+  const slot = () => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    return element;
+  };
+
+  it("is dressed exactly as a built-in list's selection is", async () => {
+    // jsdom has no layout, so the row's height cannot be measured here. Sharing
+    // the built-in list's markup is what keeps ticking a row from moving the table.
+    const row = slot();
+    render(<ExtensionBulkActions target={target} selection={rows(1)} onClear={vi.fn()} barSlot={row} />);
+    const count = await within(row).findByTestId("bulk-count");
+    const { container } = render(
+      <ResourceBulk
+        selected={new Set(["team/app-0"])}
+        kind="pods"
+        descriptor={{ k8sKind: "Pod", columns: [], source: "watch", scope: "namespaced", actions: { evict: true } }}
+        context="cluster/a"
+        rows={[{ name: "app-0", namespace: "team" }]}
+        onDone={vi.fn()}
+      />,
+    );
+    const builtIn = within(container).getByText("1 selected");
+    expect(count.className).toBe(builtIn.className);
+    expect(count.parentElement?.className).toBe(builtIn.parentElement?.className);
+  });
+
+  it("offers the app's actions and nothing else", async () => {
+    const row = slot();
+    render(<ExtensionBulkActions target={target} selection={rows(1)} onClear={vi.fn()} barSlot={row} />);
+    await within(row).findByRole("button", { name: "Reconcile" });
+    expect(within(row).getAllByRole("button").map((button) => button.textContent)).toEqual(["Suspend", "Resume", "Reconcile"]);
+  });
+
+  it("holds the other actions while one is under review", async () => {
+    const row = slot();
+    render(<ExtensionBulkActions target={target} selection={rows(1)} onClear={vi.fn()} barSlot={row} />);
+    fireEvent.click(await within(row).findByRole("button", { name: "Reconcile" }));
+    const dialog = await screen.findByRole("dialog", { name: "Review Reconcile on 1 resource" });
+    fireEvent.click(within(row).getByRole("button", { name: "Suspend" }));
+    expect(within(row).getByRole("button", { name: "Suspend" }).getAttribute("aria-disabled")).toBe("true");
+    expect(dialog.isConnected).toBe(true);
+  });
+
+  it("keeps its own padding when the page gives it no row to sit in", async () => {
+    render(<ExtensionBulkActions target={target} selection={rows(1)} onClear={vi.fn()} />);
+    expect((await screen.findByTestId("bulk-count")).closest(".extension-bulk-bar")).not.toBeNull();
+  });
+});
 
 describe("bulk actions over an app's resource table", () => {
   it("asks once for the whole selection and names every resource in it", async () => {
@@ -206,6 +262,14 @@ describe("bulk actions over an app's resource table", () => {
     expect(succeeded).toContain("…");
     expect(succeeded.length).toBeLessThan(120);
     expect(result.getAttribute("data-status")).toBe("partial");
+  });
+
+  it("asks the host about a table row by its identity alone", async () => {
+    // A table row also carries its age and columns, and the host refuses a field it does not know.
+    const row = { namespace: "team", name: "app-0", age: "1d", columns: ["True"] } as BulkResource;
+    vi.mocked(inspectExtensionResource).mockResolvedValue(detailFor("app-0") as never);
+    render(<ExtensionBulkActions target={target} selection={[row]} onClear={() => {}} />);
+    await waitFor(() => expect(inspectExtensionResource).toHaveBeenCalledWith({ ...target, namespace: "team", name: "app-0" }));
   });
 
   it("does not offer an action the host does not list for this kind", async () => {
@@ -357,4 +421,59 @@ it("reveals distinct full escaped identities on focus and hover throughout a bul
     expect(field.textContent).toBe(field.getAttribute("title"));
     expect(field.textContent!.length).toBeGreaterThan(100);
   }
+});
+
+/** #101: on a protected cluster the run waits for the cluster's name, typed. */
+describe("bulk actions on a protected cluster (#101)", () => {
+  const ctx: ClusterContext = { name: "cluster/a", stableId: "a", key: "a", cluster: "a", server: "", isCurrent: true, sourceFile: "", authKind: "token" };
+
+  beforeEach(() => {
+    setContexts([ctx]);
+    setState(defaultState([ctx]));
+    setWorkspaceProtected(getState().currentId, true);
+  });
+  afterEach(() => {
+    resetContexts();
+    setState(defaultState([]));
+  });
+
+  it("holds the run until the cluster's name is typed, and forgets it with the review", async () => {
+    render(<ExtensionBulkActions target={target} selection={rows(3)} onClear={vi.fn()} />);
+    await openConfirmation();
+    const run = () => screen.getByRole("button", { name: "Reconcile 3 resources" }) as HTMLButtonElement;
+    const typed = () => screen.getByRole("textbox", { name: "Type cluster/a to confirm" }) as HTMLInputElement;
+    expect(screen.getByText("cluster/a is protected (workspace Default).")).toBeTruthy();
+    expect(run().disabled).toBe(true);
+
+    fireEvent.change(typed(), { target: { value: "cluster/a" } });
+    expect(run().disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await openConfirmation();
+    expect(typed().value).toBe("");
+    expect(run().disabled).toBe(true);
+
+    fireEvent.change(typed(), { target: { value: "cluster/a" } });
+    fireEvent.click(run());
+    await waitFor(() => expect(actOnExtensionResource).toHaveBeenCalledTimes(3));
+  });
+
+  it("asks for the name again when a new selection reaches a review left open by an emptied one", async () => {
+    const a: BulkResource[] = [{ namespace: "team", name: "a" }];
+    const b: BulkResource[] = [{ namespace: "team", name: "b" }];
+    const { rerender } = render(<ExtensionBulkActions target={target} selection={a} onClear={vi.fn()} />);
+    await openConfirmation();
+    fireEvent.change(screen.getByRole("textbox", { name: "Type cluster/a to confirm" }), { target: { value: "cluster/a" } });
+    expect((screen.getByRole("button", { name: "Reconcile 1 resource" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // The bar draws nothing for an empty selection, but stays mounted with the review open.
+    rerender(<ExtensionBulkActions target={target} selection={[]} onClear={vi.fn()} />);
+    expect(screen.queryByTestId("bulk-count")).toBeNull();
+    rerender(<ExtensionBulkActions target={target} selection={b} onClear={vi.fn()} />);
+    // Settled, so a disabled Run below is the name's doing and not "Loading actions…".
+    await waitFor(() => expect(screen.queryByText("Loading actions…")).toBeNull());
+
+    expect((screen.getByRole("textbox", { name: "Type cluster/a to confirm" }) as HTMLInputElement).value).toBe("");
+    expect((screen.getByRole("button", { name: "Reconcile 1 resource" }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });

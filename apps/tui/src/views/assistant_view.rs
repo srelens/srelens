@@ -97,6 +97,12 @@ impl SelectionRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragScrollZone {
+    Up { ticks: usize },
+    Down { ticks: usize },
+}
+
 pub struct AssistantViewState {
     pub context_name: String,
     pub messages: Vec<ChatMessage>,
@@ -117,13 +123,23 @@ pub struct AssistantViewState {
     pub expand_tools: bool,
     pub selection: Option<SelectionRange>,
     pub is_selecting: bool,
+    pub drag_scroll: Option<DragScrollZone>,
     pub last_viewport_rect: Cell<Rect>,
     pub plain_lines: RefCell<Vec<String>>,
     pub tool_chip_lines: RefCell<Vec<usize>>,
-    pub slash_suggestions: Vec<&'static crate::ai_skills::SkillDef>,
+    pub slash_suggestions: Vec<crate::ai_skills::SkillDef>,
     pub slash_suggestion_idx: usize,
     pub caveman_level: Option<crate::ai_skills::CavemanLevel>,
     pub task: Option<tokio::task::AbortHandle>,
+    /// Unique identifier for the current active conversation. Assigned lazily on
+    /// turn 1 to prevent orphan directories on context switches.
+    pub conversation_id: String,
+    /// Latest session ID returned by a local agent CLI (Claude Code, Codex or
+    /// Cursor) for its multi-turn resume.
+    pub cli_resume_id: Option<String>,
+    /// The agent this conversation's resume id belongs to; `None` before the
+    /// first turn. A different agent cannot resume it, so a switch starts over.
+    pub chat_agent: Option<srelens_agent::adapter::AgentKind>,
 }
 
 pub fn is_internal_meta_tool(tool: &str) -> bool {
@@ -173,6 +189,7 @@ impl AssistantViewState {
             expand_tools: false,
             selection: None,
             is_selecting: false,
+            drag_scroll: None,
             last_viewport_rect: Cell::new(Rect::default()),
             plain_lines: RefCell::new(Vec::new()),
             tool_chip_lines: RefCell::new(Vec::new()),
@@ -180,6 +197,9 @@ impl AssistantViewState {
             slash_suggestion_idx: 0,
             caveman_level: None,
             task: None,
+            conversation_id: uuid::Uuid::new_v4().to_string(),
+            cli_resume_id: None,
+            chat_agent: None,
         }
     }
 
@@ -217,7 +237,7 @@ impl AssistantViewState {
         if self.slash_suggestions.is_empty() {
             return false;
         }
-        let chosen = self.slash_suggestions[self.slash_suggestion_idx];
+        let chosen = self.slash_suggestions[self.slash_suggestion_idx].clone();
         self.input = format!("/{} ", chosen.command);
         self.input_cursor = None;
         self.slash_suggestions.clear();
@@ -364,6 +384,7 @@ impl AssistantViewState {
 
     pub fn start_selection(&mut self, line: usize, col: usize) {
         self.is_selecting = true;
+        self.drag_scroll = None;
         self.selection = Some(SelectionRange {
             start: TextPosition { line, col },
             end: TextPosition { line, col },
@@ -381,6 +402,7 @@ impl AssistantViewState {
     pub fn finish_selection(&mut self, line: usize, col: usize) {
         if self.is_selecting {
             self.is_selecting = false;
+            self.drag_scroll = None;
             if let Some(sel) = &mut self.selection {
                 sel.end = TextPosition { line, col };
                 if sel.start == sel.end {
@@ -393,6 +415,159 @@ impl AssistantViewState {
     pub fn clear_selection(&mut self) {
         self.is_selecting = false;
         self.selection = None;
+        self.drag_scroll = None;
+    }
+
+    pub fn mouse_down(&mut self, row: u16, col: u16) -> bool {
+        let vp = self.last_viewport_rect.get();
+        if row < vp.y || row >= vp.y + vp.height {
+            return false;
+        }
+        let screen_row = row.saturating_sub(vp.y) as usize;
+        let screen_col = col.saturating_sub(vp.x + 1) as usize;
+        let line_idx = self.effective_scroll() + screen_row;
+
+        if self.tool_chip_lines.borrow().contains(&line_idx) {
+            self.toggle_tools_expansion();
+            return true;
+        }
+
+        self.start_selection(line_idx, screen_col);
+        true
+    }
+
+    pub fn mouse_drag(&mut self, row: u16, col: u16) {
+        if !self.is_selecting {
+            return;
+        }
+        let vp = self.last_viewport_rect.get();
+        if row < vp.y {
+            let distance = vp.y.saturating_sub(row) as usize;
+            let step = distance.clamp(1, 4);
+            self.scroll_up(step);
+            self.drag_scroll = Some(DragScrollZone::Up { ticks: 0 });
+            let cur_line = self.effective_scroll();
+            if let Some(sel) = &mut self.selection {
+                sel.end = TextPosition {
+                    line: cur_line,
+                    col: 0,
+                };
+            }
+        } else if row >= vp.y + vp.height {
+            let distance = row.saturating_sub(vp.y + vp.height).saturating_add(1) as usize;
+            let step = distance.clamp(1, 4);
+            self.scroll_down(step);
+            self.drag_scroll = Some(DragScrollZone::Down { ticks: 0 });
+            let plain = self.plain_lines.borrow();
+            let max_line = plain
+                .iter()
+                .rposition(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| plain.len().saturating_sub(1));
+            let cur_line =
+                (self.effective_scroll() + vp.height.saturating_sub(1) as usize).min(max_line);
+            if let Some(sel) = &mut self.selection {
+                sel.end = TextPosition {
+                    line: cur_line,
+                    col: usize::MAX,
+                };
+            }
+        } else {
+            self.drag_scroll = None;
+            let screen_row = row.saturating_sub(vp.y) as usize;
+            let screen_col = col.saturating_sub(vp.x + 1) as usize;
+            let line_idx = self.effective_scroll() + screen_row;
+            self.update_selection(line_idx, screen_col);
+        }
+    }
+
+    pub fn mouse_up(&mut self, row: u16, col: u16) -> Option<String> {
+        self.drag_scroll = None;
+        if !self.is_selecting {
+            return None;
+        }
+        self.is_selecting = false;
+
+        let vp = self.last_viewport_rect.get();
+        if row >= vp.y && row < vp.y + vp.height {
+            let screen_row = row.saturating_sub(vp.y) as usize;
+            let screen_col = col.saturating_sub(vp.x + 1) as usize;
+            let line_idx = self.effective_scroll() + screen_row;
+            if let Some(sel) = &mut self.selection {
+                sel.end = TextPosition {
+                    line: line_idx,
+                    col: screen_col,
+                };
+            }
+        }
+
+        if let Some(sel) = &self.selection {
+            if sel.start == sel.end {
+                self.selection = None;
+                return None;
+            }
+        }
+
+        self.get_selected_text()
+            .map(|s| s.trim_end_matches('\n').to_string())
+    }
+
+    pub fn finish_implicit_release(&mut self) -> Option<String> {
+        self.drag_scroll = None;
+        if !self.is_selecting {
+            return None;
+        }
+        self.is_selecting = false;
+
+        if let Some(sel) = &self.selection {
+            if sel.start == sel.end {
+                self.selection = None;
+                return None;
+            }
+        }
+
+        self.get_selected_text()
+            .map(|s| s.trim_end_matches('\n').to_string())
+    }
+
+    pub fn tick_drag_scroll(&mut self) {
+        if !self.is_selecting || self.selection.is_none() {
+            self.drag_scroll = None;
+            return;
+        }
+        let vp = self.last_viewport_rect.get();
+        match self.drag_scroll {
+            Some(DragScrollZone::Up { ref mut ticks }) => {
+                *ticks = ticks.saturating_add(1);
+                let step = (1 + *ticks / 2).min(8);
+                self.scroll_up(step);
+                let cur_line = self.effective_scroll();
+                if let Some(sel) = &mut self.selection {
+                    sel.end = TextPosition {
+                        line: cur_line,
+                        col: 0,
+                    };
+                }
+            }
+            Some(DragScrollZone::Down { ref mut ticks }) => {
+                *ticks = ticks.saturating_add(1);
+                let step = (1 + *ticks / 2).min(8);
+                self.scroll_down(step);
+                let plain = self.plain_lines.borrow();
+                let max_line = plain
+                    .iter()
+                    .rposition(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| plain.len().saturating_sub(1));
+                let cur_line =
+                    (self.effective_scroll() + vp.height.saturating_sub(1) as usize).min(max_line);
+                if let Some(sel) = &mut self.selection {
+                    sel.end = TextPosition {
+                        line: cur_line,
+                        col: usize::MAX,
+                    };
+                }
+            }
+            None => {}
+        }
     }
 
     pub fn get_selected_text(&self) -> Option<String> {
@@ -661,10 +836,60 @@ impl AssistantViewState {
         }
     }
 
-    pub fn clear_conversation(&mut self) {
+    /// Start the agent's side of the conversation over: a new conversation id,
+    /// no resume id, no owning agent, a fresh history for srelens's own agent,
+    /// and the old Cursor chat directory and Copilot session removed. The
+    /// transcript on screen stays. Returns the old conversation id.
+    pub fn reset_agent_chat(&mut self) -> String {
+        self.reset_agent_chat_in(srelens_agent::copilot_home())
+    }
+
+    /// The Copilot session this conversation is held in, if Copilot is its
+    /// agent: what goes from Copilot's own store with the conversation.
+    pub fn copilot_session(&self) -> Option<&str> {
+        (self.chat_agent == Some(srelens_agent::adapter::AgentKind::Copilot))
+            .then_some(self.cli_resume_id.as_deref())?
+    }
+
+    /// [`Self::reset_agent_chat`], with Copilot's home given.
+    pub fn reset_agent_chat_in(&mut self, copilot_home: Option<std::path::PathBuf>) -> String {
+        let old_id = std::mem::replace(&mut self.conversation_id, uuid::Uuid::new_v4().to_string());
+        // The session a Copilot conversation was held in, and where it is kept.
+        let copilot = copilot_home.zip(self.copilot_session().map(str::to_string));
+        self.cli_resume_id = None;
+        self.chat_agent = None;
+        // A new Arc, not the old one emptied: a native turn that was aborted
+        // but still writes lands in the old history, not the new conversation.
+        self.native_history = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let chat_root = crate::agent::process_cursor_chats_root();
+        let old_id_clone = old_id.clone();
+        let remove = move || {
+            if let Ok(dir) = srelens_agent::cursor_chat_dir(&chat_root, &old_id_clone) {
+                let _ = srelens_agent::remove_cursor_chats(&dir);
+            }
+            if let Some((home, session)) = copilot {
+                let _ = srelens_agent::remove_copilot_session(&home, &session);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let lock_id = old_id.clone();
+            handle.spawn(async move {
+                let lock = crate::agent::conversation_lock(&lock_id);
+                let _guard = lock.lock().await;
+                remove();
+            });
+        } else {
+            remove();
+        }
+        old_id
+    }
+
+    pub fn clear_conversation(&mut self) -> String {
         if let Some(h) = self.task.take() {
             h.abort();
         }
+        let old_id = self.reset_agent_chat();
+
         let content = if self.context_name.is_empty() {
             "Hello! I am your SRElens AI Assistant. I can analyze pod crashes, diagnose cluster events, inspect configurations, and suggest Kubernetes remediation actions. Type your prompt below:".to_string()
         } else {
@@ -687,9 +912,7 @@ impl AssistantViewState {
         self.busy_start = None;
         self.scroll_offset = 0;
         self.auto_scroll = true;
-        if let Ok(mut hist) = self.native_history.try_lock() {
-            hist.clear();
-        }
+        old_id
     }
 
     pub fn export_to_markdown(&self, provider_name: &str, model_name: &str) -> String {
@@ -814,6 +1037,9 @@ impl AssistantViewState {
     pub fn tick(&mut self) {
         if self.is_busy {
             self.spinner_frame = (self.spinner_frame + 1) % 10;
+        }
+        if self.is_selecting && self.selection.is_some() {
+            self.tick_drag_scroll();
         }
     }
 
@@ -1014,9 +1240,26 @@ pub fn render_assistant_view(
     state: &AssistantViewState,
     settings: &crate::ai_config::AiSettings,
 ) {
-    let prov = settings.default_provider;
-    let prov_name = crate::ai_config::provider_display_name(prov);
-    let model = settings.get_model(prov);
+    let agent = settings.agent;
+    // A local agent has its own model (or Default); srelens's own agent runs
+    // on the chosen provider.
+    let route = if agent == srelens_agent::adapter::AgentKind::Srelens {
+        let prov = settings.default_provider;
+        format!(
+            "{} · {} · {}",
+            agent.label(),
+            crate::ai_config::provider_display_name(prov),
+            settings.get_model(prov)
+        )
+    } else {
+        format!(
+            "{} · {}",
+            agent.label(),
+            settings
+                .get_agent_model(agent)
+                .unwrap_or_else(|| "Default".to_string())
+        )
+    };
     let token_hint = state
         .messages
         .iter()
@@ -1043,19 +1286,24 @@ pub fn render_assistant_view(
         Some(lvl) => format!(" [🦖 CAVEMAN: {}]", lvl.display_name().to_uppercase()),
         None => String::new(),
     };
+    let persona_tag = match settings.persona.as_deref().and_then(crate::ai_personas::find) {
+        Some(p) if p.read_only => format!(" [{} · read-only]", p.name),
+        Some(p) => format!(" [{}]", p.name),
+        None => String::new(),
+    };
     let back_or_cancel = if state.is_busy {
         "<Ctrl+c> Cancel, <Esc> Back"
     } else {
         "<Esc> Back"
     };
     let title = format!(
-        " SRElens AI Assistant{}{}[{} - {}] [{}{}, {}, <Ctrl+o> Save, <Ctrl+l> Clear, <Ctrl+s> Settings, {}] ",
-        cluster_tag, caveman_tag, prov_name, model, token_hint, copy_hint, tools_hint, back_or_cancel
+        " SRElens AI Assistant{}{}{}[{}] [{}{}, {}, <Ctrl+o> Save, <Ctrl+l> Clear, <Ctrl+s> Settings, {}] ",
+        cluster_tag, persona_tag, caveman_tag, route, token_hint, copy_hint, tools_hint, back_or_cancel
     );
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Theme::ACCENT));
+        .border_style(Style::default().fg(Theme::BORDER_FOCUS));
 
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -1566,7 +1814,7 @@ pub fn render_assistant_view(
 
         let popup_block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Theme::ACCENT))
+            .border_style(Style::default().fg(Theme::BORDER_FOCUS))
             .title(Span::styled(
                 popup_title,
                 Style::default()
@@ -3025,5 +3273,62 @@ Events: FailedScheduling from optimize-scheduler:
             last_msg.content,
             "Step 1 done.\n\nStep 2 done.\n\nFinal answer."
         );
+    }
+
+    #[test]
+    fn test_mouse_down_and_drag_selection_lifecycle() {
+        let mut state = AssistantViewState::new();
+        state.last_viewport_rect.set(Rect::new(0, 5, 80, 20));
+        *state.plain_lines.borrow_mut() = (0..50).map(|i| format!("Line {:02}", i)).collect();
+        state.last_max_scroll.set(30);
+        state.auto_scroll = false;
+        state.scroll_offset = 0;
+
+        // Click outside viewport returns false and does not start selection
+        assert!(!state.mouse_down(2, 10));
+        assert!(!state.is_selecting);
+
+        // Click inside viewport starts selection
+        assert!(state.mouse_down(10, 5)); // row 10 (vp.y=5, so screen_row 5)
+        assert!(state.is_selecting);
+        assert_eq!(state.drag_scroll, None);
+
+        // Drag inside viewport updates selection
+        state.mouse_drag(12, 10);
+        assert_eq!(state.drag_scroll, None);
+        let sel = state.selection.as_ref().unwrap();
+        assert_eq!(sel.end.line, 7); // scroll 0 + screen_row (12 - 5) = 7
+
+        // Drag above top boundary triggers scroll up and Up zone
+        state.scroll_offset = 10;
+        state.auto_scroll = false;
+        state.mouse_drag(2, 5); // 3 rows above vp.y=5
+        assert_eq!(state.drag_scroll, Some(DragScrollZone::Up { ticks: 0 }));
+        assert_eq!(state.scroll_offset, 7); // 10 - clamp(3, 1, 4) = 7
+        assert_eq!(state.selection.as_ref().unwrap().end.line, 7);
+        assert_eq!(state.selection.as_ref().unwrap().end.col, 0);
+
+        // Stationary hold: tick accelerates ramp
+        state.tick();
+        assert_eq!(state.drag_scroll, Some(DragScrollZone::Up { ticks: 1 }));
+        assert_eq!(state.scroll_offset, 6); // step = 1 + 1/2 = 1
+
+        state.tick();
+        assert_eq!(state.drag_scroll, Some(DragScrollZone::Up { ticks: 2 }));
+        assert_eq!(state.scroll_offset, 4); // step = 1 + 2/2 = 2
+
+        // Mouse up outside keeps boundary end col
+        let text = state.mouse_up(2, 5);
+        assert!(!state.is_selecting);
+        assert_eq!(state.drag_scroll, None);
+        assert!(text.is_some());
+
+        // Esc / clear_selection clears all state including drag_scroll
+        state.start_selection(0, 0);
+        state.drag_scroll = Some(DragScrollZone::Up { ticks: 5 });
+        state.clear_selection();
+        assert!(!state.is_selecting);
+        assert_eq!(state.selection, None);
+        assert_eq!(state.drag_scroll, None);
     }
 }

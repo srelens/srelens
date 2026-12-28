@@ -1,13 +1,16 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   getManifest,
+  getObject,
   listNodes,
   applyManifest,
   diffManifest,
+  diffSecret,
   validateManifest,
   parseResourceVersion,
   listEvents,
   listResource,
+  getSecret,
   redactSecretManifest,
 } from "./manifest";
 
@@ -29,6 +32,38 @@ describe("getManifest", () => {
       Promise.reject(new Error("not found")),
     );
     expect(out.error).toContain("not found");
+  });
+});
+
+describe("getObject", () => {
+  it("sends no group, version or plural for a built-in kind", async () => {
+    const invoke = vi.fn().mockResolvedValue({ object: { kind: "Pod" } });
+    await getObject("kind-dev", "Pod", "default", "web-1", invoke);
+    expect(invoke).toHaveBeenCalledWith("k8s.getObject", {
+      context: "kind-dev",
+      kind: "Pod",
+      namespace: "default",
+      name: "web-1",
+    });
+  });
+
+  it("forwards a custom resource's group, version and plural", async () => {
+    const invoke = vi.fn().mockResolvedValue({ object: { kind: "Application" } });
+    const out = await getObject("kind-dev", "Application", "argocd", "guestbook", invoke, {
+      group: "argoproj.io",
+      version: "v1alpha1",
+      plural: "applications",
+    });
+    expect(invoke).toHaveBeenCalledWith("k8s.getObject", {
+      context: "kind-dev",
+      kind: "Application",
+      namespace: "argocd",
+      name: "guestbook",
+      group: "argoproj.io",
+      version: "v1alpha1",
+      plural: "applications",
+    });
+    expect(out.object).toEqual({ kind: "Application" });
   });
 });
 
@@ -171,6 +206,24 @@ describe("diffManifest", () => {
     const out = await diffManifest("ctx", "kind: ConfigMap", "team-a", invoke);
     expect(invoke).toHaveBeenCalledWith("k8s.diffManifest", { context: "ctx", yaml: "kind: ConfigMap", namespace: "team-a" });
     expect(out.documents?.[0].currentResourceVersion).toBe("9");
+  });
+});
+
+describe("diffSecret", () => {
+  it("calls the gated k8s.diffSecret for the one Secret it names, and returns its documents", async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      documents: [{ kind: "Secret", name: "db", exists: true, changed: true, rows: [], currentResourceVersion: "3" }],
+    });
+    const out = await diffSecret("ctx", "team-a", "db", "kind: Secret", invoke);
+    expect(invoke).toHaveBeenCalledWith("k8s.diffSecret", { context: "ctx", namespace: "team-a", name: "db", yaml: "kind: Secret" });
+    expect(out.documents?.[0].changed).toBe(true);
+  });
+
+  it("returns a refusal as an error, not as no changes", async () => {
+    const invoke = vi.fn().mockRejectedValue(new Error("consent denied for k8s.diffSecret"));
+    const out = await diffSecret("ctx", "team-a", "db", "kind: Secret", invoke);
+    expect(out.documents).toBeUndefined();
+    expect(out.error).toContain("consent denied");
   });
 });
 
@@ -367,5 +420,28 @@ describe("redactSecretManifest", () => {
       expect(out.yaml).toBeUndefined();
       expect(out.error).not.toContain(FIXTURE_VALUE);
     });
+  });
+});
+
+describe("getSecret", () => {
+  it("returns the values, the annotations and the manifest k8s.getSecret answered with", async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      data: { token: FIXTURE_VALUE },
+      annotations: { note: "annotation-fixture" },
+      yaml: "apiVersion: v1\nkind: Secret\n",
+    });
+    const out = await getSecret("kind-dev", "default", "s-1", invoke);
+    expect(invoke).toHaveBeenCalledWith("k8s.getSecret", { context: "kind-dev", namespace: "default", name: "s-1" });
+    expect(out).toEqual({
+      data: { token: FIXTURE_VALUE },
+      annotations: { note: "annotation-fixture" },
+      yaml: "apiVersion: v1\nkind: Secret\n",
+    });
+  });
+
+  it("normalises errors", async () => {
+    const out = await getSecret("c", "ns", "x", () => Promise.reject(new Error("forbidden")));
+    expect(out.error).toContain("forbidden");
+    expect(out.data).toBeUndefined();
   });
 });

@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Popover } from "radix-ui";
-import { Command } from "cmdk";
+import { Command, useCommandState } from "cmdk";
 import { cx } from "./cx";
 import { OptionCheck } from "./OptionCheck";
 import { usePortalContainer } from "./portal";
@@ -20,6 +20,11 @@ export function optionLabel(option: ComboboxOption): string {
 const AT_START = 1;
 const AT_WORD = 0.8;
 const INSIDE = 0.6;
+/** Below every match, so that Enter takes an option before the text as typed. */
+const AS_TYPED = 0.1;
+
+/** The value of the row that takes the text as typed. No option is a control character. */
+const CUSTOM = "\u0000";
 
 /** A letter, a digit, or an accent stored after its letter — anything a word is made of. */
 const WORD_CHAR = /^[\p{L}\p{N}\p{M}]$/u;
@@ -60,6 +65,7 @@ function placeIn(text: string, needle: string): number {
 export function pickerFilter(value: string, search: string, keywords?: string[]): number {
   const needle = search.trim().toLowerCase();
   if (needle === "") return AT_START;
+  if (value === CUSTOM) return AS_TYPED;
   let best = 0;
   for (const text of [value, ...(keywords ?? [])]) {
     best = Math.max(best, placeIn(text.toLowerCase(), needle));
@@ -67,7 +73,29 @@ export function pickerFilter(value: string, search: string, keywords?: string[])
   return best;
 }
 
+/** Highlights the row with this value: the one Enter takes. */
+const Highlight = createContext<(value: string) => void>(() => {});
+
+/** cmdk's root, with its highlight within reach of the rows. Gone, and so reset, when the popover closes. */
+function PickerCommand({ children }: { children: ReactNode }) {
+  const [row, setRow] = useState("");
+  return (
+    <Highlight.Provider value={setRow}>
+      <Command filter={pickerFilter} value={row} onValueChange={setRow}>{children}</Command>
+    </Highlight.Provider>
+  );
+}
+
+/** Above a dialog's layer (z-50), for a picker opened from inside one. */
+const DIALOG_PICKER_Z = 55;
+
 export interface PickerProps {
+  /** Under the search box, above the list — tabs between two kinds of row. */
+  header?: ReactNode;
+  /** What an empty list says; "No results" unless the caller knows better. */
+  empty?: ReactNode;
+  /** Told when the popover opens or closes. */
+  onOpenChange?: (open: boolean) => void;
   /** A row under the list, ruled off from it — counts and list-wide actions. */
   footer?: ReactNode;
   /** What the trigger says about the current state — a value, a count, a stand-in. */
@@ -113,8 +141,19 @@ export interface PickerProps {
  * search box holds a filter rather than anything the reader would mind losing.
  * Outside a scope nothing changes at all. (#357)
  */
-export function Picker({ summary, ariaLabel, ariaInvalid, ariaRequired, ariaDescribedBy, searchPlaceholder = "Search…", className, footer, children }: PickerProps) {
-  const [open, setOpen] = useState(false);
+export function Picker({ summary, ariaLabel, ariaInvalid, ariaRequired, ariaDescribedBy, searchPlaceholder = "Search…", className, footer, header, empty, onOpenChange, children }: PickerProps) {
+  const [open, setOpenState] = useState(false);
+  // Opened from inside a dialog, the list has to stand above that dialog: a
+  // popover sits below a dialog's layer (45 to its 50), which is right for
+  // one opened from the page, and drew one opened from a dialog behind the
+  // dialog it came from — open, and unreachable. Read when it opens.
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [inDialog, setInDialog] = useState(false);
+  const setOpen = (next: boolean) => {
+    if (next) setInDialog(trigger.current?.closest('[role="dialog"]') != null);
+    setOpenState(next);
+    onOpenChange?.(next);
+  };
   const container = usePortalContainer();
 
   return (
@@ -125,7 +164,7 @@ export function Picker({ summary, ariaLabel, ariaInvalid, ariaRequired, ariaDesc
             aria-expanded, aria-controls and data-state; the combobox role is
             ours, because a popover full of options is not the generic dialog
             Radix assumes. */}
-        <button type="button" role="combobox" aria-label={ariaLabel} aria-invalid={ariaInvalid || undefined} aria-required={ariaRequired || undefined} aria-describedby={ariaDescribedBy} className={cx("btn justify-between", className)} style={{ borderColor: "var(--control-line)" }}>
+        <button ref={trigger} type="button" role="combobox" aria-label={ariaLabel} aria-invalid={ariaInvalid || undefined} aria-required={ariaRequired || undefined} aria-describedby={ariaDescribedBy} className={cx("btn justify-between", className)} style={{ borderColor: "var(--control-line)" }}>
           <span className="min-w-0 truncate">{summary}</span>
           {/* Inline rather than an icon-set import: the kit takes no dependency
               on lucide, and these are the only two glyphs it needs. */}
@@ -145,9 +184,9 @@ export function Picker({ summary, ariaLabel, ariaInvalid, ariaRequired, ariaDesc
           // is the box the collision logic measures, so the panel would flip
           // and shift against nothing. Relative rather than static keeps the
           // stylesheet's z-index doing its job.
-          style={{ position: "relative" }}
+          style={{ position: "relative", ...(inDialog ? { zIndex: DIALOG_PICKER_Z } : {}) }}
         >
-          <Command filter={pickerFilter}>
+          <PickerCommand>
             <div className="rule-b flex items-center gap-1.5 px-2 py-1.5">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0 text-faint">
                 <circle cx="11" cy="11" r="7" stroke="currentColor" strokeWidth="2" />
@@ -158,21 +197,35 @@ export function Picker({ summary, ariaLabel, ariaInvalid, ariaRequired, ariaDesc
                 className="w-full bg-transparent text-[0.8125rem] outline-none placeholder:text-faint"
               />
             </div>
+            {filled(header) && <div className="rule-b px-2 py-1.5">{header}</div>}
             {/* Capped and scrolling: the whole reason to reach for this over a
                 plain select is that the option set is too long to show. */}
             <Command.List className="scroll max-h-[240px]">
-              <Command.Empty className="px-3 py-4 text-center text-[0.75rem] text-faint">No results</Command.Empty>
+              <Command.Empty className="px-3 py-4 text-center text-[0.75rem] text-faint">{empty ?? "No results"}</Command.Empty>
               {children(() => setOpen(false))}
             </Command.List>
             {filled(footer) && (
               // Ruled off above rather than below: it belongs to the list, and
               // the rule is what stops it reading as one more option.
-              <div className="rule-t flex items-center gap-1.5 px-2 py-1.5">{footer}</div>
+              <div className="rule-t flex flex-wrap items-center gap-1.5 px-2 py-1.5">{footer}</div>
             )}
-          </Command>
+          </PickerCommand>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
+  );
+}
+
+/**
+ * Rows under a heading — a picker that offers two kinds of thing, such as
+ * namespace collections above namespaces. A search that leaves a group no
+ * rows hides its heading with them.
+ */
+export function PickerGroup({ heading, children }: { heading: string; children: ReactNode }) {
+  return (
+    <Command.Group heading={heading} className="picker-group">
+      {children}
+    </Command.Group>
   );
 }
 
@@ -255,4 +308,27 @@ export function PickerRow({ value, label, checked, onSelect, mark = "check", tra
       {filled(trailing) && trailing}
     </Command.Item>
   );
+}
+
+/**
+ * The row that takes what was typed as the value, when it is not an option's.
+ * `label` names the row, or answers null for text that cannot be one.
+ */
+export function PickerCustomRow({ taken, label, onSelect }: {
+  /** Whether an option already carries this value. */
+  taken: (typed: string) => boolean;
+  label: (typed: string) => string | null;
+  onSelect: (typed: string) => void;
+}) {
+  const typed = useCommandState((state) => state.search).trim();
+  const said = typed === "" || taken(typed) ? null : label(typed);
+  // cmdk highlights the first row before it has drawn one that is new, so when
+  // this is the only row it would leave Enter with nothing to take.
+  const highlight = useContext(Highlight);
+  const alone = useCommandState((state) => !state.value && state.filtered.count === 1);
+  useEffect(() => {
+    if (said !== null && alone) highlight(CUSTOM);
+  }, [said, alone, highlight]);
+  if (said === null) return null;
+  return <PickerRow value={CUSTOM} label={said} checked={false} onSelect={() => onSelect(typed)} />;
 }

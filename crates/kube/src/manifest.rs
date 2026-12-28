@@ -9,6 +9,7 @@ use kube::core::{discovery::Scope, ApiResource, GroupVersionKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 
 use crate::client_cache::ClientCache;
@@ -114,16 +115,7 @@ pub fn align_rows(current: &str, proposed: &str) -> Vec<DiffRow> {
 /// Split a multi-document YAML string into parsed JSON values, skipping empty
 /// or whitespace/comment-only documents. Single source of truth for apply-all.
 pub fn split_documents(yaml: &str) -> Result<Vec<serde_json::Value>, CapabilityError> {
-    let mut out = Vec::new();
-    for doc in serde_yaml::Deserializer::from_str(yaml) {
-        let value = serde_json::Value::deserialize(doc)
-            .map_err(|e| CapabilityError::Handler(format!("parse yaml: {e}")))?;
-        if value.is_null() {
-            continue;
-        }
-        out.push(value);
-    }
-    Ok(out)
+    yaml::documents(yaml).map_err(|e| CapabilityError::Handler(format!("parse yaml: {e}")))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -183,26 +175,84 @@ pub fn api_resource_for_api_version(api_version: &str, kind: &str) -> Option<Api
 
 /// Resolve the (ApiResource, namespaced) for a request: a dynamic CRD GVK if
 /// group/version/plural are supplied, else the static `gvk_for` table.
+#[allow(dead_code)]
 fn resolve_api_resource(input: &ManifestIn) -> Result<(ApiResource, bool), CapabilityError> {
-    if let (Some(g), Some(v), Some(p)) = (
+    resolve_kind(
+        &input.kind,
+        input.namespace.as_deref(),
         input.group.as_deref(),
         input.version.as_deref(),
         input.plural.as_deref(),
-    ) {
-        let namespaced = input
-            .namespace
-            .as_deref()
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
-        Ok((
-            crate::crds::custom_api_resource(g, v, &input.kind, p),
-            namespaced,
-        ))
-    } else {
-        let (gvk, namespaced) = gvk_for(&input.kind)
-            .ok_or_else(|| CapabilityError::Handler(format!("unsupported kind: {}", input.kind)))?;
-        Ok((ApiResource::from_gvk(&gvk), namespaced))
+    )
+}
+
+/// The one resolver `getObject`, `getManifest` and `listResource` share, so a
+/// kind one of them can reach the others can too (#932). `deleteResource`
+/// resolves through it as well (#1025), so what can be listed can be deleted.
+///
+/// With group, version and plural all given it is a custom resource, built
+/// from them; its scope is not known here, so a namespace given means
+/// namespaced and none means cluster-wide — which for a list is also "every
+/// namespace". Otherwise the kind must be in the built-in table, and the
+/// refusal says what to pass for one that is not: an agent that is told only
+/// "unsupported kind" does not learn that the tool can read it.
+pub(crate) fn resolve_kind(
+    kind: &str,
+    namespace: Option<&str>,
+    group: Option<&str>,
+    version: Option<&str>,
+    plural: Option<&str>,
+) -> Result<(ApiResource, bool), CapabilityError> {
+    if let (Some(g), Some(v), Some(p)) = (group, version, plural) {
+        // Each becomes a path segment of the request, so each must be a name
+        // Kubernetes could have given it; the core group is the empty one.
+        use crate::collections::{check_name, NameRule};
+        for (what, value, rule) in [
+            ("group", g, NameRule::Subdomain),
+            ("version", v, NameRule::Label),
+            ("plural", p, NameRule::Label),
+        ] {
+            if !(what == "group" && value.is_empty()) {
+                check_name(value, rule)
+                    .map_err(|why| CapabilityError::Handler(format!("{what} {value:?} is not valid: {why}")))?;
+            }
+        }
+        let namespaced = namespace.is_some_and(|s| !s.is_empty());
+        // The plural decides what the request reaches; the caller's kind is
+        // only a label. Where the group and plural are a built-in kind's, that
+        // kind is the identity, so every check made on it — a Secret's values
+        // being blanked above all — sees what is actually being read.
+        let kind = match gvk_for(p) {
+            Some((gvk, _)) if gvk.group == g => gvk.kind,
+            _ => kind.to_string(),
+        };
+        return Ok((crate::crds::custom_api_resource(g, v, &kind, p), namespaced));
     }
+    let (gvk, namespaced) = gvk_for(kind).ok_or_else(|| {
+        CapabilityError::Handler(format!(
+            "unsupported kind: {kind}; for a custom resource, pass its group, version and plural \
+             (e.g. group \"traefik.io\", version \"v1alpha1\", plural \"ingressroutes\")"
+        ))
+    })?;
+    Ok((ApiResource::from_gvk(&gvk), namespaced))
+}
+
+/// Resolve the (ApiResource, namespaced) dynamically using ClientCache, with fallback to discovery.
+async fn resolve_manifest_in(
+    cache: &ClientCache,
+    input: &ManifestIn,
+) -> Result<(ApiResource, bool), CapabilityError> {
+    cache
+        .resolve_resource(
+            &input.context,
+            &input.kind,
+            input.group.as_deref(),
+            input.version.as_deref(),
+            input.plural.as_deref(),
+            input.namespace.as_deref().is_some_and(|ns| !ns.is_empty()),
+        )
+        .await
+        .map_err(CapabilityError::Handler)
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -265,6 +315,14 @@ fn check_selectors(input: &ListResourceIn) -> Result<(), CapabilityError> {
             )));
         }
     }
+    if let Some(ref filter) = input.field_filter {
+        if filter.len() > MAX_FIELDS {
+            return Err(CapabilityError::InvalidInput(format!(
+                "fieldFilter: {} filters requested, at most {MAX_FIELDS}",
+                filter.len()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -278,10 +336,23 @@ fn readable_object(
     obj.metadata.managed_fields = None;
     let mut object =
         serde_json::to_value(obj).map_err(|e| CapabilityError::Handler(e.to_string()))?;
-    if ar.kind == "Secret" && ar.group.is_empty() {
+    if is_core_secret(ar) {
         crate::secrets::redact_secret_data(&mut object);
     }
     Ok(object)
+}
+
+/// Whether a resolved resource is the core `Secret`, whose values the
+/// ungated readers blank.
+///
+/// By the plural as well as the kind, because the plural is what the request
+/// is sent to. A caller naming a custom resource supplies both, and the kind
+/// is only a label the API server never checks: `kind: "Anything"` with an
+/// empty group, `v1` and plural `secrets` reads core Secrets. `resolve_kind`
+/// already puts the real kind back for a built-in plural; this is the second
+/// lock on the same door, at the place the values leave.
+fn is_core_secret(ar: &ApiResource) -> bool {
+    ar.group.is_empty() && (ar.kind == "Secret" || ar.plural == "secrets")
 }
 
 /// Each requested path mapped to what it lands on — a scalar, a map or a
@@ -338,11 +409,14 @@ pub fn get_object_capability(cache: Arc<ClientCache>) -> Capability {
          path, with null where the object has none. To read a field across many objects, use \
          k8s.listResource with `fields` instead of calling this once per object.",
         Annotations::READ_ONLY,
-        move |GetObjectIn { target: input, fields }: GetObjectIn| {
+        move |GetObjectIn {
+                  target: input,
+                  fields,
+              }: GetObjectIn| {
             let cache = cache.clone();
             async move {
                 check_fields(&fields)?;
-                let (ar, namespaced) = resolve_api_resource(&input)?;
+                let (ar, namespaced) = resolve_manifest_in(&cache, &input).await?;
                 let client = cache
                     .get(&input.context)
                     .await
@@ -530,18 +604,50 @@ pub fn gvk_for(kind: &str) -> Option<(GroupVersionKind, bool)> {
 /// Secret's `data`, `stringData` and annotations reached any MCP client
 /// outside the consent-gated `k8s.getSecret`.
 ///
-/// Only a Secret takes the JSON round trip. `serde_json::Value` sorts a map's
-/// keys, so routing every kind through it would reorder every manifest the
-/// editor and the detail pane show, for no gain on a resource that carries
-/// nothing to redact.
-fn manifest_yaml(obj: &DynamicObject, ar: &ApiResource) -> Result<String, CapabilityError> {
-    if ar.kind == "Secret" && ar.group.is_empty() {
+/// The object comes in as [`get_in_server_order`] read it and leaves through
+/// [`readable_manifest`], so the YAML reads in the server's order. Only a
+/// Secret takes the JSON round trip, which sorts its keys:
+/// `serde_json::Value`'s maps are `BTreeMap`s.
+fn manifest_yaml(object: yaml::Mapping, ar: &ApiResource) -> Result<String, CapabilityError> {
+    let ordered = readable_manifest(object);
+    if is_core_secret(ar) {
         let mut object =
-            serde_json::to_value(obj).map_err(|e| CapabilityError::Handler(e.to_string()))?;
+            serde_json::to_value(&ordered).map_err(|e| CapabilityError::Handler(e.to_string()))?;
         crate::secrets::redact_secret_data(&mut object);
-        return serde_yaml::to_string(&object).map_err(|e| CapabilityError::Handler(e.to_string()));
+        return yaml::to_string(&object).map_err(|e| CapabilityError::Handler(e.to_string()));
     }
-    serde_yaml::to_string(obj).map_err(|e| CapabilityError::Handler(e.to_string()))
+    yaml::to_string(&ordered).map_err(|e| CapabilityError::Handler(e.to_string()))
+}
+
+/// GET `name` through `api` as the map the API server sent, in its key order,
+/// as Freelens and Lens show a manifest (#1046). `api.get` decodes into a
+/// `DynamicObject` and loses that order: `ObjectMeta` serializes its fields
+/// alphabetically and the rest is a `serde_json::Value`, whose maps are
+/// `BTreeMap`s.
+pub async fn get_in_server_order(
+    api: Api<DynamicObject>,
+    name: &str,
+) -> kube::Result<yaml::Mapping> {
+    let request = kube::core::Request::new(api.resource_url())
+        .get(name, &kube::api::GetParams::default())
+        .map_err(kube::Error::BuildRequest)?;
+    api.into_client().request(request).await
+}
+
+/// `object` as a reader wants it: `managedFields` dropped, `apiVersion` and
+/// `kind` on top as kubectl prints them, every other key where it was.
+pub fn readable_manifest(mut object: yaml::Mapping) -> yaml::Mapping {
+    if let Some(metadata) = object.get_mut("metadata").and_then(|m| m.as_mapping_mut()) {
+        metadata.shift_remove("managedFields");
+    }
+    let mut ordered = yaml::Mapping::new();
+    for key in ["apiVersion", "kind"] {
+        if let Some(value) = object.shift_remove(key) {
+            ordered.insert(key.into(), value);
+        }
+    }
+    ordered.extend(object);
+    ordered
 }
 
 /// `k8s.getManifest` — return a resource's manifest as YAML.
@@ -553,7 +659,7 @@ pub fn get_manifest_capability(cache: Arc<ClientCache>) -> Capability {
         move |input: ManifestIn| {
             let cache = cache.clone();
             async move {
-                let (ar, namespaced) = resolve_api_resource(&input)?;
+                let (ar, namespaced) = resolve_manifest_in(&cache, &input).await?;
                 let client = cache
                     .get(&input.context)
                     .await
@@ -568,18 +674,64 @@ pub fn get_manifest_capability(cache: Arc<ClientCache>) -> Capability {
                 } else {
                     Api::all_with(client, &ar)
                 };
-                let mut obj = tokio::time::timeout(request_timeout(), api.get(&input.name))
-                    .await
-                    .map_err(|_| CapabilityError::Handler("get manifest timed out".into()))?
-                    .map_err(|e| CapabilityError::Handler(e.to_string()))?;
-                // Drop noisy server-managed fields for a readable manifest.
-                obj.metadata.managed_fields = None;
+                let object =
+                    tokio::time::timeout(request_timeout(), get_in_server_order(api, &input.name))
+                        .await
+                        .map_err(|_| CapabilityError::Handler("get manifest timed out".into()))?
+                        .map_err(|e| CapabilityError::Handler(e.to_string()))?;
                 Ok(ManifestOut {
-                    yaml: manifest_yaml(&obj, &ar)?,
+                    yaml: manifest_yaml(object, &ar)?,
                 })
             }
         },
     )
+}
+
+fn field_value_as_str(val: Option<&serde_json::Value>) -> Option<String> {
+    match val {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Bool(b)) => Some(b.to_string()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(serde_json::Value::Null) | None => None,
+        Some(other) => Some(other.to_string()),
+    }
+}
+
+/// Match a Kubernetes JSON object against a comma-separated fieldSelector expression
+/// (e.g. `status.nodeName=worker-1,status.phase!=Failed`).
+pub fn matches_field_selector(obj_val: &serde_json::Value, selector: &str) -> bool {
+    for clause in selector.split(',') {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let (key, val, equals) = if let Some((k, v)) = clause.split_once("!=") {
+            (k.trim(), v.trim(), false)
+        } else if let Some((k, v)) = clause.split_once("==") {
+            (k.trim(), v.trim(), true)
+        } else if let Some((k, v)) = clause.split_once('=') {
+            (k.trim(), v.trim(), true)
+        } else {
+            return false;
+        };
+
+        let actual = field_value_as_str(crate::crds::json_path_value(obj_val, key));
+        let actual_str = match actual.as_deref() {
+            Some(s) => s,
+            None if key == "spec.unschedulable" => "false",
+            None => "",
+        };
+        if equals {
+            if actual_str != val {
+                return false;
+            }
+        } else {
+            if actual_str == val {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -589,6 +741,15 @@ pub struct ListResourceIn {
     pub kind: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    /// Optional API group override / hint for disambiguation
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Optional API version override / hint
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Optional plural name override / hint
+    #[serde(default)]
+    pub plural: Option<String>,
     /// Label selector the API server filters by, as `kubectl get -l` takes
     /// it, e.g. `app=web,tier!=cache`.
     #[serde(default, rename = "labelSelector")]
@@ -597,6 +758,10 @@ pub struct ListResourceIn {
     /// --field-selector` takes it, e.g. `spec.nodeName=worker-1`.
     #[serde(default, rename = "fieldSelector")]
     pub field_selector: Option<String>,
+    /// Optional client-side field filters, e.g. `{"status.nodeName": "worker-1"}`.
+    /// Evaluated in-memory when the API server rejects server-side field selectors on CRDs.
+    #[serde(default, rename = "fieldFilter")]
+    pub field_filter: Option<BTreeMap<String, String>>,
     /// Paths to return for every item, in its row's `fields`: kubectl-style
     /// JSONPath, each starting with '.', e.g. `.status.allocatable`,
     /// `.metadata.labels['app.kubernetes.io/name']`, `.spec.containers[0].image`
@@ -665,13 +830,16 @@ pub struct ListResourceOut {
     pub items: Vec<ResourceRow>,
 }
 
-/// `k8s.listResource` — list any supported kind generically: name and
-/// namespace, filtered by selectors, plus the `fields` a caller names.
+/// `k8s.listResource` — list any kind generically, a custom resource's too:
+/// name and namespace, filtered by selectors, plus the `fields` a caller names.
 pub fn list_resource_capability(cache: Arc<ClientCache>) -> Capability {
     Capability::typed::<ListResourceIn, ListResourceOut, _, _>(
         "k8s.listResource",
-        "list any supported resource kind (name + namespace), optionally filtered by \
-         `labelSelector`/`fieldSelector`. Pass `fields` (kubectl-style JSONPath such as \
+        "list resources of a kind (name + namespace), optionally filtered by \
+         `labelSelector`/`fieldSelector` or client-side `fieldFilter` (e.g. {\"status.nodeName\": \"node-1\"}). \
+         For a custom resource, pass its `group`, `version` and \
+         `plural` as well as `kind` (e.g. traefik.io / v1alpha1 / ingressroutes for IngressRoute), \
+         as getObject takes them. Pass `fields` (kubectl-style JSONPath such as \
          .status.allocatable or .spec.taints) to get those paths for every item in one call, \
          keyed by path in each row's `fields`, with null where an item has none. Prefer this \
          over one getObject call per item when a summary tool lacks a field you need.",
@@ -681,34 +849,91 @@ pub fn list_resource_capability(cache: Arc<ClientCache>) -> Capability {
             async move {
                 check_fields(&input.fields)?;
                 check_selectors(&input)?;
-                let (gvk, namespaced) = gvk_for(&input.kind).ok_or_else(|| {
-                    CapabilityError::Handler(format!("unsupported kind: {}", input.kind))
-                })?;
+                let (ar, namespaced) = cache
+                    .resolve_resource(
+                        &input.context,
+                        &input.kind,
+                        input.group.as_deref(),
+                        input.version.as_deref(),
+                        input.plural.as_deref(),
+                        input.namespace.as_deref().is_some_and(|ns| !ns.is_empty()),
+                    )
+                    .await
+                    .map_err(CapabilityError::Handler)?;
                 let client = cache
                     .get(&input.context)
                     .await
                     .map_err(CapabilityError::Handler)?;
-                let ar = ApiResource::from_gvk(&gvk);
-                let ns = input.namespace.as_deref().unwrap_or("");
-                // Empty namespace on a namespaced kind => all namespaces.
-                let api: Api<DynamicObject> = if namespaced && !ns.is_empty() {
-                    Api::namespaced_with(client, ns, &ar)
-                } else {
-                    Api::all_with(client, &ar)
-                };
-                let list = tokio::time::timeout(request_timeout(), api.list(&list_params(&input)))
-                    .await
-                    .map_err(|_| CapabilityError::Handler("list resource timed out".into()))?
-                    .map_err(|e| CapabilityError::Handler(e.to_string()))?;
-                let items = list
-                    .items
-                    .into_iter()
-                    .map(|o| resource_row(o, &ar, &input.fields))
-                    .collect::<Result<_, _>>()?;
-                Ok(ListResourceOut { items })
+                list_resource(client, &ar, namespaced, &input).await
             }
         },
     )
+}
+
+/// The list itself, against a client already in hand.
+async fn list_resource(
+    client: kube::Client,
+    ar: &ApiResource,
+    namespaced: bool,
+    input: &ListResourceIn,
+) -> Result<ListResourceOut, CapabilityError> {
+    let ns = input.namespace.as_deref().unwrap_or("");
+    // Empty namespace on a namespaced kind => all namespaces.
+    let api: Api<DynamicObject> = if namespaced && !ns.is_empty() {
+        Api::namespaced_with(client, ns, ar)
+    } else {
+        Api::all_with(client, ar)
+    };
+    let mut params = list_params(input);
+    let mut fallback_field_selector = false;
+    let list_res = tokio::time::timeout(request_timeout(), api.list(&params)).await;
+    let list = match list_res {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => {
+            let err_str = e.to_string();
+            if input.field_selector.is_some()
+                && (err_str.contains("field label not supported")
+                    || err_str.contains("fieldSelector")
+                    || err_str.contains("field selector"))
+            {
+                params.field_selector = None;
+                fallback_field_selector = true;
+                tokio::time::timeout(request_timeout(), api.list(&params))
+                    .await
+                    .map_err(|_| CapabilityError::Handler("list resource timed out".into()))?
+                    .map_err(|e| CapabilityError::Handler(e.to_string()))?
+            } else {
+                return Err(CapabilityError::Handler(err_str));
+            }
+        }
+        Err(_) => return Err(CapabilityError::Handler("list resource timed out".into())),
+    };
+    let mut items = Vec::new();
+    for o in list.items {
+        if (fallback_field_selector && input.field_selector.is_some())
+            || input.field_filter.is_some()
+        {
+            let obj_val = readable_object(o.clone(), ar)?;
+            if fallback_field_selector {
+                if let Some(ref sel) = input.field_selector {
+                    if !matches_field_selector(&obj_val, sel) {
+                        continue;
+                    }
+                }
+            }
+            if let Some(ref filter) = input.field_filter {
+                let matches = filter.iter().all(|(path, val)| {
+                    let actual = field_value_as_str(crate::crds::json_path_value(&obj_val, path));
+                    actual.as_deref().unwrap_or("") == val.as_str()
+                });
+                if !matches {
+                    continue;
+                }
+            }
+        }
+        items.push(resource_row(o, ar, &input.fields)?);
+    }
+    Ok(ListResourceOut { items })
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1205,6 +1430,18 @@ pub struct DiffIn {
     pub namespace: Option<String>,
 }
 
+/// `k8s.diffSecret`'s input: the one Secret the confirm names, and its draft.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiffSecretIn {
+    pub context: String,
+    /// The Secret's namespace. Named in the confirm and the audit record.
+    pub namespace: String,
+    /// The Secret's name. Named in the confirm and the audit record.
+    pub name: String,
+    /// The draft: exactly one document, the Secret named above.
+    pub yaml: String,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffDoc {
@@ -1251,7 +1488,7 @@ pub fn normalize_for_diff(value: &mut serde_json::Value, is_secret: bool) {
 
 /// For diff display only: strip trailing whitespace from each line of every
 /// multi-line string value, recursively. YAML block scalars (`|`) cannot carry
-/// trailing spaces, so serde_yaml falls back to an escaped single-line quoted
+/// trailing spaces, so a YAML writer may fall back to an escaped single-line quoted
 /// string on whichever side has them — producing a spurious whole-block diff.
 /// Canonicalizing both sides keeps equal multi-line strings in readable block
 /// style and drops whitespace-only noise.
@@ -1286,11 +1523,11 @@ fn diff_document(
     normalize_for_diff(&mut current_json, is_secret);
     normalize_for_diff(&mut proposed_json, is_secret);
     let current_yaml = if exists {
-        serde_yaml::to_string(&current_json).map_err(|e| CapabilityError::Handler(e.to_string()))?
+        yaml::to_string(&current_json).map_err(|e| CapabilityError::Handler(e.to_string()))?
     } else {
         String::new()
     };
-    let proposed_yaml = serde_yaml::to_string(&proposed_json)
+    let proposed_yaml = yaml::to_string(&proposed_json)
         .map_err(|e| CapabilityError::Handler(e.to_string()))?;
     let rows = align_rows(&current_yaml, &proposed_yaml);
     let changed = rows.iter().any(|row| row.tag != DiffTag::Same);
@@ -1305,8 +1542,96 @@ fn diff_document(
     })
 }
 
+/// Diff every document in `input` against the cluster: the live object
+/// (current) against a server dry-run apply (proposed), as aligned rows. A
+/// Secret is blanked on both sides unless `reveal`, which only the gated
+/// `k8s.diffSecret` passes, and which takes Secrets only.
+async fn diff_documents(
+    cache: Arc<ClientCache>,
+    input: DiffIn,
+    reveal: bool,
+) -> Result<DiffOut, CapabilityError> {
+    let docs = split_documents(&input.yaml)?;
+    let client = cache
+        .get(&input.context)
+        .await
+        .map_err(CapabilityError::Handler)?;
+    let mut documents = Vec::with_capacity(docs.len());
+    for value in docs {
+        let r = match resource_ref(&value) {
+            Some(r) => r,
+            // Incomplete document (e.g. still being typed) — skip
+            // it rather than aborting the whole diff.
+            None => continue,
+        };
+        let (group, _) = parse_api_version(&r.api_version);
+        // Refused before any request, so a non-Secret never reaches the
+        // cluster through the gated read.
+        let is_secret = r.kind == "Secret" && group.is_empty();
+        if reveal && !is_secret {
+            return Err(CapabilityError::Handler(format!(
+                "k8s.diffSecret compares Secrets only; {} {} is not a core Secret — use k8s.diffManifest",
+                r.kind, r.name
+            )));
+        }
+        let (ar, namespaced) = resolve_manifest_resource(&client, &r).await?;
+        let (api, effective_namespace) = manifest_api(
+            client.clone(),
+            &ar,
+            namespaced,
+            r.namespace.as_deref(),
+            input.namespace.as_deref(),
+        );
+
+        // Current live object (may not exist).
+        let current = tokio::time::timeout(request_timeout(), api.get_opt(&r.name))
+            .await
+            .map_err(|_| CapabilityError::Handler("diff get timed out".into()))?
+            .map_err(|e| CapabilityError::Handler(e.to_string()))?;
+        let current_resource_version = current
+            .as_ref()
+            .and_then(|o| o.metadata.resource_version.clone());
+        let exists = current.is_some();
+        let current_json = match current {
+            Some(o) => serde_json::to_value(o)
+                .map_err(|e| CapabilityError::Handler(e.to_string()))?,
+            None => serde_json::json!({}),
+        };
+
+        // Proposed = server dry-run apply (force to compute merged end-state).
+        let params = PatchParams {
+            field_manager: Some("srelens".into()),
+            dry_run: true,
+            force: true,
+            field_validation: None,
+        };
+        let proposed = tokio::time::timeout(
+            request_timeout(),
+            api.patch(&r.name, &params, &Patch::Apply(&value)),
+        )
+        .await
+        .map_err(|_| CapabilityError::Handler("diff dry-run timed out".into()))?
+        .map_err(|e| CapabilityError::Handler(clean_kube_error(e)))?;
+        let proposed_json = serde_json::to_value(proposed)
+            .map_err(|e| CapabilityError::Handler(e.to_string()))?;
+
+        documents.push(diff_document(
+            r.kind,
+            r.name,
+            effective_namespace,
+            exists,
+            current_resource_version,
+            current_json,
+            proposed_json,
+            is_secret && !reveal,
+        )?);
+    }
+    Ok(DiffOut { documents })
+}
+
 /// `k8s.diffManifest` — for each document, diff the live object against the
-/// server dry-run apply result (current | proposed) as aligned rows.
+/// server dry-run apply result (current | proposed) as aligned rows. A Secret's
+/// values are blanked on both sides, for every caller.
 pub fn diff_manifest_capability(cache: Arc<ClientCache>) -> Capability {
     Capability::typed::<DiffIn, DiffOut, _, _>(
         "k8s.diffManifest",
@@ -1318,80 +1643,60 @@ pub fn diff_manifest_capability(cache: Arc<ClientCache>) -> Capability {
             sensitive: true,
             ..Annotations::READ_ONLY
         },
-        move |input: DiffIn| {
+        move |input: DiffIn| diff_documents(cache.clone(), input, false),
+    )
+}
+
+/// `k8s.diffSecret` — `k8s.diffManifest` for Secrets, with the values left
+/// in (#1085). The desktop's Edit screen uses it while its diff panel is open
+/// on a Secret, so a changed value shows as changed. `SENSITIVE_READ`, like
+/// `k8s.getSecret`: audited, and over MCP behind
+/// `--mcp-allow-sensitive-reads` and a confirm.
+pub fn diff_secret_capability(cache: Arc<ClientCache>) -> Capability {
+    Capability::typed::<DiffSecretIn, DiffOut, _, _>(
+        "k8s.diffSecret",
+        "diff one Secret's draft against the cluster via server dry-run apply, values included (sensitive)",
+        Annotations::SENSITIVE_READ,
+        move |input: DiffSecretIn| {
             let cache = cache.clone();
             async move {
-                let docs = split_documents(&input.yaml)?;
-                let client = cache
-                    .get(&input.context)
-                    .await
-                    .map_err(CapabilityError::Handler)?;
-                let mut documents = Vec::with_capacity(docs.len());
-                for value in docs {
-                    let r = match resource_ref(&value) {
-                        Some(r) => r,
-                        // Incomplete document (e.g. still being typed) — skip
-                        // it rather than aborting the whole diff.
-                        None => continue,
-                    };
-                    let (group, _) = parse_api_version(&r.api_version);
-                    let (ar, namespaced) = resolve_manifest_resource(&client, &r).await?;
-                    let (api, effective_namespace) = manifest_api(
-                        client.clone(),
-                        &ar,
-                        namespaced,
-                        r.namespace.as_deref(),
-                        input.namespace.as_deref(),
-                    );
-                    let is_secret = r.kind == "Secret" && group.is_empty();
-
-                    // Current live object (may not exist).
-                    let current = tokio::time::timeout(request_timeout(), api.get_opt(&r.name))
-                        .await
-                        .map_err(|_| CapabilityError::Handler("diff get timed out".into()))?
-                        .map_err(|e| CapabilityError::Handler(e.to_string()))?;
-                    let current_resource_version = current
-                        .as_ref()
-                        .and_then(|o| o.metadata.resource_version.clone());
-                    let exists = current.is_some();
-                    let current_json = match current {
-                        Some(o) => serde_json::to_value(o)
-                            .map_err(|e| CapabilityError::Handler(e.to_string()))?,
-                        None => serde_json::json!({}),
-                    };
-
-                    // Proposed = server dry-run apply (force to compute merged end-state).
-                    let params = PatchParams {
-                        field_manager: Some("srelens".into()),
-                        dry_run: true,
-                        force: true,
-                        field_validation: None,
-                    };
-                    let proposed = tokio::time::timeout(
-                        request_timeout(),
-                        api.patch(&r.name, &params, &Patch::Apply(&value)),
-                    )
-                    .await
-                    .map_err(|_| CapabilityError::Handler("diff dry-run timed out".into()))?
-                    .map_err(|e| CapabilityError::Handler(clean_kube_error(e)))?;
-                    let proposed_json = serde_json::to_value(proposed)
-                        .map_err(|e| CapabilityError::Handler(e.to_string()))?;
-
-                    documents.push(diff_document(
-                        r.kind,
-                        r.name,
-                        effective_namespace,
-                        exists,
-                        current_resource_version,
-                        current_json,
-                        proposed_json,
-                        is_secret,
-                    )?);
-                }
-                Ok(DiffOut { documents })
+                one_named_secret(&input)?;
+                let input = DiffIn {
+                    context: input.context,
+                    yaml: input.yaml,
+                    namespace: Some(input.namespace),
+                };
+                diff_documents(cache, input, true).await
             }
         },
     )
+}
+
+/// Hold a `k8s.diffSecret` call to the Secret its confirm names: the prompt is
+/// built from `namespace`/`name`, so the YAML must be exactly one document,
+/// and that document that Secret. A second document would be revealed under a
+/// prompt that never named it.
+fn one_named_secret(input: &DiffSecretIn) -> Result<(), CapabilityError> {
+    let wanted = format!("{}/{}", input.namespace, input.name);
+    let docs = split_documents(&input.yaml)?;
+    if docs.len() > 1 {
+        return Err(CapabilityError::Handler(format!(
+            "k8s.diffSecret compares one Secret per call ({wanted}); the YAML has {} documents",
+            docs.len()
+        )));
+    }
+    // An empty or half-typed document reveals nothing; diff_documents skips it.
+    let Some(r) = docs.first().and_then(resource_ref) else {
+        return Ok(());
+    };
+    let namespace = r.namespace.as_deref().unwrap_or(&input.namespace);
+    if r.name != input.name || namespace != input.namespace {
+        return Err(CapabilityError::Handler(format!(
+            "k8s.diffSecret was asked for {wanted}, but the YAML is {namespace}/{}",
+            r.name
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1440,7 +1745,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_namespaceless_secret_is_sent_to_the_namespaced_path() {
         let (client, seen) = recording_server().await;
-        let doc: serde_json::Value = serde_yaml::from_str(
+        let doc: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: test-secret\ntype: kubernetes.io/tls\n",
         )
         .unwrap();
@@ -1467,7 +1772,7 @@ mod tests {
     async fn the_callers_namespace_reaches_the_request_path() {
         let (client, seen) = recording_server().await;
         let doc: serde_json::Value =
-            serde_yaml::from_str("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: my-config\n")
+            yaml::from_str("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: my-config\n")
                 .unwrap();
         let _ = validate_document(&client, &doc, Some("staging")).await;
 
@@ -1484,7 +1789,7 @@ mod tests {
     async fn a_cluster_scoped_kind_keeps_the_cluster_path() {
         let (client, seen) = recording_server().await;
         let doc: serde_json::Value =
-            serde_yaml::from_str("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: my-ns\n")
+            yaml::from_str("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: my-ns\n")
                 .unwrap();
         let _ = validate_document(&client, &doc, Some("staging")).await;
 
@@ -1537,6 +1842,13 @@ mod tests {
         assert!(cap.annotations.read_only);
     }
 
+    /// `obj` as the map `get_manifest_capability` decodes the response into.
+    fn fetched(obj: &DynamicObject) -> yaml::Mapping {
+        // Through JSON text, as the client decodes the response: a streamed
+        // read keeps the order a `serde_json::Value` would sort away.
+        serde_json::from_str(&serde_json::to_string(obj).unwrap()).unwrap()
+    }
+
     /// Build a fetched Secret as the API server hands one back: base64 `data`,
     /// plaintext `stringData`, and the whole applied manifest echoed into the
     /// annotation `kubectl` writes.
@@ -1566,7 +1878,7 @@ mod tests {
     #[test]
     fn get_manifest_redacts_a_secrets_values_and_annotations() {
         let (ar, obj) = fetched_secret();
-        let yaml = manifest_yaml(&obj, &ar).expect("serializes");
+        let yaml = manifest_yaml(fetched(&obj), &ar).expect("serializes");
         assert!(
             !yaml.contains("aHVudGVyMg=="),
             "the base64 `data` value leaked: {yaml}"
@@ -1633,6 +1945,80 @@ mod tests {
         );
     }
 
+    /// #1046: the YAML keeps the order the API server sent, as Freelens and
+    /// Lens show it, with `apiVersion` and `kind` on top as kubectl puts them.
+    /// The body is raw text because `mock_slow_pages` serves a
+    /// `serde_json::Value`, which has sorted its keys already.
+    #[tokio::test]
+    async fn the_get_manifest_handler_keeps_the_servers_key_order() {
+        let served = r#"{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"web","namespace":"team","uid":"u1","resourceVersion":"7","labels":{"tier":"web","app":"shop"},"managedFields":[{"manager":"kubectl"}]},"data":{"zeta":"1","alpha":"2"}}"#;
+        let service = tower::service_fn(move |_: http::Request<kube::client::Body>| async move {
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(served.as_bytes().to_vec()))
+                    .unwrap(),
+            )
+        });
+        let cache = ClientCache::new(PathBuf::from("/x"));
+        cache
+            .preload("fake", kube::Client::new(service, "default"))
+            .await;
+
+        let out = (get_manifest_capability(cache).handler)(serde_json::json!({
+            "context": "fake", "kind": "ConfigMap", "namespace": "team", "name": "web"
+        }))
+        .await
+        .expect("the fake API server answers");
+
+        assert_eq!(
+            out["yaml"].as_str().expect("the capability returns YAML"),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  namespace: team\n  uid: u1\n  resourceVersion: \"7\"\n  labels:\n    tier: web\n    app: shop\ndata:\n  zeta: \"1\"\n  alpha: \"2\"\n",
+        );
+    }
+
+    /// #980 review: a custom kind read by its hints, whose scope the cluster
+    /// cannot give (discovery refused, or not listing it), is read where the
+    /// namespace asked for says, as before discovery was consulted. Assuming
+    /// namespaced sent a read with no namespace to `namespaces/default/`, a
+    /// 404 for a cluster-scoped kind.
+    #[tokio::test]
+    async fn a_hinted_kind_the_cluster_cannot_scope_is_read_where_its_namespace_says() {
+        let served = serde_json::json!({
+            "apiVersion": "acme.io/v1", "kind": "ClusterWidget", "metadata": { "name": "w" },
+        });
+        let (client, uris) =
+            crate::list_cap::test_support::mock_slow_pages(vec![served], std::time::Duration::ZERO);
+        let cache = ClientCache::new(PathBuf::from("/x"));
+        cache.preload("fake", client).await;
+        let capability = get_object_capability(cache);
+        let read = |namespace: serde_json::Value| {
+            serde_json::json!({
+                "context": "fake", "kind": "ClusterWidget", "group": "acme.io",
+                "version": "v1", "plural": "clusterwidgets", "name": "w", "namespace": namespace,
+            })
+        };
+        let last = || uris.lock().unwrap().last().cloned().unwrap_or_default();
+
+        (capability.handler)(read(serde_json::Value::Null))
+            .await
+            .expect("the fake API server answers");
+        assert!(
+            last().starts_with("/apis/acme.io/v1/clusterwidgets/w"),
+            "{}",
+            last()
+        );
+
+        (capability.handler)(read("team".into()))
+            .await
+            .expect("the fake API server answers");
+        assert!(
+            last().starts_with("/apis/acme.io/v1/namespaces/team/clusterwidgets/w"),
+            "{}",
+            last()
+        );
+    }
+
     /// The redactor runs for core-group `Secret` and nothing else: a ConfigMap
     /// carries no secret material and its manifest must come back byte for
     /// byte as it always has.
@@ -1643,8 +2029,8 @@ mod tests {
         let mut obj = DynamicObject::new("app", &ar).within("team");
         obj.data = serde_json::json!({ "data": { "greeting": "hello" } });
         assert_eq!(
-            manifest_yaml(&obj, &ar).expect("serializes"),
-            serde_yaml::to_string(&obj).expect("serializes"),
+            manifest_yaml(fetched(&obj), &ar).expect("serializes"),
+            yaml::to_string(&obj).expect("serializes"),
         );
     }
 
@@ -1764,7 +2150,7 @@ metadata:
 
     #[test]
     fn resource_ref_pulls_identity() {
-        let value: serde_json::Value = serde_yaml::from_str(
+        let value: serde_json::Value = yaml::from_str(
             "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: prod\n",
         )
         .unwrap();
@@ -1801,7 +2187,7 @@ metadata:
 
     #[test]
     fn normalize_for_diff_strips_noise_and_status() {
-        let mut v: serde_json::Value = serde_yaml::from_str(
+        let mut v: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n  resourceVersion: \"7\"\n  managedFields: [x]\n  uid: u\nstatus:\n  phase: Running\ndata:\n  k: v\n",
         ).unwrap();
         normalize_for_diff(&mut v, false);
@@ -1814,7 +2200,7 @@ metadata:
 
     #[test]
     fn normalize_for_diff_redacts_secret_values() {
-        let mut v: serde_json::Value = serde_yaml::from_str(
+        let mut v: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\ndata:\n  token: c2VjcmV0\n",
         )
         .unwrap();
@@ -1834,20 +2220,157 @@ metadata:
 
     #[test]
     fn normalize_makes_multiline_serialize_as_block_not_quoted() {
-        // Same logical script; one side has trailing spaces (would force serde_yaml
+        // Same logical script; one side has trailing spaces (would force a writer
         // into escaped quoted style), the other is clean. After normalize_for_diff,
         // both must serialize identically in readable block style — no spurious diff.
         let mut clean = serde_json::json!({ "args": ["# c\nmkdir -p /app\ndone;\n"] });
         let mut spaced = serde_json::json!({ "args": ["# c \nmkdir -p /app \ndone;\n"] });
         normalize_for_diff(&mut clean, false);
         normalize_for_diff(&mut spaced, false);
-        let cy = serde_yaml::to_string(&clean).unwrap();
-        let sy = serde_yaml::to_string(&spaced).unwrap();
+        let cy = yaml::to_string(&clean).unwrap();
+        let sy = yaml::to_string(&spaced).unwrap();
         assert_eq!(cy, sy);
         assert!(cy.contains("- |"), "expected block scalar, got:\n{cy}");
         // And align_rows over the two now shows no changes.
         let rows = align_rows(&cy, &sy);
         assert!(rows.iter().all(|r| matches!(r.tag, DiffTag::Same)));
+    }
+
+    /// A stand-in API server for a diff: a GET answers with the live object, a
+    /// PATCH (the dry-run apply) with the merged one.
+    async fn diff_server(current: serde_json::Value, proposed: serde_json::Value) -> kube::Client {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (current, proposed) = (current.clone(), proposed.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.starts_with("PATCH") { proposed } else { current }.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        kube::Client::try_from(config).unwrap()
+    }
+
+    fn secret_with(token_b64: &str) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "db", "namespace": "team", "resourceVersion": "7" },
+            "type": "Opaque",
+            "data": { "token": token_b64 },
+        })
+    }
+
+    const OLD_TOKEN: &str = "b2xkLWZpeHR1cmUtdmFsdWU="; // old-fixture-value
+    const NEW_TOKEN: &str = "bmV3LWZpeHR1cmUtdmFsdWU="; // new-fixture-value
+    const SECRET_DRAFT: &str =
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db\n  namespace: team\ndata:\n  token: bmV3LWZpeHR1cmUtdmFsdWU=\n";
+
+    async fn diff_with(capability: Capability, yaml: &str) -> Result<serde_json::Value, CapabilityError> {
+        (capability.handler)(serde_json::json!({ "context": "fake", "namespace": "team", "name": "db", "yaml": yaml })).await
+    }
+
+    async fn cache_for_secret_diff() -> Arc<ClientCache> {
+        let cache = ClientCache::new(PathBuf::from("/x"));
+        cache
+            .preload("fake", diff_server(secret_with(OLD_TOKEN), secret_with(NEW_TOKEN)).await)
+            .await;
+        cache
+    }
+
+    /// The desktop's Edit screen compares a Secret's draft with the cluster
+    /// through this read (#1085), so a changed value shows as changed. It is
+    /// the audited, consent-gated twin of `k8s.diffManifest`.
+    #[test]
+    fn diff_secret_capability_is_a_sensitive_read() {
+        let cap = diff_secret_capability(ClientCache::new(PathBuf::from("/x")));
+        assert_eq!(cap.id, "k8s.diffSecret");
+        assert_eq!(cap.annotations, Annotations::SENSITIVE_READ);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_diff_secret_handler_shows_a_changed_value_on_both_sides() {
+        let out = diff_with(diff_secret_capability(cache_for_secret_diff().await), SECRET_DRAFT)
+            .await
+            .expect("the fake API server answers");
+        let doc = &out["documents"][0];
+        assert_eq!(doc["changed"], true, "a changed value is a change");
+        let text = doc["rows"].to_string();
+        assert!(text.contains(OLD_TOKEN), "the live value is on the left");
+        assert!(text.contains(NEW_TOKEN), "the draft's value is on the right");
+        assert_eq!(doc["currentResourceVersion"], "7");
+    }
+
+    /// The ungated diff is unchanged by the gated one: still blanked, so what
+    /// an MCP client can read without the gate is what it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ungated_diff_still_blanks_the_same_secret() {
+        let out = diff_with(diff_manifest_capability(cache_for_secret_diff().await), SECRET_DRAFT)
+            .await
+            .expect("the fake API server answers");
+        let text = out.to_string();
+        assert!(!text.contains(OLD_TOKEN), "the live value left the ungated diff");
+        assert!(!text.contains(NEW_TOKEN), "the draft's value left the ungated diff");
+    }
+
+    /// The confirm names one Secret, from the arguments, so the call is held to
+    /// it: one document, that Secret. A second Secret in the same YAML would be
+    /// revealed under a prompt that never named it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn diff_secret_refuses_more_than_one_document() {
+        let two = format!("{SECRET_DRAFT}---
+{}", SECRET_DRAFT.replace("name: db", "name: other"));
+        let err = diff_with(diff_secret_capability(cache_for_secret_diff().await), &two)
+            .await
+            .expect_err("two documents under one confirm");
+        assert!(err.to_string().contains("one"), "says why: {err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn diff_secret_refuses_a_document_that_names_another_secret() {
+        for draft in [
+            SECRET_DRAFT.replace("name: db", "name: other"),
+            SECRET_DRAFT.replace("namespace: team", "namespace: elsewhere"),
+        ] {
+            let err = diff_with(diff_secret_capability(cache_for_secret_diff().await), &draft)
+                .await
+                .expect_err("the document must be the Secret the confirm names");
+            assert!(err.to_string().contains("team/db"), "says which Secret it was asked for: {err}");
+        }
+    }
+
+    #[test]
+    fn diff_secrets_confirm_names_the_secret() {
+        let cap = diff_secret_capability(ClientCache::new(PathBuf::from("/x")));
+        let fields = srelens_capability::confirm_fields(
+            &serde_json::json!({ "context": "prod", "namespace": "team", "name": "db", "yaml": SECRET_DRAFT }),
+        );
+        let text = srelens_capability::render_confirm(cap.annotations.confirm.unwrap(), &fields).unwrap();
+        assert!(text.contains("team/db"), "{text}");
+        assert!(text.contains("prod"), "{text}");
+    }
+
+    /// Its confirm says it reveals secret material, so it takes Secrets only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn diff_secret_refuses_a_document_that_is_not_a_secret() {
+        let err = diff_with(
+            diff_secret_capability(cache_for_secret_diff().await),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: db\n  namespace: team\n",
+        )
+        .await
+        .expect_err("a ConfigMap is not a Secret");
+        assert!(err.to_string().contains("Secret"), "says why: {err}");
     }
 
     #[test]
@@ -2732,6 +3255,318 @@ metadata:
         assert!(!namespaced);
     }
 
+    #[test]
+    fn an_unknown_kind_is_refused_with_what_to_pass_for_a_custom_resource() {
+        let input = ManifestIn {
+            context: "c".into(),
+            kind: "IngressRoute".into(),
+            namespace: None,
+            name: "x".into(),
+            group: None,
+            version: None,
+            plural: None,
+        };
+        let Err(CapabilityError::Handler(message)) = resolve_api_resource(&input) else {
+            panic!("an unknown kind with no group/version/plural must be refused");
+        };
+        assert!(
+            message.starts_with("unsupported kind: IngressRoute"),
+            "{message}"
+        );
+        for word in ["group", "version", "plural"] {
+            assert!(message.contains(word), "{message} must name {word}");
+        }
+    }
+
+    // -- listResource: custom resources (#932) ----------------------------------
+
+    /// A custom resource's kind is the caller's word, and the API server
+    /// never checks it: the plural is what the request reaches. A caller
+    /// naming core Secrets by group, version and plural, under any kind, must
+    /// get a resource that is a Secret, or every check made on the kind —
+    /// blanking a Secret's values above all — is skipped.
+    #[test]
+    fn a_built_in_plural_resolves_to_its_own_kind_whatever_kind_the_caller_names() {
+        let (ar, _) = resolve_kind(
+            "Anything",
+            Some("team"),
+            Some(""),
+            Some("v1"),
+            Some("secrets"),
+        )
+        .unwrap();
+        assert_eq!(ar.kind, "Secret");
+        assert!(is_core_secret(&ar));
+        // getObject and getManifest resolve through the same function.
+        let input = ManifestIn {
+            context: "c".into(),
+            kind: "Anything".into(),
+            namespace: Some("team".into()),
+            name: "db".into(),
+            group: Some(String::new()),
+            version: Some("v1".into()),
+            plural: Some("secrets".into()),
+        };
+        assert_eq!(resolve_api_resource(&input).unwrap().0.kind, "Secret");
+        // A custom resource keeps the kind the caller named.
+        let (ar, _) = resolve_kind(
+            "Widget",
+            None,
+            Some("example.com"),
+            Some("v1"),
+            Some("widgets"),
+        )
+        .unwrap();
+        assert_eq!(ar.kind, "Widget");
+        // And a plural that only shares a built-in name in another group is not that kind.
+        let (ar, _) = resolve_kind(
+            "Secret",
+            None,
+            Some("example.com"),
+            Some("v1"),
+            Some("secrets"),
+        )
+        .unwrap();
+        assert!(!is_core_secret(&ar));
+    }
+
+    /// The payload from review of #934: core Secrets listed under another
+    /// kind, asking for `.data`. The values must come back blanked, as they
+    /// do for `kind: Secret`; this tool is not consent-gated.
+    #[tokio::test]
+    async fn listing_secrets_under_another_kind_still_blanks_their_values() {
+        let input = list_input(serde_json::json!({
+            "context": "c", "kind": "Anything", "namespace": "team",
+            "group": "", "version": "v1", "plural": "secrets",
+            "fields": [".data", ".metadata.annotations"],
+        }));
+        let (ar, namespaced) = resolve_kind(
+            &input.kind,
+            input.namespace.as_deref(),
+            input.group.as_deref(),
+            input.version.as_deref(),
+            input.plural.as_deref(),
+        )
+        .unwrap();
+        let (client, _) = listing_client(serde_json::json!({
+            "apiVersion": "v1", "kind": "SecretList", "metadata": {},
+            "items": [{
+                "apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "db", "namespace": "team", "annotations": {"note": "hunter2"}},
+                "data": {"password": "aHVudGVyMg=="},
+            }],
+        }));
+
+        let out = list_resource(client, &ar, namespaced, &input)
+            .await
+            .unwrap();
+
+        let shown = serde_json::to_string(&out.items).unwrap();
+        assert!(!shown.contains("aHVudGVyMg=="), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert_eq!(out.items[0].name, "db");
+    }
+
+    /// The second lock: whatever kind a resolved resource carries, the core
+    /// `secrets` plural is a Secret to the redactor.
+    #[test]
+    fn the_redactor_knows_a_core_secret_by_its_plural_too() {
+        let ar = crate::crds::custom_api_resource("", "v1", "Anything", "secrets");
+        assert!(is_core_secret(&ar));
+        let object = serde_json::from_value::<DynamicObject>(serde_json::json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": "db", "annotations": {"note": "hunter2"}},
+            "data": {"password": "aHVudGVyMg=="},
+        }))
+        .unwrap();
+        let readable =
+            serde_json::to_string(&readable_object(object.clone(), &ar).unwrap()).unwrap();
+        assert!(
+            !readable.contains("aHVudGVyMg==") && !readable.contains("hunter2"),
+            "{readable}"
+        );
+        let yaml = manifest_yaml(fetched(&object), &ar).unwrap();
+        assert!(
+            !yaml.contains("aHVudGVyMg==") && !yaml.contains("hunter2"),
+            "{yaml}"
+        );
+    }
+
+    /// A client that records each request line and answers every one with
+    /// `body`.
+    fn listing_client(body: serde_json::Value) -> (kube::Client, Arc<Mutex<Vec<String>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let body = Arc::new(body.to_string());
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let seen = seen.clone();
+            let body = body.clone();
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{} {}", request.method(), request.uri()));
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(body.as_bytes().to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        (kube::Client::new(service, "default"), requests)
+    }
+
+    fn ingress_routes() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "traefik.io/v1alpha1",
+            "kind": "IngressRouteList",
+            "metadata": {},
+            "items": [{
+                "apiVersion": "traefik.io/v1alpha1",
+                "kind": "IngressRoute",
+                "metadata": {"name": "dashboard", "namespace": "edge", "labels": {"app": "web"}},
+                "spec": {"entryPoints": ["websecure"]},
+            }],
+        })
+    }
+
+    fn list_input(value: serde_json::Value) -> ListResourceIn {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn list_resource_in_reads_a_custom_resources_group_version_and_plural() {
+        let input = list_input(serde_json::json!({
+            "context": "c", "kind": "IngressRoute",
+            "group": "traefik.io", "version": "v1alpha1", "plural": "ingressroutes",
+        }));
+        assert_eq!(input.group.as_deref(), Some("traefik.io"));
+        assert_eq!(input.version.as_deref(), Some("v1alpha1"));
+        assert_eq!(input.plural.as_deref(), Some("ingressroutes"));
+        // And a built-in kind needs none of them.
+        let plain = list_input(serde_json::json!({"context": "c", "kind": "Pod"}));
+        assert_eq!(
+            (plain.group, plain.version, plain.plural),
+            (None, None, None)
+        );
+    }
+
+    /// The bug in #932: every custom resource was refused as an unsupported
+    /// kind, though getObject and getManifest could already read one. Listed
+    /// here through the same resolver, at the custom resource's own path,
+    /// with the selector and the projected fields the built-in kinds get.
+    #[tokio::test]
+    async fn lists_a_custom_resource_in_a_namespace_with_selectors_and_fields() {
+        let input = list_input(serde_json::json!({
+            "context": "c", "kind": "IngressRoute", "namespace": "edge",
+            "group": "traefik.io", "version": "v1alpha1", "plural": "ingressroutes",
+            "labelSelector": "app=web", "fields": [".spec.entryPoints"],
+        }));
+        let (ar, namespaced) = resolve_kind(
+            &input.kind,
+            input.namespace.as_deref(),
+            input.group.as_deref(),
+            input.version.as_deref(),
+            input.plural.as_deref(),
+        )
+        .expect("a custom resource with group/version/plural resolves");
+        let (client, requests) = listing_client(ingress_routes());
+
+        let out = list_resource(client, &ar, namespaced, &input)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /apis/traefik.io/v1alpha1/namespaces/edge/ingressroutes?"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("labelSelector=app%3Dweb"),
+            "{}",
+            requests[0]
+        );
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.items[0].name, "dashboard");
+        assert_eq!(out.items[0].namespace, "edge");
+        assert_eq!(
+            out.items[0].fields.as_ref().unwrap()[".spec.entryPoints"],
+            serde_json::json!(["websecure"])
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_a_custom_resource_across_every_namespace_when_none_is_given() {
+        let input = list_input(serde_json::json!({
+            "context": "c", "kind": "IngressRoute",
+            "group": "traefik.io", "version": "v1alpha1", "plural": "ingressroutes",
+        }));
+        let (ar, namespaced) = resolve_kind(
+            &input.kind,
+            None,
+            input.group.as_deref(),
+            input.version.as_deref(),
+            input.plural.as_deref(),
+        )
+        .unwrap();
+        let (client, requests) = listing_client(ingress_routes());
+
+        list_resource(client, &ar, namespaced, &input)
+            .await
+            .unwrap();
+
+        let line = requests.lock().unwrap()[0].clone();
+        assert!(
+            line.starts_with("GET /apis/traefik.io/v1alpha1/ingressroutes"),
+            "{line}"
+        );
+    }
+
+    /// A built-in kind is resolved from the table as before, and the extra
+    /// fields are only needed for a kind that is not in it.
+    #[tokio::test]
+    async fn lists_a_built_in_kind_from_the_table_as_before() {
+        let input = list_input(
+            serde_json::json!({"context": "c", "kind": "Deployment", "namespace": "prod"}),
+        );
+        let (ar, namespaced) =
+            resolve_kind(&input.kind, input.namespace.as_deref(), None, None, None).unwrap();
+        let (client, requests) = listing_client(serde_json::json!({
+            "apiVersion": "apps/v1", "kind": "DeploymentList", "metadata": {}, "items": [],
+        }));
+
+        list_resource(client, &ar, namespaced, &input)
+            .await
+            .unwrap();
+
+        let line = requests.lock().unwrap()[0].clone();
+        assert!(
+            line.starts_with("GET /apis/apps/v1/namespaces/prod/deployments"),
+            "{line}"
+        );
+    }
+
+    /// `tools/list` is where an agent learns how to call the tool, so the
+    /// three fields have to be in the schema and the description, or the
+    /// agent goes on believing custom resources need another tool.
+    #[test]
+    fn the_tool_tells_an_agent_how_to_list_a_custom_resource() {
+        let cap = list_resource_capability(ClientCache::new(PathBuf::from("/x")));
+        for field in ["group", "version", "plural"] {
+            assert!(
+                cap.input_schema["properties"][field]["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty()),
+                "{field} must be described in the input schema"
+            );
+        }
+        assert!(cap.summary.contains("custom resource"), "{}", cap.summary);
+        assert!(cap.summary.contains("`plural`"), "{}", cap.summary);
+    }
+
     // -- listResource / getObject: selectors and projected fields ---------------
 
     /// The payload an MCP client sends, spelled the way the tool schema
@@ -2747,7 +3582,10 @@ metadata:
         }))
         .unwrap();
         assert_eq!(input.label_selector.as_deref(), Some("app=web"));
-        assert_eq!(input.field_selector.as_deref(), Some("spec.nodeName=worker-1"));
+        assert_eq!(
+            input.field_selector.as_deref(),
+            Some("spec.nodeName=worker-1")
+        );
         assert_eq!(input.fields, [".spec.nodeName", ".status.phase"]);
 
         let snake: ListResourceIn = serde_json::from_value(serde_json::json!({
@@ -2756,6 +3594,66 @@ metadata:
         .unwrap();
         assert_eq!(snake.label_selector, None);
         assert!(snake.fields.is_empty());
+    }
+
+    #[test]
+    fn list_resource_in_reads_dynamic_gvk_hints() {
+        let input: ListResourceIn = serde_json::from_value(serde_json::json!({
+            "context": "c",
+            "kind": "VirtualMachine",
+            "group": "kubevirt.io",
+            "version": "v1",
+            "plural": "virtualmachines",
+            "namespace": "vms",
+        }))
+        .unwrap();
+        assert_eq!(input.group.as_deref(), Some("kubevirt.io"));
+        assert_eq!(input.version.as_deref(), Some("v1"));
+        assert_eq!(input.plural.as_deref(), Some("virtualmachines"));
+    }
+
+    #[tokio::test]
+    async fn resolve_manifest_in_resolves_via_preloaded_discovery() {
+        let cache = ClientCache::new(std::path::PathBuf::from("/nonexistent"));
+        let mut index = crate::client_cache::DiscoveryIndex::new();
+        let crd_res = crate::client_cache::DiscoveredResource {
+            ar: crate::crds::custom_api_resource(
+                "cert-manager.io",
+                "v1",
+                "Certificate",
+                "certificates",
+            ),
+            namespaced: true,
+        };
+        index.insert(crd_res.clone());
+        index.insert_alias("cert", &crd_res);
+        cache.preload_discovery("ctx", index).await;
+
+        let input = ManifestIn {
+            context: "ctx".into(),
+            kind: "Certificate".into(),
+            namespace: Some("default".into()),
+            name: "my-cert".into(),
+            group: None,
+            version: None,
+            plural: None,
+        };
+        let (ar, ns) = resolve_manifest_in(&cache, &input).await.unwrap();
+        assert_eq!(ar.kind, "Certificate");
+        assert_eq!(ar.group, "cert-manager.io");
+        assert!(ns);
+
+        let input_alias = ManifestIn {
+            context: "ctx".into(),
+            kind: "cert".into(),
+            namespace: Some("default".into()),
+            name: "my-cert".into(),
+            group: None,
+            version: None,
+            plural: None,
+        };
+        let (ar_alias, _) = resolve_manifest_in(&cache, &input_alias).await.unwrap();
+        assert_eq!(ar_alias.kind, "Certificate");
     }
 
     #[test]
@@ -2787,7 +3685,10 @@ metadata:
             ".status.conditions[?(@.type==\"Ready\"&&@.status==\"True\")].status",
         ] {
             assert!(
-                matches!(check_fields(&[bad.to_string()]), Err(CapabilityError::InvalidInput(_))),
+                matches!(
+                    check_fields(&[bad.to_string()]),
+                    Err(CapabilityError::InvalidInput(_))
+                ),
                 "{bad:?} must be refused"
             );
         }
@@ -2808,9 +3709,15 @@ metadata:
         let at_limit: Vec<String> = (0..MAX_FIELDS).map(|i| format!(".a{i}")).collect();
         assert!(check_fields(&at_limit).is_ok());
         let over: Vec<String> = (0..=MAX_FIELDS).map(|i| format!(".a{i}")).collect();
-        assert!(matches!(check_fields(&over), Err(CapabilityError::InvalidInput(_))));
+        assert!(matches!(
+            check_fields(&over),
+            Err(CapabilityError::InvalidInput(_))
+        ));
         let long = format!(".{}", "a".repeat(MAX_FIELD_CHARS));
-        assert!(matches!(check_fields(&[long]), Err(CapabilityError::InvalidInput(_))));
+        assert!(matches!(
+            check_fields(&[long]),
+            Err(CapabilityError::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -2838,21 +3745,25 @@ metadata:
             serde_json::to_value(schemars::schema_for!(ListResourceIn)).unwrap(),
             serde_json::to_value(schemars::schema_for!(GetObjectIn)).unwrap(),
         ] {
-            let text = schema["properties"]["fields"]["description"].as_str().unwrap();
+            let text = schema["properties"]["fields"]["description"]
+                .as_str()
+                .unwrap();
             assert!(text.contains(".status.allocatable"), "{text}");
             assert!(text.contains("[?(@.type"), "{text}");
-            assert!(text.contains("[*]"), "says wildcards are unsupported: {text}");
+            assert!(
+                text.contains("[*]"),
+                "says wildcards are unsupported: {text}"
+            );
             assert!(!text.contains("FIELDS_HELP"), "{text}");
         }
     }
 
     fn node_object() -> DynamicObject {
         let (gvk, _) = gvk_for("Node").unwrap();
-        let mut node = DynamicObject::new("worker-1", &ApiResource::from_gvk(&gvk)).data(
-            serde_json::json!({
+        let mut node =
+            DynamicObject::new("worker-1", &ApiResource::from_gvk(&gvk)).data(serde_json::json!({
                 "status": { "allocatable": { "cpu": "4", "example.com/fpga": "2" } },
-            }),
-        );
+            }));
         node.metadata.managed_fields = Some(vec![Default::default()]);
         node
     }
@@ -2896,7 +3807,9 @@ metadata:
             .within("prod")
             .data(serde_json::json!({ "data": { "password": "aHVudGVyMg==" } }));
         secret.metadata.annotations = Some(
-            [("note".to_string(), "hunter2".to_string())].into_iter().collect(),
+            [("note".to_string(), "hunter2".to_string())]
+                .into_iter()
+                .collect(),
         );
         (secret, ar)
     }
@@ -2911,7 +3824,10 @@ metadata:
         let row = serde_json::to_string(&resource_row(secret, &ar, &fields).unwrap()).unwrap();
         assert!(!row.contains("aHVudGVyMg=="), "{row}");
         assert!(!row.contains("hunter2"), "{row}");
-        assert!(row.contains("password"), "the key stays, only the value goes: {row}");
+        assert!(
+            row.contains("password"),
+            "the key stays, only the value goes: {row}"
+        );
     }
 
     #[test]
@@ -2923,7 +3839,10 @@ metadata:
 
         let (secret, ar) = secret_object();
         let whole = serde_json::to_string(&object_out(secret, &ar, &[]).unwrap()).unwrap();
-        assert!(!whole.contains("aHVudGVyMg==") && !whole.contains("hunter2"), "{whole}");
+        assert!(
+            !whole.contains("aHVudGVyMg==") && !whole.contains("hunter2"),
+            "{whole}"
+        );
     }
 
     #[test]
@@ -2963,7 +3882,10 @@ metadata:
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert!(required.contains(&"context") && required.contains(&"name"), "{schema}");
+        assert!(
+            required.contains(&"context") && required.contains(&"name"),
+            "{schema}"
+        );
         assert!(!required.contains(&"fields"), "{schema}");
     }
 
@@ -3102,7 +4024,7 @@ metadata:
         // redact_secret_data blanks BOTH the `data` map and the `stringData`
         // map so no Secret material leaks through the diff path — only the
         // keys survive (so the UI can still show which fields changed).
-        let mut v: serde_json::Value = serde_yaml::from_str(
+        let mut v: serde_json::Value = yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  uid: u\nstringData:\n  password: hunter2\ndata:\n  token: c2VjcmV0\nstatus:\n  phase: Active\n",
         )
         .unwrap();
@@ -3166,5 +4088,127 @@ metadata:
         assert_eq!(gvk.version, "v2");
         assert_eq!(gvk.kind, "CiliumNetworkPolicy");
         assert!(namespaced, "CiliumNetworkPolicy must be namespaced");
+    }
+
+    #[test]
+    fn test_matches_field_selector_equality_and_inequality() {
+        let obj = serde_json::json!({
+            "metadata": {
+                "name": "vm-production-1",
+                "namespace": "default"
+            },
+            "status": {
+                "nodeName": "harvester-amd008-eu-dus1",
+                "phase": "Running"
+            }
+        });
+
+        // Exact match
+        assert!(matches_field_selector(
+            &obj,
+            "status.nodeName=harvester-amd008-eu-dus1"
+        ));
+        assert!(matches_field_selector(
+            &obj,
+            "status.nodeName==harvester-amd008-eu-dus1"
+        ));
+        assert!(!matches_field_selector(
+            &obj,
+            "status.nodeName=harvester-amd009-eu-dus1"
+        ));
+
+        // Inequality
+        assert!(matches_field_selector(
+            &obj,
+            "status.nodeName!=harvester-amd009-eu-dus1"
+        ));
+        assert!(!matches_field_selector(
+            &obj,
+            "status.nodeName!=harvester-amd008-eu-dus1"
+        ));
+
+        // Multi-clause
+        assert!(matches_field_selector(
+            &obj,
+            "status.nodeName=harvester-amd008-eu-dus1,status.phase=Running"
+        ));
+        assert!(!matches_field_selector(
+            &obj,
+            "status.nodeName=harvester-amd008-eu-dus1,status.phase=Failed"
+        ));
+
+        // Missing field
+        assert!(!matches_field_selector(
+            &obj,
+            "spec.nodeName=harvester-amd008-eu-dus1"
+        ));
+        assert!(matches_field_selector(
+            &obj,
+            "spec.nodeName!=harvester-amd008-eu-dus1"
+        ));
+    }
+
+    #[test]
+    fn test_matches_field_selector_spec_unschedulable_default_false() {
+        let node_without_unschedulable = serde_json::json!({
+            "metadata": { "name": "node-schedulable" },
+            "spec": {}
+        });
+        let node_with_unschedulable_true = serde_json::json!({
+            "metadata": { "name": "node-cordoned" },
+            "spec": { "unschedulable": true }
+        });
+        let node_with_unschedulable_false = serde_json::json!({
+            "metadata": { "name": "node-explicit-schedulable" },
+            "spec": { "unschedulable": false }
+        });
+
+        assert!(matches_field_selector(
+            &node_without_unschedulable,
+            "spec.unschedulable=false"
+        ));
+        assert!(!matches_field_selector(
+            &node_without_unschedulable,
+            "spec.unschedulable=true"
+        ));
+
+        assert!(!matches_field_selector(
+            &node_with_unschedulable_true,
+            "spec.unschedulable=false"
+        ));
+        assert!(matches_field_selector(
+            &node_with_unschedulable_true,
+            "spec.unschedulable=true"
+        ));
+
+        assert!(matches_field_selector(
+            &node_with_unschedulable_false,
+            "spec.unschedulable=false"
+        ));
+        assert!(!matches_field_selector(
+            &node_with_unschedulable_false,
+            "spec.unschedulable=true"
+        ));
+    }
+
+    #[test]
+    fn test_list_resource_in_deserializes_camel_case_field_filter() {
+        let json = serde_json::json!({
+            "context": "c1",
+            "kind": "VirtualMachineInstance",
+            "fieldFilter": {
+                "status.nodeName": "harvester-amd008-eu-dus1"
+            }
+        });
+        let parsed: ListResourceIn = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            parsed
+                .field_filter
+                .as_ref()
+                .unwrap()
+                .get("status.nodeName")
+                .unwrap(),
+            "harvester-amd008-eu-dus1"
+        );
     }
 }

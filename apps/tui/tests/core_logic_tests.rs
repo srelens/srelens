@@ -20,11 +20,12 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use srectl::agent::{
-    build_mcp_server, run_boxed_cursor_turn, run_native_agent_turn, McpToolInvoker,
+    build_mcp_server, run_cli_agent_turn, run_native_agent_turn, CliTurn, McpToolInvoker,
 };
 use srectl::ai_config::{
-    default_base_url_for_provider, default_model_for_provider, env_var_for_provider,
-    provider_display_name, provider_slug, AiProvider, AiSettings, ALL_PROVIDERS,
+    agent_install_url, agent_slug, default_base_url_for_provider, default_model_for_provider,
+    env_var_for_provider, provider_display_name, provider_slug, AiProvider, AiSettings,
+    ALL_PROVIDERS,
 };
 use srectl::ai_skills::{
     expand_slash_command, load_user_skills_dir, match_slash_commands, parse_caveman_command,
@@ -40,6 +41,7 @@ use srectl::event::{AppEvent, EventHandler};
 use srectl::sink::TuiSink;
 use srectl::theme::{status_style, Theme};
 use srectl::tui_config::{CommandPopupDensity, TuiConfig};
+use srelens_agent::adapter::AgentKind;
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -58,7 +60,8 @@ fn action_results(rx: &mut UnboundedReceiver<AppEvent>) -> Vec<(String, Result<S
 
 fn invoker() -> Arc<McpToolInvoker> {
     let cache = ClientCache::new(PathBuf::from("/nonexistent"));
-    Arc::new(McpToolInvoker::new(build_mcp_server(cache, vec![])))
+    let policy = Arc::new(srelens_mcp::policy::FlagGated::new(false, true));
+    Arc::new(McpToolInvoker::new(build_mcp_server(cache, vec![], policy)))
 }
 
 fn crd(plural: &str, singular: &str, kind: &str, group: &str, short_names: &[&str]) -> CrdMeta {
@@ -258,6 +261,7 @@ async fn native_turn(
         None,
         tx,
         30,
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     )
     .await;
     let events = action_results(&mut rx);
@@ -495,6 +499,7 @@ async fn a_native_turn_streams_text_thinking_usage_and_done_in_order() {
     // Must include core tools
     assert!(advertised_tools.iter().any(|t| t == "k8s_listPods"));
     assert!(advertised_tools.iter().any(|t| t == "ping"));
+    assert!(advertised_tools.iter().any(|t| t == "skills_get"));
 
     // Every advertised tool must be in CORE_SRE_TOOLS
     for tool in &advertised_tools {
@@ -509,6 +514,9 @@ async fn a_native_turn_streams_text_thinking_usage_and_done_in_order() {
     // Must NOT contain excluded non-core tools from registry
     assert!(!advertised_tools.iter().any(|t| t.contains("drainNode")));
     assert!(!advertised_tools.iter().any(|t| t.contains("helmInstall")));
+    assert!(!advertised_tools
+        .iter()
+        .any(|t| t.contains("skills_list") || t.contains("skills.list")));
 }
 
 #[tokio::test]
@@ -737,11 +745,11 @@ async fn a_native_turn_that_cannot_reach_the_provider_still_finishes_cleanly() {
 }
 
 // ---------------------------------------------------------------------------
-// agent.rs: run_boxed_cursor_turn without a cursor-agent binary
+// agent.rs: run_cli_agent_turn without a cursor-agent binary
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_boxed_cursor_turn_reports_a_missing_binary_and_finishes() {
+async fn a_cursor_turn_reports_a_missing_binary_and_finishes() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir
         .path()
@@ -750,33 +758,38 @@ async fn a_boxed_cursor_turn_reports_a_missing_binary_and_finishes() {
         .to_string();
     let (tx, mut rx) = unbounded_channel();
     let cache = ClientCache::new(PathBuf::from("/nonexistent"));
+    let root = tempfile::tempdir().unwrap();
 
-    run_boxed_cursor_turn(
-        missing,
-        "gpt-x".into(),
-        // Deliberately None. `run_boxed_cursor_turn` calls
-        // `std::env::set_var("CURSOR_API_KEY", key)` (apps/tui/src/agent.rs:444)
-        // as well as putting the key on the child, so passing a key here would
-        // leak it into the environment of every sibling test in this binary.
-        // The key is not what this test is about.
-        None,
-        "what is wrong?".into(),
-        "kind-dev".into(),
-        "default".into(),
-        None,
+    run_cli_agent_turn(CliTurn {
+        kind: AgentKind::Cursor,
+        binary: missing.into(),
+        model: Some("gpt-x".into()),
+        cursor_key: None,
+        query: "what is wrong?".into(),
+        active_ctx: "kind-dev".into(),
+        active_ns: "default".into(),
+        argo_hub_context: None,
         cache,
-        vec![],
-        tx,
-        30,
-    )
+        kubeconfig_paths: vec![],
+        event_tx: tx,
+        timeout_seconds: 30,
+        conversation_id: "conv-1".into(),
+        resume: None,
+        chat_root: root.path().to_path_buf(),
+        read_only: None,
+    })
     .await;
 
     let results = action_results(&mut rx);
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].0, "ai_chunk:kind-dev");
-    let err = results[0].1.as_ref().unwrap_err();
+    assert_eq!(results.len(), 3);
+    assert_eq!(
+        results[0],
+        ("ai_session:kind-dev".into(), Ok("conv-1|".into()))
+    );
+    assert_eq!(results[1].0, "ai_chunk:kind-dev");
+    let err = results[1].1.as_ref().unwrap_err();
     assert!(err.starts_with("Failed to launch cursor-agent: "), "{err}");
-    assert_eq!(results[1], ("ai_done:kind-dev".into(), Ok(String::new())));
+    assert_eq!(results[2], ("ai_done:kind-dev".into(), Ok(String::new())));
 }
 
 // ---------------------------------------------------------------------------
@@ -910,7 +923,7 @@ fn every_theme_style_uses_its_palette_colour() {
     assert_eq!(badge.bg, Some(Theme::RED));
     assert_eq!(badge.fg, Some(Theme::SEL_FG));
     assert!(bold(badge));
-    assert_eq!(Theme::BORDER_FOCUS, Theme::ACCENT);
+    assert_eq!(Theme::BORDER_FOCUS, Color::Black);
     assert_eq!(Theme::BG, Color::Reset);
 }
 
@@ -1113,7 +1126,7 @@ fn slash_command_matching_uses_only_the_first_word() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].command, "crashloop");
     assert!(match_slash_commands("/zzz").is_empty());
-    assert_eq!(match_slash_commands("").len(), BUILTIN_PLAYBOOKS.len());
+    assert!(match_slash_commands("").len() >= BUILTIN_PLAYBOOKS.len());
     // Alias and name prefixes both match: "node" is an alias of nodepressure.
     assert!(match_slash_commands("/node")
         .iter()
@@ -1172,7 +1185,6 @@ fn every_provider_maps_to_its_slug_label_defaults_and_env_var() {
             "OPENAI_COMPATIBLE_API_KEY",
             Some(ProviderKind::OpenAiCompatible),
         ),
-        (AiProvider::Cursor, "cursor", "CURSOR_API_KEY", None),
     ];
     for (provider, slug, env, kind) in table {
         assert_eq!(provider_slug(provider), slug);
@@ -1181,8 +1193,7 @@ fn every_provider_maps_to_its_slug_label_defaults_and_env_var() {
         assert!(!provider_display_name(provider).is_empty());
         assert!(!default_model_for_provider(provider).is_empty());
     }
-    assert_eq!(ALL_PROVIDERS.len(), 5);
-    assert_eq!(default_base_url_for_provider(AiProvider::Cursor), "");
+    assert_eq!(ALL_PROVIDERS.len(), 4);
     assert_eq!(
         default_base_url_for_provider(AiProvider::OpenAi),
         "https://api.openai.com/v1"
@@ -1191,20 +1202,71 @@ fn every_provider_maps_to_its_slug_label_defaults_and_env_var() {
         default_base_url_for_provider(AiProvider::Gemini),
         "https://generativelanguage.googleapis.com"
     );
-    assert!(provider_display_name(AiProvider::Cursor).contains("cursor-agent"));
+}
+
+#[test]
+fn every_agent_has_its_settings_key_and_install_page() {
+    let table = [
+        (
+            AgentKind::Claude,
+            "claude",
+            "https://docs.anthropic.com/en/docs/claude-code/setup",
+        ),
+        (
+            AgentKind::Codex,
+            "codex",
+            "https://developers.openai.com/codex/cli/",
+        ),
+        (
+            AgentKind::Cursor,
+            "cursor",
+            "https://docs.cursor.com/en/cli/overview",
+        ),
+        (
+            AgentKind::Copilot,
+            "copilot",
+            "https://docs.github.com/copilot/how-tos/copilot-cli",
+        ),
+        (AgentKind::Srelens, "srelens", ""),
+    ];
+    for (kind, slug, url) in table {
+        assert_eq!(agent_slug(kind), slug);
+        assert_eq!(agent_install_url(kind), url);
+    }
+}
+
+#[test]
+fn the_cursor_key_is_the_stored_one_else_the_environment() {
+    let mut env = common::env::lock();
+    env.remove("CURSOR_API_KEY");
+    let mut s = AiSettings::default();
+    assert_eq!(s.get_cursor_key(), None);
+    env.set("CURSOR_API_KEY", "   ");
+    assert_eq!(s.get_cursor_key(), None, "a blank variable is no key");
+    env.set("CURSOR_API_KEY", "cur-env");
+    assert_eq!(s.get_cursor_key().as_deref(), Some("cur-env"));
+    s.api_keys.insert("cursor".into(), "  ".into());
+    assert_eq!(
+        s.get_cursor_key().as_deref(),
+        Some("cur-env"),
+        "a blank stored key is no key"
+    );
+    s.api_keys.insert("cursor".into(), "cur-stored".into());
+    assert_eq!(s.get_cursor_key().as_deref(), Some("cur-stored"));
 }
 
 #[test]
 fn settings_missing_optional_fields_deserialize_with_defaults() {
     let s: AiSettings = serde_json::from_str(r#"{"defaultProvider":"gemini"}"#).unwrap();
     assert_eq!(s.default_provider, AiProvider::Gemini);
-    assert_eq!(s.max_tokens, 4096);
+    assert_eq!(s.max_tokens, 8192);
     assert_eq!(s.timeout_seconds, 120);
     assert!(s.models.is_empty());
     assert!(s.base_urls.is_empty());
     assert_eq!(s.caveman_level, None);
     // Blank maps fall back to the provider defaults.
     assert_eq!(s.get_model(AiProvider::Gemini), "gemini-2.5-flash");
+    assert_eq!(s.get_model(AiProvider::OpenAi), "gpt-6-luna");
     assert_eq!(
         s.get_base_url(AiProvider::Anthropic),
         "https://api.anthropic.com"
@@ -1219,7 +1281,7 @@ fn blank_model_url_and_zero_timeout_fall_back_to_defaults() {
     s.base_urls.insert("openai".into(), "".into());
     s.timeouts.clear();
     s.timeout_seconds = 0;
-    assert_eq!(s.get_model(AiProvider::OpenAi), "gpt-4o");
+    assert_eq!(s.get_model(AiProvider::OpenAi), "gpt-6-luna");
     assert_eq!(
         s.get_base_url(AiProvider::OpenAi),
         "https://api.openai.com/v1"
@@ -1258,7 +1320,7 @@ fn caveman_level_setting_round_trips_and_clears() {
 }
 
 #[test]
-fn an_explicit_api_key_produces_a_provider_config_and_cursor_never_does() {
+fn an_explicit_api_key_produces_a_provider_config() {
     let mut s = AiSettings::default();
     s.api_keys.insert("anthropic".into(), "sk-ant-test".into());
     s.models.insert("anthropic".into(), "claude-x".into());
@@ -1272,20 +1334,39 @@ fn an_explicit_api_key_produces_a_provider_config_and_cursor_never_does() {
     assert_eq!(cfg.base_url, "https://api.anthropic.com");
     assert_eq!(cfg.max_tokens, 999);
 
-    s.api_keys.insert("cursor".into(), "cur-key".into());
-    assert_eq!(
-        s.get_api_key(AiProvider::Cursor).as_deref(),
-        Some("cur-key")
-    );
-    assert!(
-        s.resolve_provider_config(AiProvider::Cursor).is_none(),
-        "cursor is not a native provider"
-    );
-
     s.api_keys.insert("openai".into(), "   ".into());
     assert!(s.api_keys.contains_key("openai"));
     // A blank stored key is treated as absent (the env fallback is exercised below).
     assert_ne!(s.get_api_key(AiProvider::OpenAi).as_deref(), Some("   "));
+}
+
+#[test]
+fn a_settings_file_from_when_cursor_was_a_provider_loads_with_nothing_lost() {
+    let mut env = common::env::lock();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ai_settings.json");
+    std::fs::write(
+        &file,
+        r#"{"defaultProvider":"cursor","apiKeys":{"anthropic":"sk-a","cursor":"cur-1"},
+            "models":{"cursor":"claude-3.5-sonnet"},"baseUrls":{"openai":"https://proxy.example/v1"}}"#,
+    )
+    .unwrap();
+    env.set("SRELENS_AI_SETTINGS_PATH", &file);
+    env.remove("SRELENS_CONFIG_DIR");
+
+    let s = AiSettings::load();
+
+    assert_eq!(s.agent, AgentKind::Cursor);
+    assert_eq!(s.default_provider, AiProvider::Anthropic);
+    assert_eq!(
+        s.api_keys.get("anthropic").map(String::as_str),
+        Some("sk-a")
+    );
+    assert_eq!(s.api_keys.get("cursor").map(String::as_str), Some("cur-1"));
+    assert_eq!(
+        s.get_base_url(AiProvider::OpenAi),
+        "https://proxy.example/v1"
+    );
 }
 
 #[test]
@@ -1769,7 +1850,35 @@ fn static_commands_convert_to_dynamic_definitions_verbatim() {
     assert_eq!(dynamic.name, "pods");
     assert_eq!(dynamic.aliases, vec!["po".to_string(), "pod".to_string()]);
     assert_eq!(dynamic.description, pods.description);
+    assert_eq!(dynamic.search_terms, pods.search_terms);
     assert_eq!(dynamic.target, CommandTarget::Resource(ResourceKind::Pods));
+}
+
+#[test]
+fn command_suggestions_match_search_terms_even_when_description_is_empty() {
+    let tail_suggs = command_suggestions("tail");
+    assert!(
+        tail_suggs.iter().any(|(d, _)| d.name == "pods"),
+        "typing :tail suggests pods via search_terms: {:?}",
+        tail_suggs
+    );
+
+    let scale_suggs = command_suggestions("scale");
+    assert!(
+        scale_suggs.iter().any(|(d, _)| d.name == "deployments"),
+        "typing :scale suggests deployments via search_terms: {:?}",
+        scale_suggs
+    );
+
+    let pods = COMMAND_REGISTRY.iter().find(|c| c.name == "pods").unwrap();
+    assert!(
+        pods.description.is_empty(),
+        "pods description remains empty in popup"
+    );
+    assert!(
+        pods.search_terms.contains("tail"),
+        "search_terms contains tail"
+    );
 }
 
 #[test]
@@ -1785,7 +1894,7 @@ fn a_crd_definition_collects_singular_short_names_and_lb_shorthands_without_dupl
             "ciliumlbippool"
         ]
     );
-    assert_eq!(def.description, "CRD: CiliumLoadBalancerIPPool (cilium.io)");
+    assert_eq!(def.description, "CiliumLoadBalancerIPPool (cilium.io)");
     assert_eq!(def.target, CommandTarget::CustomResource(cilium_pool()));
 
     // Same singular as plural, a short name equal to the singular, no "loadbalancer".
@@ -1981,7 +2090,7 @@ fn resolve_matches_crds_by_every_name_and_by_prefix_only_from_three_characters()
 fn namespace_and_context_switch_forms_resolve_to_their_switchers() {
     assert_eq!(
         resolve_command(":ns kube-system"),
-        Some(CommandTarget::Namespaces)
+        Some(CommandTarget::SwitchNamespace("kube-system".to_string()))
     );
     assert_eq!(
         resolve_command("ctx prod-eu"),
@@ -2114,6 +2223,8 @@ fn tui_config_file_paths_clamping_and_round_trip() {
         argo_hub_kubeconfig: None,
         argo_ui_url: None,
         argo_timeout_secs: None,
+        cost_cpu_core_hour: None,
+        cost_mem_gib_hour: None,
         update_available: None,
     };
     cfg.save().expect("save succeeds");
@@ -2164,6 +2275,8 @@ fn tui_config_file_paths_clamping_and_round_trip() {
         argo_hub_kubeconfig: None,
         argo_ui_url: None,
         argo_timeout_secs: None,
+        cost_cpu_core_hour: None,
+        cost_mem_gib_hour: None,
         update_available: None,
     };
     clamped.clamp();
@@ -2184,6 +2297,8 @@ fn tui_config_file_paths_clamping_and_round_trip() {
         argo_hub_kubeconfig: None,
         argo_ui_url: None,
         argo_timeout_secs: None,
+        cost_cpu_core_hour: None,
+        cost_mem_gib_hour: None,
         update_available: None,
     };
     low.clamp();

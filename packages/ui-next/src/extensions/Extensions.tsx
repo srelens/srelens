@@ -6,7 +6,7 @@ import { plainText } from "./displayText";
 import { ExtensionRequirements } from "./ExtensionRequirements";
 import { refreshContextIds, useContextLookup } from "./contextIds";
 import { ExtensionLogo } from "./ExtensionLogo";
-import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   MAX_EXTENSION_PACKAGE_BYTES,
   clearExtensionSecret,
@@ -27,11 +27,12 @@ import {
 } from "@srelens/core";
 
 import { ExtensionCatalog } from "./ExtensionCatalog";
+import { DowngradeWarning } from "./DowngradeWarning";
 import { ServerPolicy } from "./ServerPolicy";
-import { ExtensionControls } from "./ExtensionControls";
-export { ExtensionControlsProvider } from "./ExtensionControls";
-import { ErrorNotice, ExtensionResults } from "./ExtensionResults";
-export { ErrorNotice, ExtensionResults } from "./ExtensionResults";
+import { Alert, Button, Checkbox, EmptyState, LoadingState, PaneIntro, Tabs, TextArea, Toolbar } from "@srelens/ui-kit";
+import { FailureAlert, FailureState } from "../lib/errorCopy";
+import { ExtensionResults } from "./ExtensionResults";
+export { ExtensionResults } from "./ExtensionResults";
 
 
 import { extensionLabel as label, extensionSigner, useExtensions } from "./inventoryStore";
@@ -58,6 +59,8 @@ type ReviewOrigin =
   | { kind: "packageFile"; package: ExtensionPackageReview; file: Uint8Array }
   | { kind: "catalogPackage"; package: ExtensionPackageReview; id: string; sha256: string };
 const MANIFEST_ORIGIN: ReviewOrigin = { kind: "manifest" };
+/** The version of a manifest the host has accepted, which always has one. */
+const reviewedVersion = (manifest: unknown) => String((manifest as { version?: unknown } | undefined)?.version);
 /**
  * What a review may say about a signature: only what the host verified over these exact
  * bytes (#559). A signature is named as verified, with its publisher, once the host's check
@@ -76,18 +79,17 @@ function signatureState(review: { signature?: number[]; signedBy?: ExtensionSign
  * catalog" — on mount and again whenever a new request object arrives.
  */
 export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
-  const { Button, Tabs } = useContext(ExtensionControls);
   const [tab, setTab] = useState("installed");
   const [catalogOpened, setCatalogOpened] = useState(false);
   // Before paint, so a manager opened on the catalog never shows its installed list first.
   useLayoutEffect(() => {
     if (!show) return;
     setTab(show.tab);
-    if (show.tab === "catalog") setCatalogOpened(true);
+    if (show.tab !== "installed") setCatalogOpened(true);
   }, [show]);
   const inventory = useExtensions();
   const [source, setSource] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ title: string; reason: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState<InstalledExtension | null>(null);
   /** The ID of the app whose details are open. */
@@ -112,6 +114,10 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
     /** Undefined while the host is still checking the manifest. */
     errors?: ExtensionValidationError[];
     permissionDiff?: ExtensionPermissionDiff;
+    /** The version this one goes back from, when it is older (#563). */
+    downgradeFrom?: string;
+    /** Whether the reader accepted that, on this review. */
+    downgradeAccepted?: boolean;
     /** Why the check itself failed, as opposed to the problems it found. */
     checkError?: string;
     /**
@@ -152,7 +158,7 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
   }
   async function change(action: ExtensionChange) {
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       await configureExtensions(action);
       inventory.reload();
@@ -160,7 +166,7 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
       if (action.action === "install" || action.action === "installPackage" || action.action === "installCatalogPackage") setTab("installed");
       return true;
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError({ title: "Could not update apps", reason: e instanceof Error ? e.message : String(e) });
       return false;
     } finally {
       setBusy(false);
@@ -187,7 +193,7 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
     const name = typeof parsed.name === "string" ? parsed.name : "This manifest";
     beginReview();
     const request = {};
-    setError("");
+    setError(null);
     setReview({
       request,
       id: ++reviews.current,
@@ -203,10 +209,10 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
     try {
       // A package's signature is over its digest list, which names the manifest: the host
       // checks all three together, exactly as installing the package will.
-      const { errors, permissionDiff, signedBy } = await (origin.kind === "manifest"
+      const { errors, permissionDiff, signedBy, downgradeFrom } = await (origin.kind === "manifest"
         ? validateExtension(manifest, permissions, signature, undefined, keyId)
         : validateExtension(manifest, permissions, signature, origin.package.digests, keyId));
-      setReview((current) => (current?.request === request ? { ...current, errors, permissionDiff, signedBy } : current));
+      setReview((current) => (current?.request === request ? { ...current, errors, permissionDiff, signedBy, downgradeFrom } : current));
     } catch (e) {
       // The check did not run, which says nothing about the manifest: keep the review
       // open with the reason and a retry, and do not offer to install.
@@ -218,10 +224,10 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
   async function reviewPackageFile(file: File | undefined) {
     if (!file) return;
     const current = beginReview();
-    setError("");
+    setError(null);
     setReview(null);
     if (file.size > MAX_EXTENSION_PACKAGE_BYTES) {
-      setError(`${file.name} is ${bytes(file.size)}; a package may be at most ${bytes(MAX_EXTENSION_PACKAGE_BYTES)}.`);
+      setError({ title: `Could not review ${file.name}`, reason: `It is ${bytes(file.size)}; a package may be at most ${bytes(MAX_EXTENSION_PACKAGE_BYTES)}.` });
       return;
     }
     setBusy(true);
@@ -234,14 +240,17 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
         kind: "packageFile", package: verified.package, file: content,
       }, verified.keyId);
     } catch (e) {
-      if (current()) setError(`Could not review ${file.name}: ${e instanceof Error ? e.message : String(e)}`);
+      if (current()) setError({ title: `Could not review ${file.name}`, reason: e instanceof Error ? e.message : String(e) });
     } finally {
       setBusy(false);
     }
   }
   /** The install that grants what was reviewed, for where the manifest came from. */
   function installation(current: NonNullable<typeof review>): ExtensionChange {
-    const reviewed = current.permissionDiff?.previousRevision == null ? {} : { reviewedRevision: current.permissionDiff.previousRevision };
+    const reviewed = {
+      ...(current.permissionDiff?.previousRevision == null ? {} : { reviewedRevision: current.permissionDiff.previousRevision }),
+      ...(current.downgradeFrom === undefined ? {} : { downgradeFrom: current.downgradeFrom }),
+    };
     const origin = current.origin;
     switch (origin.kind) {
       case "manifest":
@@ -259,17 +268,13 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
         return { action: "installCatalogPackage", id: origin.id, sha256: origin.sha256, packageSha256: origin.package.sha256, grants: current.permissions, ...reviewed };
     }
   }
-  if (inventory.status === "loading")
-    return (
-      <p role="status" className="extension-message">
-        Loading apps…
-      </p>
-    );
+  if (inventory.status === "loading") return <LoadingState label="Loading apps" />;
   if (inventory.status === "error")
-    return <ErrorNotice message={inventory.error} retry={inventory.reload} />;
+    return <FailureState title="Could not list the installed apps" error={inventory.error} domain="local" onRetry={inventory.reload} />;
   const state = inventory.data!;
   /** Whether the administrator's policy makes every user keep this app (#578). */
   const required = (plugin: InstalledExtension) => state.policy?.requiredApps.includes(plugin.manifest.id) ?? false;
+  const updates = state.plugins.filter((plugin) => plugin.update).length;
   const signedOnly = state.policy?.allowUnsignedApps === false;
   /** Where executable apps run (#788). Only the web server reports a policy, and it never allows them; the desktop runs them per OS. */
   const executableAppsHint = state.policy
@@ -277,17 +282,15 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
     : "Executable apps run sandboxed on Windows and on Linux with Landlock and a delegated cgroup. On macOS they use Seatbelt with host-enforced memory and CPU limits.";
   return (
     <div className="extension-manager">
-      <div className="extension-toolbar">
-        <strong>Apps</strong>
-        <Button variant="secondary" onClick={inventory.reload}>
-          Refresh
-        </Button>
-      </div>
-      {!isTauri() && (
-        <p className="extension-message">
-          The apps you install here are yours: everyone who signs in to this server has their own.
-        </p>
-      )}
+      <PaneIntro
+        title="Apps"
+        description={!isTauri() && "The apps you install here are yours: everyone who signs in to this server has their own."}
+        actions={
+          <Button variant="secondary" onClick={inventory.reload}>
+            Refresh
+          </Button>
+        }
+      />
       {state.policy && (
         <ServerPolicy policy={state.policy} plugins={state.plugins}
           openCatalog={() => { setTab("catalog"); setCatalogOpened(true); }} />
@@ -298,23 +301,18 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
         </p>
       )}
       <div className="extension-install">
-        <label>
-          <input type="checkbox" checked={state.allowUnsignedApps ?? false} disabled={busy || signedOnly}
-            onChange={(event) => void change({ action: "unsignedApps", allowUnsignedApps: event.target.checked })} />{" "}
-          Allow unsigned apps to modify clusters and run code
-        </label>
+        <Checkbox checked={state.allowUnsignedApps ?? false} disabled={busy || signedOnly}
+          onChange={(allowUnsignedApps) => void change({ action: "unsignedApps", allowUnsignedApps })}
+          label="Allow unsigned apps to modify clusters and run code" />
         {signedOnly && <p className="extension-message">This server's policy allows only signed apps.</p>}
         <p className="extension-message">Off by default. Read-only declarative apps need only their permission grants. Turning this off disables affected apps and keeps their settings. Turning it on does not re-enable them. {executableAppsHint}</p>
       </div>
-      {error && (
-        <p role="alert" className="extension-error">
-          {error}
-        </p>
-      )}
+      {error && <FailureAlert tone="sev" title={error.title} error={error.reason} domain="local" />}
       <Tabs variant="underline" label="App settings" tabs={[
         { id: "installed", label: "Apps" },
         { id: "catalog", label: "Catalog" },
-      ]} active={tab} onChange={(next) => { setTab(next); if (next === "catalog") setCatalogOpened(true); }} />
+        { id: "updates", label: updates ? `Updates (${updates})` : "Updates" },
+      ]} active={tab} onChange={(next) => { setTab(next); if (next !== "installed") setCatalogOpened(true); }} />
         {review && (
           <section className="extension-install extension-permission-review" aria-label="Review app permissions">
             <p>
@@ -378,13 +376,15 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
             )}
             <ReviewManifest key={review.id} text={review.text} />
             {review.checkError ? (
-              <ErrorNotice
+              <FailureAlert
+                tone="sev"
                 title="Could not check the manifest"
-                message={review.checkError}
-                retry={() => void reviewManifest(review.source, review.signature, review.origin, review.keyId)}
+                error={review.checkError}
+                domain="local"
+                onRetry={() => void reviewManifest(review.source, review.signature, review.origin, review.keyId)}
               />
             ) : !review.errors ? (
-              <p role="status" className="extension-message">Checking the manifest…</p>
+              <LoadingState compact label="Checking the manifest" />
             ) : review.errors.length > 0 ? (
               <div className="extension-problems">
                 <p>
@@ -402,23 +402,32 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
                 </ul>
               </div>
             ) : !review.permissionDiff ? (
-              <ErrorNotice title="Could not review access changes" message="The host did not return an access comparison. Review this manifest again." retry={() => void reviewManifest(review.source, review.signature, review.origin, review.keyId)} />
+              <FailureAlert tone="sev" title="Could not review access changes" error="The host did not return an access comparison. Review this manifest again." domain="local" onRetry={() => void reviewManifest(review.source, review.signature, review.origin, review.keyId)} />
             ) : (
-              <Button
-                disabled={busy}
-                onClick={() => void change(installation(review))}
-              >
-                {review.permissionDiff.previousRevision == null ? "Install and grant permissions" : "Update and grant permissions"}
-              </Button>
+              <>
+                {review.downgradeFrom !== undefined && (
+                  <DowngradeWarning version={reviewedVersion(review.manifest)} from={review.downgradeFrom}
+                    accepted={review.downgradeAccepted ?? false} disabled={busy}
+                    onAccept={(downgradeAccepted) => setReview((current) => current && { ...current, downgradeAccepted })} />
+                )}
+                <Button
+                  disabled={busy || (review.downgradeFrom !== undefined && !review.downgradeAccepted)}
+                  onClick={() => void change(installation(review))}
+                >
+                  {review.downgradeFrom !== undefined ? "Downgrade and grant permissions"
+                    : review.permissionDiff.previousRevision == null ? "Install and grant permissions" : "Update and grant permissions"}
+                </Button>
+              </>
             )}
             <Button variant="secondary" onClick={() => setReview(null)}>
               Cancel
             </Button>
           </section>
         )}
-      <div hidden={tab !== "catalog"}>
+      {/* One catalog behind both tabs: Updates is the part of it that is newer than what is installed. */}
+      <div hidden={tab === "installed"}>
         {catalogOpened && (
-      <ExtensionCatalog autoLoad installed={state.plugins} onReviewStart={beginReview} onReview={(result, release) => void reviewManifest(
+      <ExtensionCatalog autoLoad updatesOnly={tab === "updates"} onLoaded={inventory.reload} installed={state.plugins} onReviewStart={beginReview} onReview={(result, release) => void reviewManifest(
         result.manifest,
         result.signature ?? undefined,
         result.package ? { kind: "catalogPackage", package: result.package, ...release } : MANIFEST_ORIGIN,
@@ -433,11 +442,11 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
         <label htmlFor="extension-manifest">
           Local app manifest (JSON)
         </label>
-        <textarea
+        <TextArea
           id="extension-manifest"
           value={source}
-          onChange={(e) => {
-            setSource(e.target.value);
+          onValueChange={(value) => {
+            setSource(value);
             setReview(null);
           }}
           spellCheck={false}
@@ -479,27 +488,25 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
       </details>
 
       <p className="extension-message extension-catalog-meta">Apps are installed app-wide and are available on every cluster unless an app's Details limit it to chosen clusters. Each page checks the APIs it needs when opened.</p>
-      {state.plugins.length === 0 && (
-        <p className="extension-message">No apps installed.</p>
-      )}
+      {state.plugins.length === 0 && <EmptyState title="No apps installed" />}
       {state.plugins.map((plugin) => (
         <section className="extension-installed" key={plugin.manifest.id}>
-          <div className="extension-toolbar">
+          <Toolbar wrap>
             <ExtensionLogo icon={plugin.icon} name={label(plugin)} size={24} />
-            <strong>{label(plugin)}</strong>
+            <strong className="toolbar-title mr-auto">{label(plugin)}</strong>
             <span>{plugin.manifest.version} · {!plugin.signatureProof ? (plugin.source === "catalog" ? "Unsigned · Catalog" : "Unsigned local") : plainText(extensionSigner(plugin))}</span>
+            {plugin.update && <span>{plugin.update.version} available{plugin.update.prerelease ? " · Preview" : ""}</span>}
             {required(plugin) && <span>Required by this server</span>}
-            <label>
-              <input
-                aria-label={`Enable ${label(plugin)}`}
-                type="checkbox"
+            <label className="flex items-center gap-1.5">
+              <Checkbox
+                ariaLabel={`Enable ${label(plugin)}`}
                 checked={plugin.enabled}
                 disabled={busy || Boolean(plugin.quarantined) || Boolean(plugin.policyBlocked) || (required(plugin) && plugin.enabled)}
-                onChange={(e) =>
+                onChange={(enabled) =>
                   void change({
                     action: "enable",
                     id: plugin.manifest.id,
-                    enabled: e.target.checked,
+                    enabled,
                   })
                 }
               />{" "}
@@ -531,10 +538,10 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
             >
               Remove
             </Button>
-          </div>
+          </Toolbar>
           <p className="extension-message">{plugin.manifest.id}</p>
           {(plugin.quarantined || plugin.policyBlocked) && (
-            <p className="extension-error">Disabled: {inactiveReason(plugin)}</p>
+            <Alert tone="warn" title="Disabled">{inactiveReason(plugin)}</Alert>
           )}
           {!plugin.quarantined && !plugin.signatureProof && (plugin.manifest.actions?.length ?? 0) > 0 && (
             <p className="extension-message">Requires permission to run unsigned apps that modify clusters.</p>
@@ -554,7 +561,7 @@ export function ExtensionManager({ show }: { show?: { tab: string } } = {}) {
             />
           )}
           {details === plugin.manifest.id && (
-            <ExtensionDetails plugin={plugin} busy={busy} change={change} onError={setError} />
+            <ExtensionDetails plugin={plugin} busy={busy} change={change} onError={(title, reason) => setError({ title, reason })} />
           )}
         </section>
       ))}
@@ -632,7 +639,6 @@ export function ExtensionResourceSlot({
   namespace: string | null;
   name: string;
 }) {
-  const { Button, Tabs } = useContext(ExtensionControls);
   const { inventory, tabs, links, lookupProblem } = useExtensionContributions(context, kind, group);
   const [selected, setSelected] = useState("");
   const active = [...tabs, ...links].some((c) => c.id === selected)
@@ -644,27 +650,18 @@ export function ExtensionResourceSlot({
       ? [...tabs, current]
       : tabs;
   if (inventory.status === "error")
-    return <ErrorNotice message={inventory.error} retry={inventory.reload} />;
+    return <FailureState title="Could not list the installed apps" error={inventory.error} domain="local" onRetry={inventory.reload} />;
   // An uncheckable cluster hides limited apps' views; say why instead of dropping them silently.
   const lookupNotice = lookupProblem !== undefined && (
-    lookupProblem.retry ? (
-      <ErrorNotice title={lookupProblem.title} message={lookupProblem.message} retry={lookupProblem.retry} />
-    ) : (
-      <div className="extension-error" role="alert">
-        <div>
-          <strong>{lookupProblem.title}</strong>
-          <p>{lookupProblem.message}</p>
-        </div>
-      </div>
-    )
+    <FailureAlert tone="sev" title={lookupProblem.title} error={lookupProblem.message} domain="local" onRetry={lookupProblem.retry} />
   );
   if (!tabs.length && !links.length) return lookupNotice || null;
   const ns = contributionKind(kind, group) === "/Namespace" ? name : (namespace ?? "");
   return (
     <section className="extension-installed extension-resource-slot">
       {lookupNotice}
-      <div className="extension-toolbar">
-        <strong>Apps</strong>
+      <Toolbar wrap>
+        <strong className="toolbar-title mr-auto">Apps</strong>
         {links.length > 0 && (
           <details>
             <summary>App links</summary>
@@ -679,7 +676,7 @@ export function ExtensionResourceSlot({
             ))}
           </details>
         )}
-      </div>
+      </Toolbar>
       {panelTabs.length > 0 && (
         <Tabs
           variant="underline"
@@ -699,7 +696,7 @@ export function ExtensionResourceSlot({
           plugin={current.plugin}
           capability={current.contribution.capability}
           context={context}
-          namespace={ns}
+          namespaces={ns ? [ns] : []}
         />
         </ExtensionRequirements>
       )}

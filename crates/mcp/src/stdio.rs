@@ -102,6 +102,38 @@ async fn install_preview(server: &McpServer, args: &Value) -> Result<Value, Stri
     Ok(preview)
 }
 
+/// What a rollback goes back from, as `extensions.list` reports it beside the kept version
+/// (#563); `None` when it is not older, or no such version is kept, which the rollback
+/// itself then refuses.
+async fn rollback_downgrade(server: &McpServer, args: &Value) -> Result<Option<String>, String> {
+    let listed = server
+        .call_tool("extensions.list", json!({}))
+        .await
+        .map_err(|error| error.to_string())?;
+    let find = |items: &Value, matches: &dyn Fn(&Value) -> bool| {
+        items.as_array().and_then(|items| items.iter().find(|item| matches(item)).cloned())
+    };
+    Ok(find(&listed["plugins"], &|app| app["manifest"]["id"] == args["id"])
+        .and_then(|app| find(&app["history"], &|kept| kept["revision"] == args["revision"]))
+        .and_then(|kept| kept["downgradeFrom"].as_str().map(str::to_owned)))
+}
+
+/// Makes `args` consent to going back from `from`, the host's finding and never the
+/// caller's, and returns what the prompt says about it: nothing when it is no downgrade.
+fn name_downgrade(args: &mut Value, from: Option<&str>) -> String {
+    if let Some(object) = args.as_object_mut() {
+        object.remove("downgradeFrom");
+    }
+    let Some(from) = from else {
+        return String::new();
+    };
+    args["downgradeFrom"] = json!(from);
+    format!(
+        " This version is older than {}, which this app is or has been on here, and may bring back security problems fixed since.",
+        from.escape_default()
+    )
+}
+
 fn rejected_tool_call(
     server: &McpServer,
     id: Value,
@@ -137,6 +169,84 @@ pub fn subscription_notification(uri: &str) -> Value {
         "method": "notifications/resources/updated",
         "params": { "uri": uri }
     })
+}
+
+/// A capability's input schema as MCP clients accept it (#920). MCP wants
+/// `type: "object"` at the root and an object for every property, and the
+/// TypeScript SDK's `ToolSchema` (which Cursor applies to the whole list)
+/// rejects anything else. What schemars writes breaks both: a tagged enum's
+/// root is a bare `oneOf`, a `serde_json::Value` field is `true`, and a
+/// capability with no schema has `null`. MCP `arguments` are always an object,
+/// so stating it narrows nothing, and `{}` is the same schema as `true`.
+fn mcp_input_schema(schema: Value) -> Value {
+    let mut schema = match schema {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    schema.entry("type").or_insert_with(|| json!("object"));
+    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+        for property in properties.values_mut() {
+            if *property == Value::Bool(true) {
+                *property = json!({});
+            }
+        }
+    }
+    Value::Object(schema)
+}
+
+/// Whether `name`'s input schema has a `context`, so a call without one could
+/// still reach a cluster (the current one).
+fn takes_context(registry: &srelens_capability::Registry, name: &str) -> bool {
+    registry
+        .get(name)
+        .is_some_and(|cap| cap.input_schema["properties"].get("context").is_some())
+}
+
+/// The AI Assistant setting as it is now, applied to one call (#968). A
+/// setting that cannot be read refuses, with the reason.
+async fn assistant_allows(
+    server: &McpServer,
+    tool: &str,
+    args: &Value,
+    schema_has_context: bool,
+) -> Result<(), String> {
+    let snapshot = server.assistant().snapshot().await?;
+    crate::assistant::decide(&snapshot, tool, args, schema_has_context)
+}
+
+/// A subscription to a cluster the AI Assistant is off for, refused before the
+/// transport registers its watch (#968). `None` lets it through. Here rather
+/// than in `handle_subscription`, which must stay synchronous for the HTTP
+/// transport's session lock; both serve loops call this first.
+pub(crate) async fn assistant_refuses_subscription(
+    server: &McpServer,
+    req: &Value,
+    transport: crate::Transport,
+) -> Option<Value> {
+    if req.get("method").and_then(Value::as_str) != Some("resources/subscribe") {
+        return None;
+    }
+    let id = req.get("id").cloned()?;
+    let uri = req.pointer("/params/uri").and_then(Value::as_str).unwrap_or("");
+    let Ok(crate::resources::ResourceUri::Object { context, .. }) = crate::resources::ResourceUri::parse(uri) else {
+        return None;
+    };
+    let refusal = assistant_allows(server, "resources/subscribe", &json!({ "context": context }), true)
+        .await
+        .err()?;
+    server.audit().record(crate::audit::AuditRecord {
+        result_bytes: None,
+        source: transport.into(),
+        app: None,
+        cluster: Some(context),
+        resource: None,
+        tool: "resources/subscribe".to_string(),
+        args: crate::audit::redact(&json!({ "uri": uri }), false),
+        decision: "auto",
+        outcome: crate::audit::OUTCOME_REJECTED,
+        error: Some(refusal.clone()),
+    });
+    Some(err(id, -32602, &refusal))
 }
 
 /// [`handle_request_as`] for a request nobody can be named for: the stdio
@@ -210,15 +320,10 @@ pub async fn handle_request_as(
                 .list_tools()
                 .into_iter()
                 .map(|t| {
-                    let schema = if t.input_schema.is_null() {
-                        json!({ "type": "object" })
-                    } else {
-                        t.input_schema
-                    };
                     json!({
                         "name": t.name,
                         "description": t.description,
-                        "inputSchema": schema,
+                        "inputSchema": mcp_input_schema(t.input_schema),
                         // MCP tool annotations. `readOnlyHint` lets a client
                         // (Cursor) auto-approve read-only calls in headless
                         // mode instead of rejecting them; destructive/consent-
@@ -264,6 +369,17 @@ pub async fn handle_request_as(
             let sensitive = McpServer::is_sensitive_in(&registry, name);
             let mut decision = "auto";
 
+            // #968: the AI Assistant switches, before any consent prompt is
+            // raised. The setting guard first — it holds while the assistant
+            // is on — then the setting as it is now.
+            if let Some(refusal) = crate::assistant::guarded_setting(name, &args) {
+                return Some(rejected_tool_call(server, id?, transport, name, &args, sensitive, refusal));
+            }
+            let schema_has_context = takes_context(&registry, name);
+            if let Err(refusal) = assistant_allows(server, name, &args, schema_has_context).await {
+                return Some(rejected_tool_call(server, id?, transport, name, &args, sensitive, refusal));
+            }
+
             if let Some(mut request) = McpServer::consent_request_in(&registry, name, &raw_args) {
                 // From the transport, never the arguments (#393).
                 request.caller = caller.clone();
@@ -299,10 +415,20 @@ pub async fn handle_request_as(
                         .collect::<Vec<_>>().join(", ")).unwrap_or_default();
                     let unchanged = diff["unchanged"].as_array().map_or(0, Vec::len);
                     request.confirm_text = Some(format!(
-                        "Install app with access changes? Added: {}. Removed: {}. {unchanged} unchanged access item{}.",
+                        "Install app with access changes? Added: {}. Removed: {}. {unchanged} unchanged access item{}.{}",
                         describe("added"), describe("removed"),
-                        if unchanged == 1 { "" } else { "s" }
+                        if unchanged == 1 { "" } else { "s" },
+                        name_downgrade(&mut args, preview["downgradeFrom"].as_str())
                     ));
+                } else if name == "extensions.configure" && args["action"] == "rollback" {
+                    let from = match rollback_downgrade(server, &args).await {
+                        Ok(from) => from,
+                        Err(error) => return Some(rejected_tool_call(server, id?, transport, name, &args, sensitive, format!("Could not review the rollback: {error}"))),
+                    };
+                    let downgrade = name_downgrade(&mut args, from.as_deref());
+                    if !downgrade.is_empty() {
+                        request.confirm_text = Some(format!("Roll the app back?{downgrade}"));
+                    }
                 }
                 if let crate::policy::Decision::Denied(reason) =
                     server.confirm_policy().confirm(&request).await
@@ -337,6 +463,11 @@ pub async fn handle_request_as(
                             "_meta": { "srelens/denied": true }
                         }),
                     ));
+                }
+                // The prompt can stay open for a while: a switch flipped
+                // meanwhile still wins over the approval.
+                if let Err(refusal) = assistant_allows(server, name, &args, schema_has_context).await {
+                    return Some(rejected_tool_call(server, id?, transport, name, &args, sensitive, refusal));
                 }
                 decision = "approved";
             }
@@ -475,6 +606,25 @@ pub async fn handle_request_as(
             } else {
                 let capability_id =
                     read.capability.capability_id().expect("the None arm returned above");
+                // #968: a resource read reaches a cluster as surely as a tool call.
+                let schema_has_context = takes_context(&*server.resolve(capability_id).await, capability_id);
+                if let Err(refusal) = assistant_allows(server, capability_id, &read.args, schema_has_context).await {
+                    let redacted_args = crate::audit::redact(&read.args, server.is_sensitive(capability_id));
+                    let (app, cluster, resource) = crate::audit::describe_target(&redacted_args);
+                    server.audit().record(crate::audit::AuditRecord {
+                        result_bytes: None,
+                        source: transport.into(),
+                        tool: capability_id.to_string(),
+                        app,
+                        cluster,
+                        resource,
+                        args: redacted_args,
+                        decision: "auto",
+                        outcome: crate::audit::OUTCOME_REJECTED,
+                        error: Some(refusal.clone()),
+                    });
+                    return Some(err(id?, -32602, &refusal));
+                }
                 // The gate is reproduced here so a resource read leaves the
                 // same audit trail as the identical read via `tools/call`;
                 // the recording of the call itself is the registry's, through
@@ -918,7 +1068,10 @@ where
                 // HTTP transport, which has no channel to push notifications and
                 // must keep answering -32601.
                 let resp = if method == "resources/subscribe" || method == "resources/unsubscribe" {
-                    handle_subscription(server, subs, dirty, wake_tx, &req, method, crate::Transport::Stdio)
+                    match assistant_refuses_subscription(server, &req, crate::Transport::Stdio).await {
+                        Some(refused) => Some(refused),
+                        None => handle_subscription(server, subs, dirty, wake_tx, &req, method, crate::Transport::Stdio),
+                    }
                 } else {
                     handle_request(server, &req, crate::Transport::Stdio).await
                 };
@@ -1480,6 +1633,92 @@ mod tests {
         assert!(prompt.contains("1 unchanged access item"), "{prompt}");
         assert!(!prompt.contains("Grant k8s.listCustomResource"), "{prompt}");
         assert_eq!(executed.lock().unwrap().as_ref().unwrap()["reviewedRevision"], 7);
+    }
+
+    /// Runs one `extensions.configure` call against a host whose validation report and app
+    /// list are the ones given (`null` fails), approving it: the answer, the prompt shown
+    /// and the arguments run.
+    async fn configure_after(report: Value, listed: Value, arguments: Value) -> (Value, String, Option<Value>) {
+        use srelens_capability::Annotations;
+        use std::sync::Mutex;
+        struct Yes(Arc<Mutex<Option<crate::policy::ConsentRequest>>>);
+        #[async_trait::async_trait]
+        impl crate::policy::ConfirmPolicy for Yes {
+            async fn confirm(&self, request: &crate::policy::ConsentRequest) -> crate::policy::Decision {
+                *self.0.lock().unwrap() = Some(request.clone());
+                crate::policy::Decision::Approved
+            }
+        }
+        let mut reg = Registry::new();
+        for (tool, answer) in [("extensions.validate", report), ("extensions.list", listed)] {
+            reg.register(Capability::read_only(tool, "answer", move |_| {
+                let answer = answer.clone();
+                async move {
+                    if answer.is_null() {
+                        return Err(srelens_capability::CapabilityError::Handler("unreadable".into()));
+                    }
+                    Ok(answer)
+                }
+            }));
+        }
+        let executed = Arc::new(Mutex::new(None));
+        let capture = executed.clone();
+        let mut configure = Capability::read_only("extensions.configure", "configure", move |args| {
+            let capture = capture.clone();
+            async move { *capture.lock().unwrap() = Some(args); Ok(json!({"done":true})) }
+        });
+        configure.annotations = Annotations::MUTATING;
+        reg.register(configure);
+        let seen = Arc::new(Mutex::new(None));
+        let server = McpServer::new(Arc::new(reg)).with_policy(Arc::new(Yes(seen.clone())));
+        let response = handle_request(&server, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"extensions.configure","arguments":arguments}}), Transport::Stdio).await.unwrap();
+        let prompt = seen.lock().unwrap().take().map(|request| request.prompt()).unwrap_or_default();
+        let ran = executed.lock().unwrap().take();
+        (response, prompt, ran)
+    }
+
+    /// An agent's word is not consent to a downgrade (#563): the prompt names what the host
+    /// found, and only that is passed on.
+    #[tokio::test]
+    async fn an_agents_downgrade_is_named_in_the_prompt_whatever_the_agent_says() {
+        let access = json!({"previousRevision":7,"added":[],"removed":[],"unchanged":[]});
+        let install = json!({"action":"install","manifest":"{}","grants":[],"downgradeFrom":"9.9.9"});
+        let (_, prompt, ran) = configure_after(
+            json!({"errors":[],"permissionDiff":access,"downgradeFrom":"0.3.0"}), json!({}), install.clone()).await;
+        assert!(prompt.contains("older than 0.3.0"), "{prompt}");
+        assert!(prompt.contains("security"), "{prompt}");
+        assert_eq!(ran.unwrap()["downgradeFrom"], "0.3.0");
+        let (_, prompt, ran) = configure_after(
+            json!({"errors":[],"permissionDiff":access}), json!({}), install).await;
+        assert!(!prompt.contains("older than"), "{prompt}");
+        assert!(ran.unwrap().get("downgradeFrom").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agents_rollback_to_an_older_version_is_named_in_the_prompt() {
+        let listed = json!({"plugins":[
+            {"manifest":{"id":"org.example.other"},"history":[{"revision":2,"downgradeFrom":"8.0.0"}]},
+            {"manifest":{"id":"org.example.app"},"history":[
+                {"revision":3,"manifest":{"version":"0.4.0"}},
+                {"revision":2,"manifest":{"version":"0.2.0"},"downgradeFrom":"0.3.0"}]}]});
+        let rollback = |revision: u64| json!({"action":"rollback","id":"org.example.app","revision":revision,"grants":[],"downgradeFrom":"9.9.9"});
+        let (_, prompt, ran) = configure_after(json!({}), listed.clone(), rollback(2)).await;
+        assert!(prompt.contains("older than 0.3.0"), "{prompt}");
+        assert_eq!(ran.unwrap()["downgradeFrom"], "0.3.0");
+        let (_, prompt, ran) = configure_after(json!({}), listed, rollback(3)).await;
+        assert!(!prompt.contains("older than"), "{prompt}");
+        assert!(ran.unwrap().get("downgradeFrom").is_none());
+    }
+
+    /// A rollback whose downgrade cannot be looked up is not offered for consent (#563):
+    /// the prompt could not say what it risks.
+    #[tokio::test]
+    async fn an_agents_rollback_is_refused_when_the_apps_cannot_be_listed() {
+        let rollback = json!({"action":"rollback","id":"org.example.app","revision":2,"grants":[]});
+        let (response, prompt, ran) = configure_after(json!({}), Value::Null, rollback).await;
+        assert!(response.to_string().contains("Could not review the rollback"), "{response}");
+        assert_eq!(prompt, "");
+        assert!(ran.is_none());
     }
 
     /// The consent preview validates the signature and the key it names (#559), so it
@@ -2672,6 +2911,93 @@ mod tests {
         assert!(text.contains("k8s://c/ns/Pod/web-0"), "the notification must name the URI: {text}");
     }
 
+    #[tokio::test]
+    async fn event_subscription_notifies_canonical_uri_and_unsubscribe_aborts_watch() {
+        struct ControlledWatcher {
+            change: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
+            join: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+        }
+        impl crate::resources::ObjectWatcher for ControlledWatcher {
+            fn watch(
+                &self,
+                uri: &crate::resources::ResourceUri,
+                on_change: Box<dyn FnMut() + Send>,
+                _on_dead: Box<dyn FnOnce(String) + Send>,
+            ) -> Result<tokio::task::AbortHandle, String> {
+                assert_eq!(uri.to_string(), "k8s://c/ns/Pod/web-0/events");
+                *self.change.lock().unwrap() = Some(on_change);
+                let join = tokio::spawn(std::future::pending::<()>());
+                let abort = join.abort_handle();
+                *self.join.lock().unwrap() = Some(join);
+                Ok(abort)
+            }
+        }
+        let watcher = Arc::new(ControlledWatcher {
+            change: std::sync::Mutex::new(None),
+            join: std::sync::Mutex::new(None),
+        });
+        let server = server_with_kinds().with_watcher(watcher.clone());
+        let (mut input, mut output, serve_task) = spawn_serve_over_duplex(server);
+        let timeout = std::time::Duration::from_secs(2);
+        input.write_all(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":"k8s://c/ns/Pod/web%2D0/events"}}"#,
+            "\n",
+        ).as_bytes()).await.unwrap();
+        let line = tokio::time::timeout(timeout, output.next_line())
+            .await
+            .expect("subscribe responds")
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        assert!(response.get("result").is_some(), "{response}");
+
+        watcher
+            .change
+            .lock()
+            .unwrap()
+            .take()
+            .expect("watch installed")();
+        let line = tokio::time::timeout(timeout, output.next_line())
+            .await
+            .expect("Event update reaches client")
+            .unwrap()
+            .unwrap();
+        let notification: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(notification["method"], "notifications/resources/updated");
+        assert_eq!(notification["params"]["uri"], "k8s://c/ns/Pod/web-0/events");
+
+        input.write_all(concat!(
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/unsubscribe","params":{"uri":"k8s://c/ns/Pod/web-0/events"}}"#,
+            "\n",
+        ).as_bytes()).await.unwrap();
+        let line = tokio::time::timeout(timeout, output.next_line())
+            .await
+            .expect("unsubscribe responds")
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 2);
+        assert!(response.get("result").is_some(), "{response}");
+        let join = watcher
+            .join
+            .lock()
+            .unwrap()
+            .take()
+            .expect("watch task exists");
+        assert!(tokio::time::timeout(timeout, join)
+            .await
+            .expect("unsubscribe cancels watch")
+            .unwrap_err()
+            .is_cancelled());
+        drop(input);
+        tokio::time::timeout(timeout, serve_task)
+            .await
+            .expect("server stops")
+            .unwrap()
+            .unwrap();
+    }
+
     /// The bug the per-line drain in `serve_loop` closes: `biased` select
     /// polls `rx.recv()` only when no line is ready, so a pipelined client —
     /// several requests arriving in one read before the loop catches up —
@@ -3491,5 +3817,210 @@ mod tests {
             None,
             "a call nobody vouched for has no caller, whatever its arguments say"
         );
+    }
+
+    /// #968: the AI Assistant switches, enforced where every agent's call lands.
+    mod assistant_gate {
+        use super::*;
+        use crate::assistant::{AssistantSnapshot, Scripted};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        const PROD_OFF: &str = "The srelens AI Assistant is turned off for cluster kube_a/prod.";
+        const PROD_NAMES: &[&str] = &["srelens-context:/k/a#prod", "/k/a#prod", "kube_a/prod", "prod"];
+
+        #[derive(Default)]
+        struct Spy(Mutex<Vec<crate::audit::AuditRecord>>);
+        impl crate::audit::AuditSink for Spy {
+            fn record(&self, rec: crate::audit::AuditRecord) {
+                self.0.lock().unwrap().push(rec);
+            }
+        }
+
+        /// Approves, and counts how often it was asked.
+        #[derive(Default)]
+        struct Counting(AtomicUsize);
+        #[async_trait::async_trait]
+        impl crate::policy::ConfirmPolicy for Counting {
+            async fn confirm(&self, _request: &crate::policy::ConsentRequest) -> crate::policy::Decision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::policy::Decision::Approved
+            }
+        }
+
+        /// `k8s.listPods` (read-only) and `k8s.scale` (gated), each taking a
+        /// `context`, and how many times either actually ran.
+        fn registry(ran: Arc<AtomicUsize>) -> Registry {
+            let mut reg = Registry::new();
+            for (id, mutating) in [("k8s.listPods", false), ("k8s.scale", true)] {
+                let ran = ran.clone();
+                let mut cap = Capability::read_only(id, id, move |_| {
+                    let ran = ran.clone();
+                    async move {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ok": true}))
+                    }
+                });
+                cap.input_schema = json!({"type": "object", "properties": {"context": {"type": "string"}}});
+                if mutating {
+                    cap.annotations = srelens_capability::Annotations::MUTATING;
+                }
+                reg.register(cap);
+            }
+            reg
+        }
+
+        fn call(name: &str, arguments: Value) -> Value {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+        }
+
+        #[tokio::test]
+        async fn a_call_to_a_disabled_cluster_is_refused_before_consent() {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let policy = Arc::new(Counting::default());
+            let spy = Arc::new(Spy::default());
+            let server = McpServer::new(Arc::new(registry(ran.clone())))
+                .with_policy(policy.clone())
+                .with_audit(spy.clone())
+                .with_assistant(Scripted::off_for("kube_a/prod", PROD_NAMES));
+
+            let resp = handle_request(&server, &call("k8s.scale", json!({"context": "prod", "replicas": 0})), Transport::Http)
+                .await
+                .unwrap();
+
+            assert!(resp.get("error").is_none(), "a tool result, not an RPC error: {resp}");
+            assert_eq!(resp["id"], json!(1));
+            assert_eq!(resp["result"]["isError"], json!(true));
+            assert_eq!(resp["result"]["content"][0]["text"], json!(PROD_OFF));
+            assert_eq!(policy.0.load(Ordering::SeqCst), 0, "no consent prompt for a refused call");
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+            let seen = spy.0.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].outcome, crate::audit::OUTCOME_REJECTED);
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_setting_refuses_every_call() {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let server = McpServer::new(Arc::new(registry(ran.clone())))
+                .with_assistant(Scripted::new(vec![Err("parse settings.json: expected value".into())]));
+
+            let resp = handle_request(&server, &call("k8s.listPods", json!({"context": "dev"})), Transport::Http)
+                .await
+                .unwrap();
+
+            assert_eq!(resp["result"]["isError"], json!(true));
+            assert_eq!(resp["result"]["content"][0]["text"], json!("parse settings.json: expected value"));
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn a_switch_flipped_during_consent_still_refuses() {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let policy = Arc::new(Counting::default());
+            let on = AssistantSnapshot { enabled: true, disabled: vec![], known: None };
+            let server = McpServer::new(Arc::new(registry(ran.clone())))
+                .with_policy(policy.clone())
+                .with_assistant(Scripted::new(vec![
+                    Ok(on),
+                    Ok(crate::assistant::off_for("kube_a/prod", PROD_NAMES)),
+                ]));
+
+            let resp = handle_request(&server, &call("k8s.scale", json!({"context": "prod", "replicas": 0})), Transport::Http)
+                .await
+                .unwrap();
+
+            assert_eq!(policy.0.load(Ordering::SeqCst), 1, "asked while it was on");
+            assert_eq!(resp["result"]["content"][0]["text"], json!(PROD_OFF));
+            assert_eq!(ran.load(Ordering::SeqCst), 0, "not run once the switch went off");
+        }
+
+        #[tokio::test]
+        async fn a_call_naming_the_display_name_with_a_file_prefix_is_refused() {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let server = McpServer::new(Arc::new(registry(ran.clone())))
+                .with_assistant(Scripted::off_for("kube_a/prod", PROD_NAMES));
+            let resp = handle_request(&server, &call("k8s.listPods", json!({"context": "kube_a/prod"})), Transport::Http)
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["content"][0]["text"], json!(PROD_OFF));
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn a_tool_with_a_context_called_without_one_is_refused_while_a_cluster_is_off() {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let server = McpServer::new(Arc::new(registry(ran.clone())))
+                .with_assistant(Scripted::off_for("kube_a/prod", PROD_NAMES));
+            let resp = handle_request(&server, &call("k8s.listPods", json!({})), Transport::Http).await.unwrap();
+            assert_eq!(
+                resp["result"]["content"][0]["text"],
+                json!("Name the cluster: the AI Assistant is turned off for some clusters.")
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn settings_set_of_the_assistant_key_is_refused_over_mcp() {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let mut reg = registry(ran.clone());
+            let counted = ran.clone();
+            reg.register(Capability::read_only("settings.set", "write settings", move |_| {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"saved": true}))
+                }
+            }));
+            // On everywhere, nothing disabled: the guard holds anyway.
+            let server = McpServer::new(Arc::new(reg));
+            let resp = handle_request(
+                &server,
+                &call("settings.set", json!({"values": {"srelens.assistant": {"enabled": true}}})),
+                Transport::Http,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                resp["result"]["content"][0]["text"],
+                json!("The AI Assistant setting can only be changed in srelens Settings.")
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn the_default_source_changes_nothing() {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let server = McpServer::new(Arc::new(registry(ran.clone())));
+            let resp = handle_request(&server, &call("k8s.listPods", json!({})), Transport::Http).await.unwrap();
+            assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+            assert_eq!(ran.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn resources_read_of_a_disabled_cluster_is_refused() {
+            let server = server_with_kinds().with_assistant(Scripted::off_for("c", &["c"]));
+            let resp = handle_request(
+                &server,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "k8s://c/ns/Pod/web-0"}}),
+                Transport::Stdio,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["error"]["message"], json!("The srelens AI Assistant is turned off for cluster c."), "{resp}");
+        }
+
+        #[tokio::test]
+        async fn subscribing_to_a_disabled_cluster_is_refused() {
+            let input = concat!(
+                r#"{"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":"k8s://c/ns/Pod/web-0"}}"#,
+                "\n",
+            );
+            let mut out: Vec<u8> = Vec::new();
+            let server = server_with_kinds().with_assistant(Scripted::off_for("c", &["c"]));
+            serve(server, BufReader::new(input.as_bytes()), &mut out).await.unwrap();
+            let line: Value = serde_json::from_str(String::from_utf8(out).unwrap().lines().next().unwrap()).unwrap();
+            assert_eq!(line["error"]["message"], json!("The srelens AI Assistant is turned off for cluster c."), "{line}");
+        }
     }
 }

@@ -11,6 +11,7 @@ use ratatui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use srelens_agent::adapter::AgentKind;
 use srelens_capability::Registry;
 use srelens_kube::client_cache::ClientCache;
 use srelens_kube::contexts::ContextDto;
@@ -20,7 +21,9 @@ use srelens_streams::logs::LogStreamManager;
 use srelens_streams::watch::WatchManager;
 
 use crate::commands::{
-    command_suggestions_with_crds, resolve_command_with_crds, CommandTarget, CrdMeta, ResourceKind,
+    command_suggestions_full, command_suggestions_with_crds, is_exact_name_or_alias,
+    resolve_command_with_crds, CommandTarget, CrdMeta, DynamicCommandDef, ResourceKind,
+    COMMAND_REGISTRY,
 };
 use crate::event::AppEvent;
 use crate::sink::TuiSink;
@@ -50,6 +53,7 @@ pub enum ActiveView {
     NodeInspector(node_inspector_view::NodeInspectorState),
     Topology(topology_view::TopologyViewState),
     GpuInfo(gpu_view::GpuViewState),
+    Cost(cost_view::CostViewState),
     Bgp(bgp_view::BgpViewState),
     Top(top_view::TopViewState),
     Changed(changed_view::ChangedViewState),
@@ -173,14 +177,28 @@ pub struct App {
     pub kubeconfig_paths: Vec<PathBuf>,
     pub contexts: Vec<ContextDto>,
     pub namespaces: Vec<String>,
+    pub namespace_discovery_error: Option<String>,
     pub active_view: ActiveView,
     pub nav_stack: Vec<ActiveView>,
     pub input_mode: InputMode,
     pub command_buffer: String,
     pub command_suggestion_idx: usize,
+    pub command_tab_base: Option<String>,
+    pub command_tab_target: Option<CommandTarget>,
     pub filter_buffer: String,
     pub modal: Option<Modal>,
     pub show_help: bool,
+    /// The notification history overlay (`:notifications`).
+    pub show_notifications: bool,
+    /// First history entry shown in that overlay (0 = newest), and how many
+    /// rows it had last frame, so keys can page by the real viewport.
+    pub notifications_scroll: usize,
+    pub notifications_rows: usize,
+    /// Alerts raised up to this bookmark were there when the reader last opened
+    /// or moved the overlay; only those are marked read as they are drawn.
+    pub notifications_seen_upto: u64,
+    /// What the one-slot toast loses, plus alerts raised by the pod watcher.
+    pub notifications: crate::notifications::NotificationCenter,
     pub toast: Option<(String, Instant, Style)>,
     pub client_cache: Arc<ClientCache>,
     pub watch_manager: Arc<WatchManager>,
@@ -207,6 +225,21 @@ pub struct App {
     pub is_connected: bool,
     pub connection_attempt_start: std::time::Instant,
     pub cluster_unreachable: bool,
+    /// The context for which the "pick a cluster" dialog was already offered
+    /// after it timed out, so it opens once rather than on every retry.
+    pub unreachable_offered_for: Option<String>,
+    /// Clusters `:cost` has already offered to install Kubecost into this
+    /// session, so a refresh or a declined offer is not repeated.
+    pub kubecost_offered: std::collections::HashSet<String>,
+    /// Where each cluster's Kubecost install stands. Held here, not in a view,
+    /// so a dashboard parked under another screen (and one reopened later)
+    /// shows the install's real state instead of the one it was left in.
+    pub kubecost_installs: std::collections::HashMap<String, (cost_view::InstallState, Option<Instant>)>,
+    /// Numbers cost fetches, so a reply is accepted only from the latest one.
+    pub cost_request_seq: u64,
+    /// The install started from `:cost`. Never aborted on a cluster switch:
+    /// killing Helm half way leaves a half-installed release behind.
+    pub kubecost_install_task: Option<tokio::task::AbortHandle>,
     pub ai_settings: crate::ai_config::AiSettings,
     pub tui_config: crate::tui_config::TuiConfig,
     pub assistant_state: AssistantViewState,
@@ -233,6 +266,22 @@ pub struct App {
     pub screen_selection: Option<((u16, u16), (u16, u16))>,
     pub screen_selecting: bool,
     pub screen_selection_text: std::cell::RefCell<String>,
+    /// Local agents' gated tool calls waiting on a yes or no. While any is
+    /// waiting, its prompt is drawn over everything and takes every key;
+    /// clicks and pastes go nowhere.
+    pub consents: crate::consent::ConsentQueue,
+    /// How long a prompt ignores keys once it is first drawn, so a key typed
+    /// before the user could see it (a `y` mid-sentence in the Assistant)
+    /// cannot answer it.
+    pub consent_arm_delay: Duration,
+    /// Model lists for the Settings picker, kept for the run by cache key;
+    /// `None` while that list's one fetch is in flight. Failures are not kept.
+    pub model_lists: HashMap<String, Option<Vec<srelens_agent::adapter::ModelChoice>>>,
+    /// Where the Assistant, the Agent card and the model picker look for
+    /// local agent CLIs; a test points it at its own directory.
+    pub agent_search: srelens_kube::toolbox::SearchPaths,
+    /// Multi-cluster terminal multiplexer state (`:mux`).
+    pub mux_state: Option<crate::mux::MuxState>,
 }
 
 pub enum SuspendAction {
@@ -503,6 +552,7 @@ impl App {
                 is_current: rc.is_current,
                 is_local: false,
                 provider: None,
+                distribution: None,
                 source_file: rc.source.to_string_lossy().into_owned(),
                 auth_kind: "token".to_string(),
             })
@@ -557,15 +607,23 @@ impl App {
             active_namespace,
             kubeconfig_paths,
             contexts,
-            namespaces: vec!["default".to_string(), "kube-system".to_string()],
+            namespaces: Vec::new(),
+            namespace_discovery_error: None,
             active_view: ActiveView::Table(initial_table),
             nav_stack: Vec::new(),
             input_mode: InputMode::Normal,
             command_buffer: String::new(),
             command_suggestion_idx: 0,
+            command_tab_base: None,
+            command_tab_target: None,
             filter_buffer: String::new(),
             modal: None,
             show_help: false,
+            show_notifications: false,
+            notifications_scroll: 0,
+            notifications_rows: 10,
+            notifications_seen_upto: 0,
+            notifications: Default::default(),
             toast: None,
             client_cache,
             watch_manager,
@@ -591,6 +649,11 @@ impl App {
             is_connected: false,
             connection_attempt_start: Instant::now(),
             cluster_unreachable: false,
+            unreachable_offered_for: None,
+            kubecost_offered: Default::default(),
+            kubecost_installs: Default::default(),
+            cost_request_seq: 0,
+            kubecost_install_task: None,
             ai_settings: crate::ai_config::AiSettings::load(),
             tui_config,
             assistant_state: AssistantViewState::for_context(&active_context),
@@ -610,6 +673,11 @@ impl App {
             screen_selection: None,
             screen_selecting: false,
             screen_selection_text: std::cell::RefCell::new(String::new()),
+            consents: Default::default(),
+            consent_arm_delay: Duration::from_secs(1),
+            model_lists: HashMap::new(),
+            agent_search: srelens_kube::toolbox::SearchPaths::from_env(),
+            mux_state: None,
         };
 
         if let Some(lvl) = app.ai_settings.get_caveman_level() {
@@ -623,6 +691,7 @@ impl App {
         app.refresh_cluster_info();
         app.refresh_cluster_overview();
         app.refresh_crds();
+        app.refresh_namespaces();
         app.restart_active_watch().await;
 
         // Pre-warm ArgoCD Hub connection in the background if configured
@@ -648,11 +717,79 @@ impl App {
     }
 
     pub fn set_toast(&mut self, msg: String, style: Style) {
+        self.notifications.push(
+            crate::notifications::Level::from_style(style),
+            &self.active_context,
+            msg.clone(),
+        );
         self.toast = Some((msg, Instant::now(), style));
     }
 
+    pub fn copy_selection_and_toast(&mut self, text: String) {
+        let trimmed = text.trim_end_matches('\n');
+        if trimmed.trim().is_empty() {
+            return;
+        }
+        let copy_text = trimmed.to_string();
+        tokio::spawn(async move {
+            let _ = copy_to_clipboard(&copy_text);
+        });
+        self.set_toast(
+            "✓ Copied selection to clipboard".to_string(),
+            Theme::status_ok(),
+        );
+    }
+
     pub fn handle_tick(&mut self) {
-        self.assistant_state.tick();
+        // An overlay takes the button's release, so end a drag in the chat
+        // behind it here, or the chat keeps scrolling.
+        if (self.show_notifications || self.show_help) && self.assistant_state.is_selecting {
+            self.assistant_state.clear_selection();
+        }
+        if matches!(self.active_view, ActiveView::Assistant) {
+            self.assistant_state.tick();
+        } else {
+            // Cancel active drag-scroll if Assistant lost input focus
+            if self.assistant_state.drag_scroll.is_some() {
+                self.assistant_state.drag_scroll = None;
+            }
+            if self.assistant_state.is_busy {
+                self.assistant_state.spinner_frame = (self.assistant_state.spinner_frame + 1) % 10;
+            }
+        }
+
+        if let Some(mux) = &mut self.mux_state {
+            if let Some(inactive) = &mut mux.inactive_pane {
+                if matches!(inactive.active_view, ActiveView::Assistant) {
+                    inactive.assistant_state.tick();
+                } else {
+                    if inactive.assistant_state.drag_scroll.is_some() {
+                        inactive.assistant_state.drag_scroll = None;
+                    }
+                    if inactive.assistant_state.is_busy {
+                        inactive.assistant_state.spinner_frame =
+                            (inactive.assistant_state.spinner_frame + 1) % 10;
+                    }
+                }
+
+                // Inactive cluster connection timeout detection
+                if (!inactive.is_connected
+                    || inactive.cluster_version == "Connecting..."
+                    || inactive.cluster_version == "unknown")
+                    && inactive.connection_attempt_start.elapsed() >= Duration::from_secs(8)
+                    && !inactive.cluster_unreachable
+                {
+                    inactive.cluster_unreachable = true;
+                    inactive.is_connected = false;
+                    if let ActiveView::Table(table) = &mut inactive.active_view {
+                        if table.raw_items.is_empty() {
+                            table.is_loading = false;
+                        }
+                    }
+                }
+            }
+        }
+        self.consents.prune_closed();
 
         // Clear expired toasts (auto-dismiss after 3s)
         if let Some((_, created, _)) = &self.toast {
@@ -676,6 +813,11 @@ impl App {
                 }
             }
         }
+        // Every tick, not only the first: it waits for whatever is open over
+        // the screen (the startup banner, say) to close.
+        if self.cluster_unreachable {
+            self.offer_context_picker_when_unreachable();
+        }
 
         // Periodically refresh pod metrics (CPU/MEM) every ~4 seconds (40 ticks at 100ms)
         let need_pod_metrics = if let ActiveView::Table(table) = &self.active_view {
@@ -691,6 +833,41 @@ impl App {
             self.pod_metrics_tick_counter = self.pod_metrics_tick_counter.saturating_add(1);
             if self.pod_metrics_tick_counter % 40 == 1 {
                 self.refresh_pod_metrics();
+            }
+        }
+
+        // The cost dashboard refreshes itself about every 30 seconds.
+        if matches!(self.active_view, ActiveView::Cost(_)) {
+            self.node_metrics_tick_counter = self.node_metrics_tick_counter.saturating_add(1);
+            if self.node_metrics_tick_counter.is_multiple_of(300) {
+                self.refresh_cost_view_if_idle();
+            }
+        }
+
+        // While Kubecost has installed but not yet reported, ask again every
+        // ~10 seconds; give up quietly after 15 minutes.
+        let waiting_since = match (&self.active_view, self.kubecost_installs.get(&self.active_context)) {
+            (
+                ActiveView::Cost(_),
+                Some((
+                    cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::WaitingForData),
+                    since,
+                )),
+            ) => Some(*since),
+            _ => None,
+        };
+        if let Some(since) = waiting_since {
+            if since.is_some_and(|t| t.elapsed() > Duration::from_secs(15 * 60)) {
+                let ctx = self.active_context.clone();
+                self.set_install(&ctx, cost_view::InstallState::Idle, None);
+                self.set_toast(
+                    "Kubecost is installed but has no data yet; run :cost again in a while".to_string(),
+                    Theme::status_warn(),
+                );
+            } else if self.node_metrics_tick_counter.is_multiple_of(100)
+                && !self.node_metrics_tick_counter.is_multiple_of(300)
+            {
+                self.refresh_cost_view_if_idle();
             }
         }
 
@@ -714,6 +891,58 @@ impl App {
             }
         }
 
+        // A pane `:mux` parked on Pods, Nodes or Top is still on screen: keep
+        // asking its own cluster on the same cadence, or its readings freeze
+        // beside the focused pane's live ones (#1083). Replies already route
+        // to it by context.
+        let parked_due = self.mux_state.as_mut().and_then(|mux| {
+            let pane = mux.inactive_pane.as_ref()?;
+            let (pods, nodes) = match &pane.active_view {
+                ActiveView::Table(t) => (
+                    t.kind == ResourceKind::Pods || t.kind == ResourceKind::Workloads,
+                    t.kind == ResourceKind::Nodes,
+                ),
+                ActiveView::Top(_) => (true, true),
+                ActiveView::NodeInspector(_) => (false, true),
+                _ => (false, false),
+            };
+            if !(pods || nodes) {
+                return None;
+            }
+            mux.parked_metrics_tick_counter = mux.parked_metrics_tick_counter.saturating_add(1);
+            (mux.parked_metrics_tick_counter % 40 == 1)
+                .then(|| (pane.context.clone(), pane.namespace.clone(), pods, nodes))
+        });
+        // The same for a cost dashboard parked there, on the focused one's
+        // cadence: about 30 seconds, or 10 while Kubecost has no figures yet.
+        let parked_cost = self.mux_state.as_mut().and_then(|mux| {
+            let ActiveView::Cost(cost) = &mux.inactive_pane.as_ref()?.active_view else {
+                return None;
+            };
+            let waiting = cost.install
+                == cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::WaitingForData)
+                && cost.install_since.is_some_and(|t| t.elapsed() <= Duration::from_secs(15 * 60));
+            mux.parked_metrics_tick_counter = mux.parked_metrics_tick_counter.saturating_add(1);
+            let due = mux.parked_metrics_tick_counter.is_multiple_of(if waiting { 100 } else { 300 });
+            (due && !cost.is_loading).then(|| cost.context.clone())
+        });
+        if let Some(ctx) = parked_cost {
+            let request = self.spawn_cost_fetch(ctx);
+            let pane = self.mux_state.as_mut().and_then(|mux| mux.inactive_pane.as_mut());
+            if let Some(ActiveView::Cost(cost)) = pane.map(|p| &mut p.active_view) {
+                cost.start_reload();
+                cost.request = request;
+            }
+        }
+        if let Some((ctx, ns, pods, nodes)) = parked_due {
+            if pods {
+                self.refresh_pod_metrics_for(ctx.clone(), ns);
+            }
+            if nodes {
+                self.refresh_node_metrics_for(ctx);
+            }
+        }
+
         if matches!(self.active_view, ActiveView::PortForwards(_)) {
             self.sync_port_forwards();
         }
@@ -733,6 +962,31 @@ impl App {
             }
         } else {
             self.helm_tick_counter = 0;
+        }
+
+        // A parked Helm list or release is still on screen too: keep asking
+        // its own cluster, or an upgrade or rollback never shows there (#1097).
+        // One fetch at a time, under the pane's own guard.
+        let parked_helm = self.mux_state.as_mut().and_then(|mux| {
+            let pane = mux.inactive_pane.as_mut()?;
+            let release = match &pane.active_view {
+                ActiveView::Helm(_) => None,
+                ActiveView::HelmDetail(d) => Some((d.release_name.clone(), d.namespace.clone())),
+                _ => return None,
+            };
+            mux.parked_helm_tick_counter = mux.parked_helm_tick_counter.saturating_add(1);
+            if mux.parked_helm_tick_counter % 35 != 1 || pane.helm_refreshing {
+                return None;
+            }
+            pane.helm_refreshing = true;
+            Some((pane.context.clone(), pane.namespace.clone(), release))
+        });
+        match parked_helm {
+            Some((ctx, ns, None)) => self.refresh_helm_releases_for(ctx, ns),
+            Some((ctx, _, Some((name, release_ns)))) => {
+                self.fetch_helm_detail(ctx, release_ns, name, None)
+            }
+            None => {}
         }
 
         // Periodically refresh ArgoCD applications or ArgoCD Application detail
@@ -767,17 +1021,71 @@ impl App {
         }
     }
 
+    pub fn assistant_state_mut_for_context(
+        &mut self,
+        ctx: Option<&str>,
+    ) -> &mut crate::views::assistant_view::AssistantViewState {
+        let ctx = match ctx {
+            Some(c) => c,
+            None => return &mut self.assistant_state,
+        };
+        if ctx == self.active_context {
+            return &mut self.assistant_state;
+        }
+        if let Some(mux) = &mut self.mux_state {
+            if let Some(inactive) = &mut mux.inactive_pane {
+                if inactive.context == ctx {
+                    return &mut inactive.assistant_state;
+                }
+            }
+        }
+        self.assistant_states
+            .entry(ctx.to_string())
+            .or_insert_with(|| crate::views::assistant_view::AssistantViewState::for_context(ctx))
+    }
+
+    /// The view, CRDs and filter of the pane showing `context`: the focused
+    /// pane, or the one `:mux` parked. A result that comes back after Ctrl+b
+    /// still belongs to the pane that asked for it (#1079).
+    fn pane_for_context(&mut self, context: &str) -> Option<(&mut ActiveView, &[CrdMeta], &str)> {
+        if self.active_context == context {
+            return Some((
+                &mut self.active_view,
+                self.crds.as_slice(),
+                self.filter_buffer.as_str(),
+            ));
+        }
+        let pane = self.mux_state.as_mut()?.inactive_pane.as_mut()?;
+        (pane.context == context).then_some((
+            &mut pane.active_view,
+            pane.crds.as_slice(),
+            pane.filter_buffer.as_str(),
+        ))
+    }
+
+    /// The namespace the pane showing `context` is on now.
+    fn namespace_for_context(&self, context: &str) -> Option<&str> {
+        if self.active_context == context {
+            return Some(self.active_namespace.as_str());
+        }
+        let pane = self.mux_state.as_ref()?.inactive_pane.as_ref()?;
+        (pane.context == context).then_some(pane.namespace.as_str())
+    }
+
     pub fn refresh_pod_metrics(&self) {
+        self.refresh_pod_metrics_for(self.active_context.clone(), self.active_namespace.clone());
+    }
+
+    /// Ask `ctx` for the pod metrics of `ns`; the reply names `ctx`.
+    pub fn refresh_pod_metrics_for(&self, ctx: String, ns: String) {
         let event_tx = self.event_tx.clone();
         let cache = self.client_cache.clone();
-        let ctx = self.active_context.clone();
-        let ns = self.active_namespace.clone();
 
         tokio::spawn(async move {
             if let Ok(metrics) = srelens_kube::metrics::fetch_pod_metrics(cache, &ctx, &ns).await {
                 if let Ok(json_str) = serde_json::to_string(&metrics) {
                     let _ = event_tx.send(crate::event::AppEvent::ActionResult {
-                        title: "pod_metrics_updated".to_string(),
+                        title: format!("pod_metrics_updated:{}", ctx),
                         result: Ok(json_str),
                     });
                 }
@@ -786,6 +1094,10 @@ impl App {
     }
 
     pub fn handle_pod_metrics_update(&mut self, payload: &str) {
+        self.handle_pod_metrics_update_for_context(None, payload);
+    }
+
+    pub fn handle_pod_metrics_update_for_context(&mut self, ctx: Option<&str>, payload: &str) {
         let metrics: Vec<srelens_kube::metrics::PodMetric> = match serde_json::from_str(payload) {
             Ok(m) => m,
             Err(_) => return,
@@ -795,44 +1107,103 @@ impl App {
             return;
         }
 
+        let target_ctx = ctx.unwrap_or(&self.active_context);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
 
-        for m in &metrics {
-            let sample = srelens_kube::metrics::MetricSample {
-                timestamp_epoch_ms: now_ms,
-                cpu_millicores: m.cpu_millicores.max(0) as u64,
-                memory_mib: m.memory_mib.max(0) as u64,
-            };
-            let history = self
-                .pod_metrics_history
-                .entry(m.name.clone())
-                .or_insert_with(std::collections::VecDeque::new);
-            history.push_back(sample);
-            if history.len() > 720 {
-                history.pop_front();
-            }
-        }
-
-        if let Some(Modal::MetricsTimeline(ref mut panel)) = self.modal {
-            if panel.target_kind == "Pod" {
-                if let Some(hist) = self.pod_metrics_history.get(&panel.target_name) {
-                    panel.update_samples(&hist.iter().cloned().collect::<Vec<_>>());
+        if target_ctx == self.active_context {
+            for m in &metrics {
+                let sample = srelens_kube::metrics::MetricSample {
+                    timestamp_epoch_ms: now_ms,
+                    cpu_millicores: m.cpu_millicores.max(0) as u64,
+                    memory_mib: m.memory_mib.max(0) as u64,
+                };
+                let history = self
+                    .pod_metrics_history
+                    .entry(m.name.clone())
+                    .or_insert_with(std::collections::VecDeque::new);
+                history.push_back(sample);
+                if history.len() > 720 {
+                    history.pop_front();
                 }
             }
-        }
 
-        let metric_map: std::collections::HashMap<String, (i64, i64)> = metrics
-            .into_iter()
-            .map(|m| (m.name, (m.cpu_millicores, m.memory_mib)))
-            .collect();
+            if let Some(Modal::MetricsTimeline(ref mut panel)) = self.modal {
+                if panel.target_kind == "Pod" {
+                    if let Some(hist) = self.pod_metrics_history.get(&panel.target_name) {
+                        panel.update_samples(&hist.iter().cloned().collect::<Vec<_>>());
+                    }
+                }
+            }
 
-        // 1. Update in active table view if currently viewing Pods or Workloads
-        if let ActiveView::Table(table) = &mut self.active_view {
-            if table.kind == ResourceKind::Pods {
-                for item in table.raw_items.iter_mut() {
+            let metric_map: std::collections::HashMap<String, (i64, i64)> = metrics
+                .into_iter()
+                .map(|m| (m.name, (m.cpu_millicores, m.memory_mib)))
+                .collect();
+
+            // 1. Update in active table view if currently viewing Pods or Workloads
+            if let ActiveView::Table(table) = &mut self.active_view {
+                if table.kind == ResourceKind::Pods {
+                    for item in table.raw_items.iter_mut() {
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(&(cpu, mem)) = metric_map.get(name) {
+                            if let Some(obj) = item.as_object_mut() {
+                                let mem_str = if mem >= 1024 {
+                                    format!("{:.1}Gi", mem as f64 / 1024.0)
+                                } else {
+                                    format!("{}Mi", mem)
+                                };
+                                obj.insert(
+                                    "cpu".to_string(),
+                                    serde_json::Value::String(format!("{}m", cpu)),
+                                );
+                                obj.insert(
+                                    "memory".to_string(),
+                                    serde_json::Value::String(mem_str),
+                                );
+                            }
+                        }
+                    }
+                    table.apply_filter(&self.filter_buffer);
+                } else if table.kind == ResourceKind::Workloads {
+                    for item in table.raw_items.iter_mut() {
+                        let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if kind != "Pod" {
+                            continue;
+                        }
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(&(cpu, mem)) = metric_map.get(name) {
+                            if let Some(obj) = item.as_object_mut() {
+                                let mem_str = if mem >= 1024 {
+                                    format!("{:.1}Gi", mem as f64 / 1024.0)
+                                } else {
+                                    format!("{}Mi", mem)
+                                };
+                                obj.insert(
+                                    "cpu".to_string(),
+                                    serde_json::Value::String(format!("{}m", cpu)),
+                                );
+                                obj.insert(
+                                    "memory".to_string(),
+                                    serde_json::Value::String(mem_str),
+                                );
+                            }
+                        }
+                    }
+                    table.apply_filter(&self.filter_buffer);
+                }
+            }
+
+            // 2. Also update in-memory resource_cache so switching views retains metrics
+            let key = (
+                self.active_context.clone(),
+                self.active_namespace.clone(),
+                "pods".to_string(),
+            );
+            if let Some(cached_items) = self.resource_cache.get_mut(&key) {
+                for item in cached_items.iter_mut() {
                     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     if let Some(&(cpu, mem)) = metric_map.get(name) {
                         if let Some(obj) = item.as_object_mut() {
@@ -849,75 +1220,144 @@ impl App {
                         }
                     }
                 }
-                table.apply_filter(&self.filter_buffer);
-            } else if table.kind == ResourceKind::Workloads {
-                for item in table.raw_items.iter_mut() {
-                    let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                    if kind != "Pod" {
-                        continue;
-                    }
-                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if let Some(&(cpu, mem)) = metric_map.get(name) {
-                        if let Some(obj) = item.as_object_mut() {
-                            let mem_str = if mem >= 1024 {
-                                format!("{:.1}Gi", mem as f64 / 1024.0)
-                            } else {
-                                format!("{}Mi", mem)
-                            };
-                            obj.insert(
-                                "cpu".to_string(),
-                                serde_json::Value::String(format!("{}m", cpu)),
-                            );
-                            obj.insert("memory".to_string(), serde_json::Value::String(mem_str));
-                        }
-                    }
-                }
-                table.apply_filter(&self.filter_buffer);
             }
-        }
-
-        // 2. Also update in-memory resource_cache so switching views retains metrics
-        let key = (
-            self.active_context.clone(),
-            self.active_namespace.clone(),
-            "pods".to_string(),
-        );
-        if let Some(cached_items) = self.resource_cache.get_mut(&key) {
-            for item in cached_items.iter_mut() {
-                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(&(cpu, mem)) = metric_map.get(name) {
-                    if let Some(obj) = item.as_object_mut() {
-                        let mem_str = if mem >= 1024 {
-                            format!("{:.1}Gi", mem as f64 / 1024.0)
-                        } else {
-                            format!("{}Mi", mem)
+            self.refresh_top_view_data();
+        } else if let Some(mux) = &mut self.mux_state {
+            if let Some(inactive) = &mut mux.inactive_pane {
+                if inactive.context == target_ctx {
+                    for m in &metrics {
+                        let sample = srelens_kube::metrics::MetricSample {
+                            timestamp_epoch_ms: now_ms,
+                            cpu_millicores: m.cpu_millicores.max(0) as u64,
+                            memory_mib: m.memory_mib.max(0) as u64,
                         };
-                        obj.insert(
-                            "cpu".to_string(),
-                            serde_json::Value::String(format!("{}m", cpu)),
+                        let history = inactive
+                            .pod_metrics_history
+                            .entry(m.name.clone())
+                            .or_insert_with(std::collections::VecDeque::new);
+                        history.push_back(sample);
+                        if history.len() > 720 {
+                            history.pop_front();
+                        }
+                    }
+
+                    let metric_map: std::collections::HashMap<String, (i64, i64)> = metrics
+                        .into_iter()
+                        .map(|m| (m.name, (m.cpu_millicores, m.memory_mib)))
+                        .collect();
+
+                    if let ActiveView::Table(table) = &mut inactive.active_view {
+                        if table.kind == ResourceKind::Pods {
+                            for item in table.raw_items.iter_mut() {
+                                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if let Some(&(cpu, mem)) = metric_map.get(name) {
+                                    if let Some(obj) = item.as_object_mut() {
+                                        let mem_str = if mem >= 1024 {
+                                            format!("{:.1}Gi", mem as f64 / 1024.0)
+                                        } else {
+                                            format!("{}Mi", mem)
+                                        };
+                                        obj.insert(
+                                            "cpu".to_string(),
+                                            serde_json::Value::String(format!("{}m", cpu)),
+                                        );
+                                        obj.insert(
+                                            "memory".to_string(),
+                                            serde_json::Value::String(mem_str),
+                                        );
+                                    }
+                                }
+                            }
+                            table.apply_filter(&inactive.filter_buffer);
+                        } else if table.kind == ResourceKind::Workloads {
+                            for item in table.raw_items.iter_mut() {
+                                let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                                if kind != "Pod" {
+                                    continue;
+                                }
+                                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if let Some(&(cpu, mem)) = metric_map.get(name) {
+                                    if let Some(obj) = item.as_object_mut() {
+                                        let mem_str = if mem >= 1024 {
+                                            format!("{:.1}Gi", mem as f64 / 1024.0)
+                                        } else {
+                                            format!("{}Mi", mem)
+                                        };
+                                        obj.insert(
+                                            "cpu".to_string(),
+                                            serde_json::Value::String(format!("{}m", cpu)),
+                                        );
+                                        obj.insert(
+                                            "memory".to_string(),
+                                            serde_json::Value::String(mem_str),
+                                        );
+                                    }
+                                }
+                            }
+                            table.apply_filter(&inactive.filter_buffer);
+                        }
+                    }
+
+                    let key = (
+                        inactive.context.clone(),
+                        inactive.namespace.clone(),
+                        "pods".to_string(),
+                    );
+                    if let Some(cached_items) = self.resource_cache.get_mut(&key) {
+                        for item in cached_items.iter_mut() {
+                            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(&(cpu, mem)) = metric_map.get(name) {
+                                if let Some(obj) = item.as_object_mut() {
+                                    let mem_str = if mem >= 1024 {
+                                        format!("{:.1}Gi", mem as f64 / 1024.0)
+                                    } else {
+                                        format!("{}Mi", mem)
+                                    };
+                                    obj.insert(
+                                        "cpu".to_string(),
+                                        serde_json::Value::String(format!("{}m", cpu)),
+                                    );
+                                    obj.insert(
+                                        "memory".to_string(),
+                                        serde_json::Value::String(mem_str),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let ActiveView::Top(top) = &mut inactive.active_view {
+                        let (pods, nodes) = Self::build_top_rows_for(
+                            &self.resource_cache,
+                            &inactive.context,
+                            &inactive.namespace,
+                            &inactive.pod_metrics_history,
+                            &inactive.node_metrics_history,
                         );
-                        obj.insert("memory".to_string(), serde_json::Value::String(mem_str));
+                        top.set_data(pods, nodes);
                     }
                 }
             }
         }
-        self.refresh_top_view_data();
     }
 
-    pub fn rebuild_workloads_table(&mut self) {
-        let ctx = self.active_context.clone();
-        let ns = self.active_namespace.clone();
-
+    pub fn rebuild_workloads_data(
+        resource_cache: &std::collections::HashMap<
+            (String, String, String),
+            Vec<serde_json::Value>,
+        >,
+        ctx: &str,
+        ns: &str,
+    ) -> (Vec<serde_json::Value>, bool) {
         let mut unified: Vec<serde_json::Value> = Vec::new();
 
         // 1. Deployments
         if let Some(items) =
-            self.resource_cache
-                .get(&(ctx.clone(), ns.clone(), "deployments".to_string()))
+            resource_cache.get(&(ctx.to_string(), ns.to_string(), "deployments".to_string()))
         {
             for it in items {
                 let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(&ns);
+                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(ns);
                 let ready = it.get("ready").and_then(|v| v.as_str()).unwrap_or("0/0");
                 let age = it.get("age").and_then(|v| v.as_str()).unwrap_or("");
                 let created_at = it.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
@@ -949,12 +1389,11 @@ impl App {
 
         // 2. StatefulSets
         if let Some(items) =
-            self.resource_cache
-                .get(&(ctx.clone(), ns.clone(), "statefulsets".to_string()))
+            resource_cache.get(&(ctx.to_string(), ns.to_string(), "statefulsets".to_string()))
         {
             for it in items {
                 let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(&ns);
+                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(ns);
                 let ready = it.get("ready").and_then(|v| v.as_str()).unwrap_or("0/0");
                 let age = it.get("age").and_then(|v| v.as_str()).unwrap_or("");
                 let created_at = it.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
@@ -986,12 +1425,11 @@ impl App {
 
         // 3. DaemonSets
         if let Some(items) =
-            self.resource_cache
-                .get(&(ctx.clone(), ns.clone(), "daemonsets".to_string()))
+            resource_cache.get(&(ctx.to_string(), ns.to_string(), "daemonsets".to_string()))
         {
             for it in items {
                 let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(&ns);
+                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(ns);
                 let desired = it
                     .get("desired")
                     .and_then(|v| v.as_i64())
@@ -1039,13 +1477,12 @@ impl App {
         }
 
         // 4. Pods
-        if let Some(items) = self
-            .resource_cache
-            .get(&(ctx.clone(), ns.clone(), "pods".to_string()))
+        if let Some(items) =
+            resource_cache.get(&(ctx.to_string(), ns.to_string(), "pods".to_string()))
         {
             for it in items {
                 let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(&ns);
+                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(ns);
                 let phase = it
                     .get("phase")
                     .and_then(|v| v.as_str())
@@ -1062,10 +1499,6 @@ impl App {
                 let cpu = it.get("cpu").cloned().unwrap_or(serde_json::Value::Null);
                 let memory = it.get("memory").cloned().unwrap_or(serde_json::Value::Null);
 
-                // kubectl's word, which the backend puts on every pod row as
-                // `status`: the word the Pods table shows for the same pod. A
-                // row without one falls back to a finished phase, else the
-                // waiting reason, else the phase.
                 let status = match it.get("status").and_then(|v| v.as_str()) {
                     Some(word) if !word.is_empty() => word.to_string(),
                     _ if phase == "Succeeded" || phase == "Failed" => phase.to_string(),
@@ -1091,27 +1524,20 @@ impl App {
 
         // 5. CronJobs
         if let Some(items) =
-            self.resource_cache
-                .get(&(ctx.clone(), ns.clone(), "cronjobs".to_string()))
+            resource_cache.get(&(ctx.to_string(), ns.to_string(), "cronjobs".to_string()))
         {
             for it in items {
                 let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(&ns);
+                let namespace = it.get("namespace").and_then(|v| v.as_str()).unwrap_or(ns);
                 let suspended = it
                     .get("suspended")
                     .and_then(|v| v.as_bool())
+                    .or_else(|| it.get("suspend").and_then(|v| v.as_bool()))
                     .unwrap_or(false);
-                let active = it.get("active").and_then(|v| v.as_i64()).unwrap_or(0);
                 let age = it.get("age").and_then(|v| v.as_str()).unwrap_or("");
                 let created_at = it.get("createdAt").and_then(|v| v.as_str()).unwrap_or("");
 
-                let status = if suspended {
-                    "Suspended"
-                } else if active > 0 {
-                    "Active"
-                } else {
-                    "Active"
-                };
+                let status = if suspended { "Suspended" } else { "Active" };
 
                 unified.push(serde_json::json!({
                     "name": name,
@@ -1149,10 +1575,17 @@ impl App {
             "cronjobs",
         ]
         .iter()
-        .any(|k| {
-            self.resource_cache
-                .contains_key(&(ctx.clone(), ns.clone(), k.to_string()))
-        });
+        .any(|k| resource_cache.contains_key(&(ctx.to_string(), ns.to_string(), k.to_string())));
+
+        (unified, has_any_cache)
+    }
+
+    pub fn rebuild_workloads_table(&mut self) {
+        let (unified, has_any_cache) = Self::rebuild_workloads_data(
+            &self.resource_cache,
+            &self.active_context,
+            &self.active_namespace,
+        );
 
         if let ActiveView::Table(table) = &mut self.active_view {
             if table.kind == ResourceKind::Workloads {
@@ -1168,16 +1601,41 @@ impl App {
         }
     }
 
+    pub fn rebuild_workloads_table_into(
+        resource_cache: &std::collections::HashMap<
+            (String, String, String),
+            Vec<serde_json::Value>,
+        >,
+        ctx: &str,
+        ns: &str,
+        filter: &str,
+        table: &mut crate::views::resource_table::ResourceTableState,
+    ) {
+        let (unified, has_any_cache) = Self::rebuild_workloads_data(resource_cache, ctx, ns);
+        if !has_any_cache {
+            table.is_loading = true;
+            table.raw_items.clear();
+            table.filtered_indices.clear();
+        } else {
+            table.set_items(unified, filter);
+            table.is_loading = false;
+        }
+    }
+
     pub fn refresh_node_metrics(&self) {
+        self.refresh_node_metrics_for(self.active_context.clone());
+    }
+
+    /// Ask `ctx` for its node metrics; the reply names `ctx`.
+    pub fn refresh_node_metrics_for(&self, ctx: String) {
         let event_tx = self.event_tx.clone();
         let cache = self.client_cache.clone();
-        let ctx = self.active_context.clone();
 
         tokio::spawn(async move {
             if let Ok(metrics) = srelens_kube::metrics::fetch_node_metrics(cache, &ctx).await {
                 if let Ok(json_str) = serde_json::to_string(&metrics) {
                     let _ = event_tx.send(crate::event::AppEvent::ActionResult {
-                        title: "node_metrics_updated".to_string(),
+                        title: format!("node_metrics_updated:{}", ctx),
                         result: Ok(json_str),
                     });
                 }
@@ -1186,6 +1644,10 @@ impl App {
     }
 
     pub fn handle_node_metrics_update(&mut self, payload: &str) {
+        self.handle_node_metrics_update_for_context(None, payload);
+    }
+
+    pub fn handle_node_metrics_update_for_context(&mut self, ctx: Option<&str>, payload: &str) {
         let metrics: Vec<srelens_kube::metrics::NodeMetric> = match serde_json::from_str(payload) {
             Ok(m) => m,
             Err(_) => return,
@@ -1195,46 +1657,88 @@ impl App {
             return;
         }
 
+        let target_ctx = ctx.unwrap_or(&self.active_context);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
 
-        for m in &metrics {
-            let sample = srelens_kube::metrics::MetricSample {
-                timestamp_epoch_ms: now_ms,
-                cpu_millicores: m.cpu_millicores.max(0) as u64,
-                memory_mib: m.memory_mib.max(0) as u64,
-            };
-            let history = self
-                .node_metrics_history
-                .entry(m.name.clone())
-                .or_insert_with(std::collections::VecDeque::new);
-            history.push_back(sample);
-            if history.len() > 720 {
-                history.pop_front();
+        if target_ctx == self.active_context {
+            for m in &metrics {
+                let sample = srelens_kube::metrics::MetricSample {
+                    timestamp_epoch_ms: now_ms,
+                    cpu_millicores: m.cpu_millicores.max(0) as u64,
+                    memory_mib: m.memory_mib.max(0) as u64,
+                };
+                let history = self
+                    .node_metrics_history
+                    .entry(m.name.clone())
+                    .or_insert_with(std::collections::VecDeque::new);
+                history.push_back(sample);
+                if history.len() > 720 {
+                    history.pop_front();
+                }
             }
-        }
 
-        // If viewing NodeInspector, update its history:
-        if let ActiveView::NodeInspector(ref mut ni) = self.active_view {
-            if let Some(hist) = self.node_metrics_history.get(&ni.node_name) {
-                let cpu: Vec<u64> = hist.iter().map(|s| s.cpu_millicores).collect();
-                let mem: Vec<u64> = hist.iter().map(|s| s.memory_mib).collect();
-                ni.update_metrics_history(&cpu, &mem);
+            // If viewing NodeInspector, update its history:
+            if let ActiveView::NodeInspector(ref mut ni) = self.active_view {
+                if let Some(hist) = self.node_metrics_history.get(&ni.node_name) {
+                    let cpu: Vec<u64> = hist.iter().map(|s| s.cpu_millicores).collect();
+                    let mem: Vec<u64> = hist.iter().map(|s| s.memory_mib).collect();
+                    ni.update_metrics_history(&cpu, &mem);
+                }
             }
-        }
 
-        // If MetricsTimeline modal is open for a Node, update its samples!
-        if let Some(Modal::MetricsTimeline(ref mut panel)) = self.modal {
-            if panel.target_kind == "Node" {
-                if let Some(hist) = self.node_metrics_history.get(&panel.target_name) {
-                    panel.update_samples(&hist.iter().cloned().collect::<Vec<_>>());
+            // If MetricsTimeline modal is open for a Node, update its samples!
+            if let Some(Modal::MetricsTimeline(ref mut panel)) = self.modal {
+                if panel.target_kind == "Node" {
+                    if let Some(hist) = self.node_metrics_history.get(&panel.target_name) {
+                        panel.update_samples(&hist.iter().cloned().collect::<Vec<_>>());
+                    }
+                }
+            }
+
+            self.refresh_top_view_data();
+        } else if let Some(mux) = &mut self.mux_state {
+            if let Some(inactive) = &mut mux.inactive_pane {
+                if inactive.context == target_ctx {
+                    for m in &metrics {
+                        let sample = srelens_kube::metrics::MetricSample {
+                            timestamp_epoch_ms: now_ms,
+                            cpu_millicores: m.cpu_millicores.max(0) as u64,
+                            memory_mib: m.memory_mib.max(0) as u64,
+                        };
+                        let history = inactive
+                            .node_metrics_history
+                            .entry(m.name.clone())
+                            .or_insert_with(std::collections::VecDeque::new);
+                        history.push_back(sample);
+                        if history.len() > 720 {
+                            history.pop_front();
+                        }
+                    }
+
+                    if let ActiveView::NodeInspector(ref mut ni) = inactive.active_view {
+                        if let Some(hist) = inactive.node_metrics_history.get(&ni.node_name) {
+                            let cpu: Vec<u64> = hist.iter().map(|s| s.cpu_millicores).collect();
+                            let mem: Vec<u64> = hist.iter().map(|s| s.memory_mib).collect();
+                            ni.update_metrics_history(&cpu, &mem);
+                        }
+                    }
+
+                    if let ActiveView::Top(top) = &mut inactive.active_view {
+                        let (pods, nodes) = Self::build_top_rows_for(
+                            &self.resource_cache,
+                            &inactive.context,
+                            &inactive.namespace,
+                            &inactive.pod_metrics_history,
+                            &inactive.node_metrics_history,
+                        );
+                        top.set_data(pods, nodes);
+                    }
                 }
             }
         }
-
-        self.refresh_top_view_data();
     }
 
     pub fn refresh_cluster_info(&self) {
@@ -1262,20 +1766,20 @@ impl App {
                                 .unwrap_or(0);
 
                         let _ = event_tx.send(AppEvent::ActionResult {
-                            title: "cluster_info_updated".to_string(),
+                            title: format!("cluster_info_updated:{}", context),
                             result: Ok(format!("{}|{}|{}", version, node_count, pod_count)),
                         });
                     }
                     Err(err) => {
                         let _ = event_tx.send(AppEvent::ActionResult {
-                            title: "cluster_info_failed".to_string(),
+                            title: format!("cluster_info_failed:{}", context),
                             result: Err(err.to_string()),
                         });
                     }
                 },
                 Err(err) => {
                     let _ = event_tx.send(AppEvent::ActionResult {
-                        title: "cluster_info_failed".to_string(),
+                        title: format!("cluster_info_failed:{}", context),
                         result: Err(err.to_string()),
                     });
                 }
@@ -1393,20 +1897,20 @@ impl App {
                     crate::commands::save_cached_crds(&ctx, &crds);
                     if let Ok(json_str) = serde_json::to_string(&crds) {
                         let _ = event_tx.send(AppEvent::ActionResult {
-                            title: "crds_updated".to_string(),
+                            title: format!("crds_updated:{}", ctx),
                             result: Ok(json_str),
                         });
                     }
                 }
                 Ok(Err(err)) => {
                     let _ = event_tx.send(AppEvent::ActionResult {
-                        title: "crds_failed".to_string(),
+                        title: format!("crds_failed:{}", ctx),
                         result: Err(err),
                     });
                 }
                 Err(_) => {
                     let _ = event_tx.send(AppEvent::ActionResult {
-                        title: "crds_failed".to_string(),
+                        title: format!("crds_failed:{}", ctx),
                         result: Err("CRD discovery timed out after 15s".to_string()),
                     });
                 }
@@ -1414,9 +1918,8 @@ impl App {
         });
     }
 
-    pub fn crds_to_table_items(&self) -> Vec<serde_json::Value> {
-        self.crds
-            .iter()
+    pub fn crds_to_table_items_from(crds: &[CrdMeta]) -> Vec<serde_json::Value> {
+        crds.iter()
             .map(|c| {
                 let age = if let Some(ts) = &c.created_at {
                     if let Ok(parsed_ts) = ts.parse::<srelens_kube::k8s_openapi::jiff::Timestamp>()
@@ -1446,117 +1949,197 @@ impl App {
             .collect()
     }
 
+    pub fn crds_to_table_items(&self) -> Vec<serde_json::Value> {
+        Self::crds_to_table_items_from(&self.crds)
+    }
+
     pub fn handle_crds_update(&mut self, json_str: &str) {
+        self.handle_crds_update_for_context(None, json_str);
+    }
+
+    pub fn handle_crds_update_for_context(&mut self, ctx: Option<&str>, json_str: &str) {
         if let Ok(crds) = serde_json::from_str::<Vec<CrdMeta>>(json_str) {
-            crate::commands::save_cached_crds(&self.active_context, &crds);
-            self.crds = crds;
+            let target_ctx = ctx.unwrap_or(&self.active_context);
+            crate::commands::save_cached_crds(target_ctx, &crds);
+            if target_ctx == self.active_context {
+                self.crds = crds;
 
-            let is_crd_view = matches!(self.active_view, ActiveView::Table(ref table) if table.kind == ResourceKind::CustomResourceDefinitions);
-            if is_crd_view {
-                let items = self.crds_to_table_items();
-                if let ActiveView::Table(ref mut table) = self.active_view {
-                    table.set_items(items, &self.filter_buffer);
-                    table.is_loading = false;
-                }
-            }
-        }
-    }
-
-    pub fn handle_crds_failed(&mut self, err: &str) {
-        if let ActiveView::Table(ref mut table) = self.active_view {
-            if table.kind == ResourceKind::CustomResourceDefinitions {
-                table.is_loading = false;
-                self.set_toast(
-                    format!("Failed to load CRDs: {}", err),
-                    Theme::status_error(),
-                );
-            }
-        }
-    }
-
-    pub fn handle_crd_instances_update(&mut self, title: &str, json_str: &str) {
-        if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json_str) {
-            let crd_identifier = title.strip_prefix("crd_instances:").unwrap_or(title);
-            let ctx = self.active_context.clone();
-            // Cache under the scope `restart_active_watch` reads: a cluster-
-            // scoped CRD's list belongs to no namespace. Keyed by the active
-            // namespace instead, it was never found again, and a table shown
-            // after an apply sat on Loading.
-            let discovered = self
-                .crds
-                .iter()
-                .find(|c| c.crd_name == crd_identifier)
-                .cloned()
-                .or_else(|| {
-                    self.crds
-                        .iter()
-                        .find(|c| c.kind == crd_identifier || c.plural == crd_identifier)
-                        .cloned()
-                });
-            let cluster_scoped = discovered.as_ref().is_some_and(|c| !c.namespaced);
-            let ns = if cluster_scoped {
-                String::new()
-            } else {
-                self.active_namespace.clone()
-            };
-            self.resource_cache.insert(
-                (ctx.clone(), ns.clone(), crd_identifier.to_string()),
-                items.clone(),
-            );
-            if let Some(ref d) = discovered {
-                self.resource_cache
-                    .insert((ctx.clone(), ns.clone(), d.crd_name.clone()), items.clone());
-                self.resource_cache
-                    .insert((ctx.clone(), ns.clone(), d.kind.clone()), items.clone());
-                self.resource_cache
-                    .insert((ctx.clone(), ns.clone(), d.plural.clone()), items.clone());
-            }
-
-            if let ActiveView::Table(table) = &mut self.active_view {
-                if let ResourceKind::CustomResource(crd) = &mut table.kind {
-                    let matches_table = crd.crd_name == crd_identifier
-                        || (discovered
-                            .as_ref()
-                            .is_some_and(|d| d.crd_name == crd.crd_name))
-                        || crd.kind == crd_identifier
-                        || crd.plural == crd_identifier;
-                    if matches_table {
-                        if crd.printer_columns.is_empty() {
-                            if let Some(ref d) = discovered {
-                                crd.printer_columns = d.printer_columns.clone();
-                                table.columns =
-                                    crate::views::resource_table::default_columns_for_kind(
-                                        &table.kind,
-                                    );
-                            }
-                        }
+                let is_crd_view = matches!(self.active_view, ActiveView::Table(ref table) if table.kind == ResourceKind::CustomResourceDefinitions);
+                if is_crd_view {
+                    let items = self.crds_to_table_items();
+                    if let ActiveView::Table(ref mut table) = self.active_view {
                         table.set_items(items, &self.filter_buffer);
                         table.is_loading = false;
-                        table.error = None;
+                    }
+                }
+            } else if let Some(mux) = &mut self.mux_state {
+                if let Some(inactive) = &mut mux.inactive_pane {
+                    if inactive.context == target_ctx {
+                        inactive.crds = crds;
+                        if let ActiveView::Table(ref mut table) = inactive.active_view {
+                            if table.kind == ResourceKind::CustomResourceDefinitions {
+                                let items = Self::crds_to_table_items_from(&inactive.crds);
+                                table.set_items(items, &inactive.filter_buffer);
+                                table.is_loading = false;
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
+    pub fn handle_crds_failed(&mut self, err: &str) {
+        self.handle_crds_failed_for_context(None, err);
+    }
+
+    pub fn handle_crds_failed_for_context(&mut self, ctx: Option<&str>, err: &str) {
+        let target_ctx = ctx.unwrap_or(&self.active_context);
+        if target_ctx == self.active_context {
+            if let ActiveView::Table(ref mut table) = self.active_view {
+                if table.kind == ResourceKind::CustomResourceDefinitions {
+                    table.is_loading = false;
+                    self.set_toast(
+                        format!("Failed to load CRDs: {}", err),
+                        Theme::status_error(),
+                    );
+                }
+            }
+        } else if let Some(mux) = &mut self.mux_state {
+            if let Some(inactive) = &mut mux.inactive_pane {
+                if inactive.context == target_ctx {
+                    if let ActiveView::Table(ref mut table) = inactive.active_view {
+                        if table.kind == ResourceKind::CustomResourceDefinitions {
+                            table.is_loading = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A list of `title`'s custom resource for the focused pane.
+    pub fn handle_crd_instances_update(&mut self, title: &str, json_str: &str) {
+        let crd_identifier = title.strip_prefix("crd_instances:").unwrap_or(title);
+        let (ctx, ns) = (self.active_context.clone(), self.active_namespace.clone());
+        self.handle_crd_instances_update_for(&ctx, &ns, crd_identifier, json_str);
+    }
+
+    /// A list of `crd_identifier`'s instances that `fetch_crd_instances` read
+    /// on `context` and `namespace`. It is cached for that context and shown
+    /// in the pane showing it, even one `:mux` parked while it was in flight.
+    pub fn handle_crd_instances_update_for(
+        &mut self,
+        context: &str,
+        namespace: &str,
+        crd_identifier: &str,
+        json_str: &str,
+    ) {
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json_str) else {
+            return;
+        };
+        let discovered = self.pane_for_context(context).and_then(|(_, crds, _)| {
+            crds.iter()
+                .find(|c| c.crd_name == crd_identifier)
+                .or_else(|| {
+                    crds.iter()
+                        .find(|c| c.kind == crd_identifier || c.plural == crd_identifier)
+                })
+                .cloned()
+        });
+        // Cache under the scope `restart_active_watch` reads: a cluster-
+        // scoped CRD's list belongs to no namespace. Keyed by the active
+        // namespace instead, it was never found again, and a table shown
+        // after an apply sat on Loading.
+        let cluster_scoped = discovered.as_ref().is_some_and(|c| !c.namespaced);
+        let ns = if cluster_scoped {
+            String::new()
+        } else {
+            namespace.to_string()
+        };
+        let ctx = context.to_string();
+        self.resource_cache.insert(
+            (ctx.clone(), ns.clone(), crd_identifier.to_string()),
+            items.clone(),
+        );
+        if let Some(ref d) = discovered {
+            self.resource_cache
+                .insert((ctx.clone(), ns.clone(), d.crd_name.clone()), items.clone());
+            self.resource_cache
+                .insert((ctx.clone(), ns.clone(), d.kind.clone()), items.clone());
+            self.resource_cache
+                .insert((ctx.clone(), ns.clone(), d.plural.clone()), items.clone());
+        }
+
+        // Rows read from a namespace the pane has since left are cached above
+        // for that namespace, but must not stand in for the one it shows now.
+        let shown_ns = self.namespace_for_context(context).map(str::to_owned);
+        if let Some((ActiveView::Table(table), _, filter)) = self.pane_for_context(context) {
+            if let ResourceKind::CustomResource(crd) = &mut table.kind {
+                let matches_table = crd.crd_name == crd_identifier
+                    || (discovered
+                        .as_ref()
+                        .is_some_and(|d| d.crd_name == crd.crd_name))
+                    || crd.kind == crd_identifier
+                    || crd.plural == crd_identifier;
+                let current = !crd.namespaced || shown_ns.as_deref() == Some(namespace);
+                if matches_table && current {
+                    if crd.printer_columns.is_empty() {
+                        if let Some(ref d) = discovered {
+                            crd.printer_columns = d.printer_columns.clone();
+                            table.columns =
+                                crate::views::resource_table::default_columns_for_kind(&table.kind);
+                        }
+                    }
+                    table.set_items(items, filter);
+                    table.is_loading = false;
+                    table.error = None;
+                }
+            }
+        }
+    }
+
+    /// A failed list of `title`'s custom resource for the focused pane.
     pub fn handle_crd_instances_failed(&mut self, title: &str, err: &str) {
         let crd_identifier = title
             .strip_prefix("crd_instances_failed:")
             .or_else(|| title.strip_prefix("crd_instances:"))
             .unwrap_or(title);
+        let ctx = self.active_context.clone();
+        let ns = self.active_namespace.clone();
+        self.handle_crd_instances_failed_for(&ctx, &ns, crd_identifier, err);
+    }
+
+    /// A failed list of `crd_identifier` in `namespace` on `context`: the
+    /// table of the pane showing it keeps the error, as a failed watch does,
+    /// so a parked pane shows it on return and no pane passes old rows off as
+    /// current. The focused pane also toasts it. A failure for a namespace
+    /// the pane has since left is not its table's, and is dropped.
+    pub fn handle_crd_instances_failed_for(
+        &mut self,
+        context: &str,
+        namespace: &str,
+        crd_identifier: &str,
+        err: &str,
+    ) {
+        let focused = self.active_context == context;
+        // A failure for a namespace the pane has since left is not the
+        // table's: setting it would clear the rows it shows now.
+        let shown_ns = self.namespace_for_context(context).map(str::to_owned);
         let mut toast_kind = None;
-        if let ActiveView::Table(table) = &mut self.active_view {
+        if let Some((ActiveView::Table(table), _, _)) = self.pane_for_context(context) {
             if let ResourceKind::CustomResource(crd) = &table.kind {
-                if crd.crd_name == crd_identifier
+                if (crd.crd_name == crd_identifier
                     || crd.kind == crd_identifier
-                    || crd.plural == crd_identifier
+                    || crd.plural == crd_identifier)
+                    && (!crd.namespaced || shown_ns.as_deref() == Some(namespace))
                 {
-                    table.is_loading = false;
                     toast_kind = Some(crd.kind.clone());
+                    table.set_error(err.to_string());
                 }
             }
         }
-        if let Some(kind) = toast_kind {
+        if let Some(kind) = toast_kind.filter(|_| focused) {
             self.set_toast(
                 format!("Failed to list {}: {}", kind, err),
                 Theme::status_error(),
@@ -1684,8 +2267,8 @@ impl App {
             let _ = rustls::crypto::ring::default_provider().install_default();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let channel = crate::self_update::Channel::of_version(&current_version);
-                let exe = std::env::current_exe()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("srectl"));
+                let exe =
+                    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("srectl"));
                 let target = crate::self_update::installed_path(&exe);
 
                 let client = match reqwest::blocking::Client::builder()
@@ -1742,39 +2325,99 @@ impl App {
     }
 
     pub fn handle_cluster_info_update(&mut self, payload: &str) {
+        self.handle_cluster_info_update_for_context(None, payload);
+    }
+
+    pub fn handle_cluster_info_update_for_context(&mut self, ctx: Option<&str>, payload: &str) {
         let parts: Vec<&str> = payload.split('|').collect();
         if parts.len() == 3 {
-            self.cluster_version = parts[0].to_string();
-            self.node_count = parts[1].parse().unwrap_or(0);
-            self.pod_count = parts[2].parse().unwrap_or(0);
-            if self.cluster_version != "unknown" && !self.cluster_version.is_empty() {
-                self.is_connected = true;
-                self.cluster_unreachable = false;
-            }
+            let target_ctx = ctx.unwrap_or(&self.active_context);
+            let version = parts[0].to_string();
+            let node_count = parts[1].parse().unwrap_or(0);
+            let pod_count = parts[2].parse().unwrap_or(0);
 
-            if let ActiveView::Overview(ov) = &mut self.active_view {
-                ov.data.context_name = self.active_context.clone();
-                ov.data.cluster_name = self.cluster_name.clone();
-                ov.data.server_url = self.server_url.clone();
-                ov.data.k8s_version = self.cluster_version.clone();
-                ov.data.is_reachable = true;
-                if ov.data.node_count == 0 {
-                    ov.data.node_count = self.node_count;
+            if target_ctx == self.active_context {
+                self.cluster_version = version;
+                self.node_count = node_count;
+                self.pod_count = pod_count;
+                if self.cluster_version != "unknown" && !self.cluster_version.is_empty() {
+                    self.is_connected = true;
+                    self.cluster_unreachable = false;
                 }
-                if ov.data.total_pods == 0 {
-                    ov.data.total_pods = self.pod_count;
+
+                if let ActiveView::Overview(ov) = &mut self.active_view {
+                    ov.data.context_name = self.active_context.clone();
+                    ov.data.cluster_name = self.cluster_name.clone();
+                    ov.data.server_url = self.server_url.clone();
+                    ov.data.k8s_version = self.cluster_version.clone();
+                    ov.data.is_reachable = true;
+                    if ov.data.node_count == 0 {
+                        ov.data.node_count = self.node_count;
+                    }
+                    if ov.data.total_pods == 0 {
+                        ov.data.total_pods = self.pod_count;
+                    }
+                }
+            } else if let Some(mux) = &mut self.mux_state {
+                if let Some(inactive) = &mut mux.inactive_pane {
+                    if inactive.context == target_ctx {
+                        inactive.cluster_version = version;
+                        inactive.node_count = node_count;
+                        inactive.pod_count = pod_count;
+                        if inactive.cluster_version != "unknown"
+                            && !inactive.cluster_version.is_empty()
+                        {
+                            inactive.is_connected = true;
+                            inactive.cluster_unreachable = false;
+                        }
+                        if let ActiveView::Overview(ov) = &mut inactive.active_view {
+                            ov.data.context_name = inactive.context.clone();
+                            ov.data.cluster_name = inactive.cluster_name.clone();
+                            ov.data.server_url = inactive.server_url.clone();
+                            ov.data.k8s_version = inactive.cluster_version.clone();
+                            ov.data.is_reachable = true;
+                            if ov.data.node_count == 0 {
+                                ov.data.node_count = inactive.node_count;
+                            }
+                            if ov.data.total_pods == 0 {
+                                ov.data.total_pods = inactive.pod_count;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    pub fn handle_cluster_info_failure(&mut self, _err: &str) {
-        self.is_connected = false;
-        if self.connection_attempt_start.elapsed() >= Duration::from_secs(8) {
-            self.cluster_unreachable = true;
-            if let ActiveView::Table(table) = &mut self.active_view {
-                if table.raw_items.is_empty() {
-                    table.is_loading = false;
+    pub fn handle_cluster_info_failure(&mut self, err: &str) {
+        self.handle_cluster_info_failure_for_context(None, err);
+    }
+
+    pub fn handle_cluster_info_failure_for_context(&mut self, ctx: Option<&str>, _err: &str) {
+        let target_ctx = ctx.unwrap_or(&self.active_context);
+        if target_ctx == self.active_context {
+            self.is_connected = false;
+            if self.connection_attempt_start.elapsed() >= Duration::from_secs(8) {
+                self.cluster_unreachable = true;
+                if let ActiveView::Table(table) = &mut self.active_view {
+                    if table.raw_items.is_empty() {
+                        table.is_loading = false;
+                    }
+                }
+                self.offer_context_picker_when_unreachable();
+            }
+        } else if let Some(mux) = &mut self.mux_state {
+            if let Some(inactive) = &mut mux.inactive_pane {
+                if inactive.context == target_ctx {
+                    inactive.is_connected = false;
+                    if inactive.connection_attempt_start.elapsed() >= Duration::from_secs(8) {
+                        inactive.cluster_unreachable = true;
+                        if let ActiveView::Table(table) = &mut inactive.active_view {
+                            if table.raw_items.is_empty() {
+                                table.is_loading = false;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1796,9 +2439,34 @@ impl App {
                     ov.set_data(data.clone());
                 }
                 self.cluster_overview_data = Some(data);
+            } else if let Some(mux) = &mut self.mux_state {
+                if let Some(inactive) = &mut mux.inactive_pane {
+                    if inactive.context == data.context_name {
+                        inactive.cluster_version = data.k8s_version.clone();
+                        inactive.node_count = data.node_count;
+                        inactive.pod_count = data.total_pods;
+                        inactive.is_connected = data.is_reachable;
+                        if data.is_reachable {
+                            inactive.cluster_unreachable = false;
+                        }
+                        if let ActiveView::Overview(ov) = &mut inactive.active_view {
+                            ov.set_data(data.clone());
+                        }
+                        inactive.cluster_overview_data = Some(data);
+                    }
+                }
             }
         }
     }
+}
+
+/// The cluster, namespace and kind of a `watch:<context>:<namespace>:<kind>`
+/// channel. Read from the right: a context name may itself contain colons (an
+/// EKS one is a whole ARN), a namespace or a kind cannot.
+fn watch_channel_parts(channel: &str) -> Option<(&str, &str, &str)> {
+    let (rest, kind) = channel.strip_prefix("watch:")?.rsplit_once(':')?;
+    let (ctx, ns) = rest.rsplit_once(':')?;
+    Some((ctx, ns, kind))
 }
 
 fn is_physical_gpu_key(k: &str) -> bool {
@@ -2075,14 +2743,39 @@ impl App {
         if !force && self.active_context == new_context {
             return;
         }
+        let context_changed = self.active_context != new_context;
+
+        if let Some(mux) = &self.mux_state {
+            if let Some(inactive) = &mux.inactive_pane {
+                if inactive.context == new_context {
+                    self.set_toast(
+                        format!(
+                            "Cannot switch to '{}': already open in the other pane",
+                            new_context
+                        ),
+                        Theme::status_error(),
+                    );
+                    return;
+                }
+            }
+        }
 
         self.stop_active_log_stream();
-        self.logs_manager.shutdown_all();
-        self.watch_manager.shutdown_all();
-        self.active_watch_channels.clear();
-        self.active_watch_pool.clear();
-        self.resource_cache.clear();
-        self.current_watch_channel = None;
+        if self.mux_state.is_some() {
+            for ch in &self.active_watch_channels {
+                self.watch_manager.stop(ch);
+            }
+            self.active_watch_channels.clear();
+            self.active_watch_pool.clear();
+            self.current_watch_channel = None;
+        } else {
+            self.logs_manager.shutdown_all();
+            self.watch_manager.shutdown_all();
+            self.active_watch_channels.clear();
+            self.active_watch_pool.clear();
+            self.resource_cache.clear();
+            self.current_watch_channel = None;
+        }
 
         if self.active_context != new_context {
             // 1. Save outgoing context's assistant view state into map
@@ -2095,6 +2788,9 @@ impl App {
 
             // 2. Switch context and namespace
             self.active_context = new_context;
+            // A Helm fetch still out is for the cluster just left, and its
+            // answer frees nothing (#1097), so free the guard here.
+            self.helm_refreshing = false;
 
             // 3. Restore or initialize assistant state for the target context
             if let Some(saved_state) = self.assistant_states.remove(&self.active_context) {
@@ -2116,6 +2812,10 @@ impl App {
             } else {
                 self.active_namespace = String::new();
             }
+        }
+
+        if context_changed {
+            self.leave_old_cluster_screens();
         }
 
         self.cluster_version = "Connecting...".to_string();
@@ -2160,6 +2860,12 @@ impl App {
             changed.is_loading = true;
             self.refresh_changed_triage();
         }
+        if matches!(self.active_view, ActiveView::Cost(_)) {
+            // The dashboard follows the cluster: drop the old numbers, load these.
+            self.active_view = ActiveView::Cost(cost_view::CostViewState::new(&self.active_context));
+            self.sync_cost_install();
+            self.reload_cost_view();
+        }
         self.set_toast(
             format!("Switched to context '{}'", self.active_context),
             Theme::status_ok(),
@@ -2168,10 +2874,78 @@ impl App {
         self.refresh_cluster_overview();
         self.crds = crate::commands::load_cached_crds(&self.active_context);
         self.refresh_crds();
+        self.namespaces.clear();
+        self.namespace_discovery_error = None;
+        self.refresh_namespaces();
         self.restart_active_watch().await;
     }
 
-    pub async fn switch_namespace(&mut self, new_namespace: String) {
+    /// Whether a dialog the user did not ask for may open now. Not over another
+    /// dialog, not over an overlay that would keep the keys, and not while
+    /// they are typing.
+    fn can_open_dialog_unasked(&self) -> bool {
+        self.modal.is_none()
+            && !self.show_help
+            && !self.show_notifications
+            && self.input_mode == InputMode::Normal
+    }
+
+    /// The active context timed out and there is somewhere else to go: open
+    /// the context picker once, instead of leaving the user on "Connecting..."
+    /// to discover `:ctx` themselves.
+    fn offer_context_picker_when_unreachable(&mut self) {
+        if self.contexts.len() < 2
+            || self.unreachable_offered_for.as_deref() == Some(self.active_context.as_str())
+        {
+            return;
+        }
+        // One the user opened is the offer; do not open another when it closes.
+        let already_open = matches!(self.modal, Some(Modal::ContextPicker { .. }));
+        if !already_open && !self.can_open_dialog_unasked() {
+            return;
+        }
+        self.unreachable_offered_for = Some(self.active_context.clone());
+        if already_open {
+            return;
+        }
+        self.open_context_picker();
+        self.set_toast(
+            format!("'{}' is unreachable - pick a cluster", self.active_context),
+            Theme::status_warn(),
+        );
+    }
+
+    /// After a real context change, nothing on screen may still describe the
+    /// cluster we left: detail views (manifest, logs, topology, ...) go back to
+    /// a fresh pods table, and the history, modals and filter that pointed at
+    /// the old cluster's objects are dropped. Views that reload themselves
+    /// (tables, Helm, Argo, overview, changed) and the cluster-independent
+    /// screens (assistant, settings, port forwards) are kept.
+    fn leave_old_cluster_screens(&mut self) {
+        let keeps_screen = matches!(
+            self.active_view,
+            ActiveView::Table(_)
+                | ActiveView::Helm(_)
+                | ActiveView::Argo(_)
+                | ActiveView::Overview(_)
+                | ActiveView::Changed(_)
+                | ActiveView::Cost(_)
+                | ActiveView::Assistant
+                | ActiveView::Settings(_)
+                | ActiveView::TuiConfig(_)
+                | ActiveView::PortForwards(_)
+        );
+        if !keeps_screen {
+            self.active_view = ActiveView::Table(crate::views::ResourceTableState::new(
+                ResourceKind::Pods,
+            ));
+        }
+        self.nav_stack.clear();
+        self.filter_buffer.clear();
+        self.modal = None;
+    }
+
+    pub fn set_namespace_raw(&mut self, new_namespace: String) {
         self.stop_active_log_stream();
         if matches!(self.active_view, ActiveView::Logs(_)) {
             if let Some(prev) = self.nav_stack.pop() {
@@ -2185,7 +2959,11 @@ impl App {
         if !new_namespace.is_empty() {
             self.last_active_namespace = new_namespace.clone();
         }
-        self.active_namespace = new_namespace.clone();
+        self.active_namespace = new_namespace;
+    }
+
+    pub async fn switch_namespace(&mut self, new_namespace: String) {
+        self.set_namespace_raw(new_namespace);
         let display_ns = if self.active_namespace.is_empty() {
             "all"
         } else {
@@ -2196,6 +2974,36 @@ impl App {
             Theme::status_ok(),
         );
         self.restart_active_watch().await;
+    }
+
+    pub fn refresh_namespaces(&self) {
+        let ctx = self.active_context.clone();
+        let cache = self.client_cache.clone();
+        let event_tx = self.event_tx.clone();
+
+        tokio::spawn(async move {
+            let cap = srelens_kube::workloads::list_namespaces_capability(cache);
+            let input = serde_json::json!({ "context": ctx });
+            let ch = format!("discovery:namespaces:{}", ctx);
+            match (cap.handler)(input).await {
+                Ok(val) => {
+                    let payload = val
+                        .get("summaries")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Array(vec![]));
+                    let _ = event_tx.send(AppEvent::StreamEvent {
+                        channel: ch,
+                        payload,
+                    });
+                }
+                Err(err) => {
+                    let _ = event_tx.send(AppEvent::StreamEvent {
+                        channel: ch,
+                        payload: serde_json::json!({ "error": err.to_string() }),
+                    });
+                }
+            }
+        });
     }
 
     pub async fn restart_active_watch(&mut self) {
@@ -2496,10 +3304,59 @@ impl App {
         }
     }
 
+    fn resolve_completion_command_name(&self, sugg: &DynamicCommandDef, query: &str) -> String {
+        if let CommandTarget::CustomResource(ref crd) = sugg.target {
+            let query_clean = query.trim_start().trim_start_matches(':').trim();
+            if query_clean.contains('.') || query_clean.contains(&crd.group) {
+                return crd.crd_name.clone();
+            }
+            let collides_with_static = COMMAND_REGISTRY.iter().any(|cmd| {
+                cmd.name.eq_ignore_ascii_case(&crd.plural)
+                    || cmd
+                        .aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&crd.plural))
+            });
+            let has_plural_collision = collides_with_static
+                || self
+                    .crds
+                    .iter()
+                    .filter(|c| c.plural.eq_ignore_ascii_case(&crd.plural))
+                    .count()
+                    > 1;
+            if has_plural_collision {
+                return crd.crd_name.clone();
+            }
+        }
+        sugg.name.clone()
+    }
+
     pub async fn handle_key_event(&mut self, key: KeyEvent) {
         // Any keypress dismisses the drag-to-copy selection highlight.
         self.screen_selection = None;
         self.screen_selecting = false;
+
+        // An agent's approval prompt is drawn over everything and takes
+        // every key until it is answered or gone. Ctrl+C there means stop:
+        // decline, and cancel the turn that asked (srectl keeps running).
+        // Only presses answer: Windows also reports each key's release, and
+        // the release of the key that answered one prompt must not answer
+        // the next.
+        if !self.consents.is_empty() {
+            if key.kind != crossterm::event::KeyEventKind::Press {
+                return;
+            }
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                if let Some(context) = self.consents.cancel() {
+                    // The focused pane, the parked one, or another chat (#1087).
+                    self.assistant_state_mut_for_context(Some(&context))
+                        .cancel_turn();
+                }
+            } else {
+                self.consents.press(key, self.consent_arm_delay);
+            }
+            return;
+        }
 
         // Global Ctrl+C handler -> Immediately kill/exit TUI cleanly,
         // unless in Assistant view where Ctrl+C is used to copy selection or assistant reply.
@@ -2507,6 +3364,7 @@ impl App {
             if !matches!(self.active_view, ActiveView::Assistant)
                 || self.modal.is_some()
                 || self.show_help
+                || self.show_notifications
             {
                 self.is_running = false;
                 return;
@@ -2518,6 +3376,36 @@ impl App {
             if created.elapsed() > Duration::from_secs(4) {
                 self.toast = None;
             }
+        }
+
+        // 0. Notification history open
+        if self.show_notifications {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.show_notifications = false,
+                KeyCode::Char('c') => {
+                    self.notifications.clear();
+                    self.notifications_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.notifications_scroll = self.notifications_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.notifications_scroll = self.notifications_scroll.saturating_add(1)
+                }
+                KeyCode::PageUp => {
+                    let page = self.notifications_rows.max(1);
+                    self.notifications_scroll = self.notifications_scroll.saturating_sub(page)
+                }
+                KeyCode::PageDown => {
+                    let page = self.notifications_rows.max(1);
+                    self.notifications_scroll = self.notifications_scroll.saturating_add(page)
+                }
+                KeyCode::Home | KeyCode::Char('g') => self.notifications_scroll = 0,
+                KeyCode::End | KeyCode::Char('G') => self.notifications_scroll = usize::MAX,
+                _ => {}
+            }
+            self.settle_notifications_scroll();
+            return;
         }
 
         // 1. Help Modal Open
@@ -2640,6 +3528,17 @@ impl App {
                         KeyCode::Char('i') | KeyCode::Char('I') => {
                             self.modal = None;
                             self.open_add_cluster_modal();
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') => {
+                            self.modal = None;
+                            self.open_context_picker();
+                        }
+                        KeyCode::Char('h')
+                        | KeyCode::Char('H')
+                        | KeyCode::Char('o')
+                        | KeyCode::Char('O') => {
+                            self.modal = None;
+                            self.switch_view_to_kind(ResourceKind::TopPods).await;
                         }
                         KeyCode::Char('u') | KeyCode::Char('U') => {
                             if let Some(ref ver) = self.tui_config.update_available {
@@ -3609,6 +4508,16 @@ impl App {
                             self.modal = None;
                             self.switch_namespace(String::new()).await;
                         }
+                        KeyCode::Char('r') | KeyCode::Char('R')
+                            if filter.is_empty()
+                                || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            self.refresh_namespaces();
+                            self.set_toast(
+                                "Refreshing namespaces...".to_string(),
+                                Theme::status_ok(),
+                            );
+                        }
                         _ if is_word_delete_key(&key) => {
                             delete_prev_word(&mut filter);
                             self.modal = Some(Modal::NamespacePicker {
@@ -3990,6 +4899,62 @@ impl App {
                         });
                     }
                 },
+                Modal::KubecostInstall { context, removal, scroll } => {
+                    let max = crate::ui::dialogs::kubecost_note_max_scroll();
+                    let to = |scroll: u16| {
+                        Some(Modal::KubecostInstall {
+                            context: context.clone(),
+                            removal: removal.clone(),
+                            scroll: scroll.min(max),
+                        })
+                    };
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            self.modal = None;
+                            self.start_kubecost_install();
+                        }
+                        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                            self.modal = None;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => self.modal = to(scroll.saturating_add(1)),
+                        KeyCode::Up | KeyCode::Char('k') => self.modal = to(scroll.saturating_sub(1)),
+                        KeyCode::PageDown => self.modal = to(scroll.saturating_add(8)),
+                        KeyCode::PageUp => self.modal = to(scroll.saturating_sub(8)),
+                        KeyCode::Home | KeyCode::Char('g') => self.modal = to(0),
+                        KeyCode::End | KeyCode::Char('G') => self.modal = to(max),
+                        _ => {}
+                    }
+                }
+                Modal::PersonaPicker {
+                    mut selected_idx,
+                    active_idx,
+                } => {
+                    let total = crate::ai_personas::all().len() + 1;
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            self.modal = None;
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            selected_idx = if selected_idx > 0 { selected_idx - 1 } else { total - 1 };
+                            self.modal = Some(Modal::PersonaPicker { selected_idx, active_idx });
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            selected_idx = if selected_idx + 1 < total { selected_idx + 1 } else { 0 };
+                            self.modal = Some(Modal::PersonaPicker { selected_idx, active_idx });
+                        }
+                        KeyCode::Enter => {
+                            self.modal = None;
+                            if selected_idx == 0 {
+                                self.set_persona("off");
+                            } else if let Some(p) = crate::ai_personas::all().get(selected_idx - 1) {
+                                self.set_persona(p.id);
+                            }
+                        }
+                        _ => {
+                            self.modal = Some(Modal::PersonaPicker { selected_idx, active_idx });
+                        }
+                    }
+                }
                 Modal::ThemePicker {
                     mut selected_idx,
                     initial_theme_idx,
@@ -4073,6 +5038,15 @@ impl App {
             return;
         }
 
+        // Mux Global shortcut: Ctrl+b cycles focus between panes in any mode when no modal is open
+        if self.mux_state.is_some()
+            && key.code == KeyCode::Char('b')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.switch_mux_focus();
+            return;
+        }
+
         // 3. Command Mode (`:`)
         if self.input_mode == InputMode::Command {
             match key.code {
@@ -4080,6 +5054,8 @@ impl App {
                     self.input_mode = InputMode::Normal;
                     self.command_buffer.clear();
                     self.command_suggestion_idx = 0;
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
                 }
                 KeyCode::Enter => {
                     let trimmed = self.command_buffer.trim().trim_start_matches(':').trim();
@@ -4107,23 +5083,56 @@ impl App {
                         self.input_mode = InputMode::Normal;
                         self.command_buffer.clear();
                         self.command_suggestion_idx = 0;
+                        self.command_tab_base = None;
+                        self.command_tab_target = None;
                         self.execute_colon_command(&cmd).await;
                         return;
                     }
 
-                    let suggestions =
-                        command_suggestions_with_crds(&self.command_buffer, &self.crds);
-                    let target = if !suggestions.is_empty()
-                        && self.command_suggestion_idx < suggestions.len()
-                    {
-                        Some(suggestions[self.command_suggestion_idx].0.target.clone())
-                    } else {
-                        None
-                    };
+                    let target = self.command_tab_target.take().or_else(|| {
+                        let raw = self.command_buffer.trim_start().trim_start_matches(':');
+                        // If input has whitespace and the argument portion is empty (e.g. ":pods " or ":prometheusrules "),
+                        // resolve the base command directly rather than picking the first candidate in the namespace list.
+                        if let Some(pos) = raw.find(char::is_whitespace) {
+                            let arg = raw[pos..].trim();
+                            if arg.is_empty() {
+                                let cmd_prefix = raw[..pos].trim();
+                                return resolve_command_with_crds(cmd_prefix, &self.crds);
+                            }
+                        }
+
+                        let query = if self.command_buffer.contains(char::is_whitespace) {
+                            self.command_tab_base
+                                .as_deref()
+                                .unwrap_or(&self.command_buffer)
+                        } else {
+                            &self.command_buffer
+                        };
+                        let suggestions = command_suggestions_full(
+                            query,
+                            &self.crds,
+                            &self.namespaces,
+                            self.namespace_discovery_error.as_deref(),
+                        );
+                        if !suggestions.is_empty()
+                            && self.command_suggestion_idx < suggestions.len()
+                        {
+                            let (sugg, _) = &suggestions[self.command_suggestion_idx];
+                            if !sugg.name.ends_with(" <namespace>") {
+                                Some(sugg.target.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
                     let fallback_cmd = self.command_buffer.clone();
                     self.input_mode = InputMode::Normal;
                     self.command_buffer.clear();
                     self.command_suggestion_idx = 0;
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
                     if let Some(target) = target {
                         self.execute_command_target(target).await;
                     } else if !fallback_cmd
@@ -4136,53 +5145,164 @@ impl App {
                     }
                 }
                 KeyCode::Tab => {
-                    let suggestions =
-                        command_suggestions_with_crds(&self.command_buffer, &self.crds);
-                    if !suggestions.is_empty() {
-                        let idx = self.command_suggestion_idx % suggestions.len();
-                        self.command_buffer = suggestions[idx].0.name.clone();
-                        // Completion changes the query and rebuilds the list.
-                        // Names and aliases can collide, so follow the selected
-                        // target (including its CRD group), not the old index.
-                        let target = &suggestions[idx].0.target;
-                        self.command_suggestion_idx =
-                            command_suggestions_with_crds(&self.command_buffer, &self.crds)
+                    let has_whitespace = self.command_buffer.contains(char::is_whitespace);
+                    if has_whitespace {
+                        let is_first_tab = self.command_tab_base.is_none();
+                        let query = self
+                            .command_tab_base
+                            .get_or_insert_with(|| self.command_buffer.clone())
+                            .clone();
+                        let suggestions = command_suggestions_full(
+                            &query,
+                            &self.crds,
+                            &self.namespaces,
+                            self.namespace_discovery_error.as_deref(),
+                        );
+                        if !suggestions.is_empty() {
+                            let next_idx = if is_first_tab {
+                                self.command_suggestion_idx % suggestions.len()
+                            } else {
+                                (self.command_suggestion_idx + 1) % suggestions.len()
+                            };
+                            self.command_suggestion_idx = next_idx;
+                            let name = &suggestions[next_idx].0.name;
+                            if !name.ends_with(" <namespace>") {
+                                self.command_buffer = name.clone();
+                                self.command_tab_target =
+                                    Some(suggestions[next_idx].0.target.clone());
+                            }
+                        }
+                    } else {
+                        self.command_tab_base = None;
+                        let suggestions = command_suggestions_full(
+                            &self.command_buffer,
+                            &self.crds,
+                            &self.namespaces,
+                            self.namespace_discovery_error.as_deref(),
+                        );
+                        if !suggestions.is_empty() {
+                            let idx = self.command_suggestion_idx % suggestions.len();
+                            let sugg = &suggestions[idx].0;
+                            if !sugg.name.ends_with(" <namespace>") {
+                                self.command_buffer = sugg.name.clone();
+                                let target = &sugg.target;
+                                self.command_tab_target = Some(target.clone());
+                                self.command_suggestion_idx = command_suggestions_full(
+                                    &self.command_buffer,
+                                    &self.crds,
+                                    &self.namespaces,
+                                    self.namespace_discovery_error.as_deref(),
+                                )
                                 .iter()
                                 .position(|(command, _)| &command.target == target)
-                                .unwrap_or(0);
+                                .unwrap_or(idx);
+                            }
+                        }
                     }
                 }
                 KeyCode::BackTab => {
-                    let suggestions =
-                        command_suggestions_with_crds(&self.command_buffer, &self.crds);
-                    if !suggestions.is_empty() {
-                        let len = suggestions.len();
-                        let idx = (self.command_suggestion_idx + len - 1) % len;
-                        self.command_suggestion_idx = idx;
+                    let has_whitespace = self.command_buffer.contains(char::is_whitespace);
+                    if has_whitespace {
+                        let is_first_tab = self.command_tab_base.is_none();
+                        let query = self
+                            .command_tab_base
+                            .get_or_insert_with(|| self.command_buffer.clone())
+                            .clone();
+                        let suggestions = command_suggestions_full(
+                            &query,
+                            &self.crds,
+                            &self.namespaces,
+                            self.namespace_discovery_error.as_deref(),
+                        );
+                        if !suggestions.is_empty() {
+                            let len = suggestions.len();
+                            let prev_idx = if is_first_tab {
+                                (self.command_suggestion_idx + len - 1) % len
+                            } else {
+                                (self.command_suggestion_idx + len - 1) % len
+                            };
+                            self.command_suggestion_idx = prev_idx;
+                            let name = &suggestions[prev_idx].0.name;
+                            if !name.ends_with(" <namespace>") {
+                                self.command_buffer = name.clone();
+                                self.command_tab_target =
+                                    Some(suggestions[prev_idx].0.target.clone());
+                            }
+                        }
+                    } else {
+                        self.command_tab_base = None;
+                        let suggestions = command_suggestions_full(
+                            &self.command_buffer,
+                            &self.crds,
+                            &self.namespaces,
+                            self.namespace_discovery_error.as_deref(),
+                        );
+                        if !suggestions.is_empty() {
+                            let len = suggestions.len();
+                            let idx = (self.command_suggestion_idx + len - 1) % len;
+                            self.command_suggestion_idx = idx;
+                            let name = &suggestions[idx].0.name;
+                            if !name.ends_with(" <namespace>") {
+                                self.command_tab_target = Some(suggestions[idx].0.target.clone());
+                            }
+                        }
                     }
                 }
                 KeyCode::Down | KeyCode::Char('n') | KeyCode::Char('N')
                     if key.code == KeyCode::Down
                         || key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
-                    let suggestions =
-                        command_suggestions_with_crds(&self.command_buffer, &self.crds);
+                    let query = self
+                        .command_tab_base
+                        .as_deref()
+                        .unwrap_or(&self.command_buffer);
+                    let suggestions = command_suggestions_full(
+                        query,
+                        &self.crds,
+                        &self.namespaces,
+                        self.namespace_discovery_error.as_deref(),
+                    );
                     if !suggestions.is_empty() {
-                        self.command_suggestion_idx =
-                            (self.command_suggestion_idx + 1) % suggestions.len();
+                        let next_idx = (self.command_suggestion_idx + 1) % suggestions.len();
+                        self.command_suggestion_idx = next_idx;
+                        let name = &suggestions[next_idx].0.name;
+                        if !name.ends_with(" <namespace>") {
+                            if self.command_tab_base.is_some() {
+                                self.command_buffer = name.clone();
+                            }
+                            self.command_tab_target = Some(suggestions[next_idx].0.target.clone());
+                        }
                     }
                 }
                 KeyCode::Up | KeyCode::Char('p') | KeyCode::Char('P')
                     if key.code == KeyCode::Up || key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
-                    let suggestions =
-                        command_suggestions_with_crds(&self.command_buffer, &self.crds);
+                    let query = self
+                        .command_tab_base
+                        .as_deref()
+                        .unwrap_or(&self.command_buffer);
+                    let suggestions = command_suggestions_full(
+                        query,
+                        &self.crds,
+                        &self.namespaces,
+                        self.namespace_discovery_error.as_deref(),
+                    );
                     if !suggestions.is_empty() {
                         let len = suggestions.len();
-                        self.command_suggestion_idx = (self.command_suggestion_idx + len - 1) % len;
+                        let prev_idx = (self.command_suggestion_idx + len - 1) % len;
+                        self.command_suggestion_idx = prev_idx;
+                        let name = &suggestions[prev_idx].0.name;
+                        if !name.ends_with(" <namespace>") {
+                            if self.command_tab_base.is_some() {
+                                self.command_buffer = name.clone();
+                            }
+                            self.command_tab_target = Some(suggestions[prev_idx].0.target.clone());
+                        }
                     }
                 }
                 _ if is_word_delete_key(&key) => {
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
                     if self.command_buffer.is_empty() {
                         self.input_mode = InputMode::Normal;
                     } else {
@@ -4193,10 +5313,14 @@ impl App {
                 KeyCode::Char('u') | KeyCode::Char('U')
                     if key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
                     self.command_buffer.clear();
                     self.command_suggestion_idx = 0;
                 }
                 KeyCode::Backspace => {
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
                     self.command_buffer.pop();
                     self.command_suggestion_idx = 0;
                     if self.command_buffer.is_empty() {
@@ -4206,16 +5330,73 @@ impl App {
                 KeyCode::Char('v') | KeyCode::Char('V')
                     if key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
                     if let Some(clip) = get_clipboard_text() {
                         let cleaned = clip.replace("\r\n", " ").replace('\n', " ");
                         self.command_buffer.push_str(&cleaned);
                         self.command_suggestion_idx = 0;
                     }
                 }
+                KeyCode::Char(' ')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    let raw = self
+                        .command_buffer
+                        .trim_start()
+                        .trim_start_matches(':')
+                        .trim();
+                    let first_word_done = self.command_buffer.contains(char::is_whitespace);
+
+                    // Space is a literal separator when:
+                    // 1. already past the first word
+                    // 2. nothing typed yet (":" then Space)
+                    // 3. no explicit arrow selection, and the word is already an exact command name or alias (e.g. ":ns", ":theme", ":ctx")
+                    let word_is_complete = first_word_done
+                        || raw.is_empty()
+                        || (self.command_tab_target.is_none()
+                            && is_exact_name_or_alias(raw, &self.crds));
+
+                    if !word_is_complete {
+                        let query = self
+                            .command_tab_base
+                            .as_deref()
+                            .unwrap_or(&self.command_buffer);
+                        let suggestions = command_suggestions_full(
+                            query,
+                            &self.crds,
+                            &self.namespaces,
+                            self.namespace_discovery_error.as_deref(),
+                        );
+                        let matched_sugg = match &self.command_tab_target {
+                            Some(t) => suggestions.iter().find(|(s, _)| &s.target == t),
+                            None => suggestions.get(self.command_suggestion_idx),
+                        };
+                        // Only prefix matches (score >= 80) complete on Space; substring/description hits are for browsing.
+                        if let Some((sugg, score)) = matched_sugg {
+                            if *score >= 80 && !sugg.name.ends_with(" <namespace>") {
+                                let name = self.resolve_completion_command_name(sugg, query);
+                                self.command_buffer = format!("{} ", name);
+                                self.command_tab_base = None;
+                                self.command_tab_target = None;
+                                self.command_suggestion_idx = 0;
+                                return;
+                            }
+                        }
+                    }
+
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
+                    self.command_buffer.push(' ');
+                    self.command_suggestion_idx = 0;
+                }
                 KeyCode::Char(c)
                     if !key.modifiers.contains(KeyModifiers::CONTROL)
                         && !key.modifiers.contains(KeyModifiers::ALT) =>
                 {
+                    self.command_tab_base = None;
+                    self.command_tab_target = None;
                     self.command_buffer.push(c);
                     self.command_suggestion_idx = 0;
                 }
@@ -4282,10 +5463,66 @@ impl App {
             return;
         }
 
+        // Mux Right Pane Context Picker handling when right pane is focused (precedence over view handlers)
+        if let Some(mux) = &mut self.mux_state {
+            if mux.focused_pane == 1 && mux.picker.is_some() {
+                let picker = mux.picker.as_mut().unwrap();
+                match key.code {
+                    KeyCode::Up => {
+                        picker.selected_idx = picker.selected_idx.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Down => {
+                        let max_idx = picker.filtered_items().len().saturating_sub(1);
+                        picker.selected_idx = (picker.selected_idx + 1).min(max_idx);
+                        return;
+                    }
+                    KeyCode::Char('k') if picker.filter.is_empty() => {
+                        picker.selected_idx = picker.selected_idx.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Char('j') if picker.filter.is_empty() => {
+                        let max_idx = picker.filtered_items().len().saturating_sub(1);
+                        picker.selected_idx = (picker.selected_idx + 1).min(max_idx);
+                        return;
+                    }
+                    KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.switch_mux_focus();
+                        return;
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        picker.filter.push(c);
+                        picker.selected_idx = 0;
+                        return;
+                    }
+                    KeyCode::Backspace => {
+                        picker.filter.pop();
+                        picker.selected_idx = 0;
+                        return;
+                    }
+                    KeyCode::Esc => {
+                        self.mux_state = None;
+                        self.set_toast("MUX split cancelled".to_string(), Theme::status_ok());
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.activate_mux_right_context().await;
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+        }
+
         // 5. Settings View Dedicated Key Handling
         if matches!(self.active_view, ActiveView::Settings(_)) {
             if let ActiveView::Settings(s) = &self.active_view {
-                if !s.is_editing && key.code == KeyCode::Char(':') {
+                // A model id can hold a `:` (`llama3.2:3b`), so the picker
+                // keeps it as text too.
+                if !s.is_editing && s.picker.is_none() && key.code == KeyCode::Char(':') {
                     self.input_mode = InputMode::Command;
                     self.command_buffer.clear();
                     return;
@@ -4308,6 +5545,40 @@ impl App {
         }
 
         // 6. Normal Mode - k9s Global & View Keybindings
+
+        // Shift+D prompts to close the active mux split
+        if self.mux_state.is_some()
+            && !matches!(self.active_view, ActiveView::Assistant)
+            && key.code == KeyCode::Char('D')
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            self.modal = Some(Modal::Confirm {
+                title: "Close MUX Split".to_string(),
+                message: "Close split pane and return to single cluster view?".to_string(),
+                action_name: "close_mux".to_string(),
+                is_destructive: false,
+            });
+            return;
+        }
+
+        // Mux dynamic pane resize with Alt+Left / Alt+Right or Alt+h / Alt+l
+        if let Some(mux) = &mut self.mux_state {
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                match key.code {
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        mux.split_ratio = mux.split_ratio.saturating_sub(5).max(20);
+                        return;
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        mux.split_ratio = (mux.split_ratio + 5).min(80);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         match key.code {
             // Enter Command Mode
             KeyCode::Char(':')
@@ -5249,7 +6520,7 @@ impl App {
                             || key.modifiers.contains(KeyModifiers::NONE) =>
                     {
                         if let Some(item) = table.selected_item() {
-                            let yaml_str = serde_yaml::to_string(item).unwrap_or_default();
+                            let yaml_str = srelens_capability::yaml::to_string(item).unwrap_or_default();
                             tokio::spawn(async move {
                                 let _ = copy_to_clipboard(&yaml_str);
                             });
@@ -5371,11 +6642,21 @@ impl App {
                             if let Some(item) = table.selected_item() {
                                 let (obj_kind, obj_name) = parse_involved_object(item);
                                 if !obj_name.is_empty() {
-                                    self.open_resource_tree(obj_kind, obj_name, sel_ns.clone());
+                                    self.open_resource_tree(
+                                        obj_kind,
+                                        obj_name,
+                                        sel_ns.clone(),
+                                        None,
+                                    );
                                 }
                             }
                         } else if let Some(name) = sel_name.clone() {
-                            self.open_resource_tree(kind_str.clone(), name, sel_ns.clone());
+                            self.open_resource_tree(
+                                kind_str.clone(),
+                                name,
+                                sel_ns.clone(),
+                                crd_api_version.clone(),
+                            );
                         }
                     }
                     KeyCode::Enter => {
@@ -6544,7 +7825,44 @@ impl App {
                 }
             }
             ActiveView::Settings(settings) => {
-                if settings.is_editing {
+                if let Some(picker) = settings.picker.as_mut() {
+                    match key.code {
+                        KeyCode::Esc => settings.picker = None,
+                        KeyCode::Up => picker.move_up(),
+                        KeyCode::Down => picker.move_down(),
+                        KeyCode::Backspace => {
+                            picker.query.pop();
+                            picker.selected = 0;
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            picker.query.push(c);
+                            picker.selected = 0;
+                        }
+                        KeyCode::Enter => match settings.pick_model() {
+                            Err(e) => self.set_toast(e, Theme::status_error()),
+                            Ok(model) => {
+                                self.ai_settings = settings.settings.clone();
+                                match settings.save() {
+                                    Ok(_) => self.set_toast(
+                                        format!(
+                                            "✓ Model set to {} and saved",
+                                            model.as_deref().unwrap_or("Default")
+                                        ),
+                                        Theme::status_ok(),
+                                    ),
+                                    Err(e) => self.set_toast(
+                                        format!("Failed to save settings: {}", e),
+                                        Theme::status_error(),
+                                    ),
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                } else if settings.is_editing {
                     match key.code {
                         KeyCode::Esc => settings.cancel_editing(),
                         KeyCode::Enter => {
@@ -6595,13 +7913,42 @@ impl App {
                                 self.switch_view_to_kind(ResourceKind::Pods).await;
                             }
                         }
-                        KeyCode::Char('j') | KeyCode::Down => settings.select_next_provider(),
-                        KeyCode::Char('k') | KeyCode::Up => settings.select_prev_provider(),
+                        KeyCode::Char('j') | KeyCode::Down => settings.select_next_row(),
+                        KeyCode::Char('k') | KeyCode::Up => settings.select_prev_row(),
                         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                             settings.select_next_field()
                         }
                         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                             settings.select_prev_field()
+                        }
+                        // On an agent's row, Space makes it the Assistant's
+                        // agent from any of its fields; `e`/Enter does from the
+                        // Agent field, lists models from the Model field, and
+                        // edits Cursor's API Key like a provider's.
+                        KeyCode::Char(' ' | 'e') | KeyCode::Enter
+                            if settings.agents_focused
+                                && (key.code == KeyCode::Char(' ')
+                                    || settings.selected_field == SettingField::Agent) =>
+                        {
+                            let agent = settings.use_focused_agent();
+                            self.ai_settings = settings.settings.clone();
+                            match settings.save() {
+                                Ok(_) => self.set_toast(
+                                    format!("✓ Assistant agent set to {}", agent.label()),
+                                    Theme::status_ok(),
+                                ),
+                                Err(e) => self.set_toast(
+                                    format!("Failed to save settings: {}", e),
+                                    Theme::status_error(),
+                                ),
+                            }
+                        }
+                        KeyCode::Char('e') | KeyCode::Enter
+                            if settings.agents_focused
+                                && settings.selected_field == SettingField::Model =>
+                        {
+                            let target = settings.agent_picker_target();
+                            self.open_model_picker(target);
                         }
                         KeyCode::Char(' ') => {
                             settings.set_active_provider();
@@ -6614,6 +7961,12 @@ impl App {
                                 format!("✓ Active provider set to {}", prov_name),
                                 Theme::status_ok(),
                             );
+                        }
+                        KeyCode::Char('e') | KeyCode::Enter
+                            if settings.selected_field == SettingField::Model =>
+                        {
+                            let provider = settings.current_provider();
+                            self.open_model_picker(settings_view::PickerTarget::Provider(provider));
                         }
                         KeyCode::Char('e') | KeyCode::Enter => settings.start_editing(),
                         KeyCode::Char('s') => match settings.save() {
@@ -6846,20 +8199,31 @@ impl App {
                         Theme::status_ok(),
                     );
                 }
-                KeyCode::Enter => {
+                KeyCode::Char('t') => {
                     if let Some(node) = tree.selected_node() {
-                        let name = node.name.clone();
-                        let kind = node.kind.clone();
-                        let ns = node.namespace.clone();
-                        self.open_describe_view(name, kind, ns).await;
+                        if node.kind.eq_ignore_ascii_case("container") {
+                            self.set_toast(
+                                "Cannot re-root tree on a container (select a Kubernetes resource)"
+                                    .to_string(),
+                                Theme::status_warn(),
+                            );
+                        } else {
+                            let name = node.name.clone();
+                            let kind = node.kind.clone();
+                            let ns = node.namespace.clone();
+                            let api_ver = node.api_version.clone();
+                            self.open_resource_tree(kind, name, ns, api_ver);
+                        }
                     }
                 }
-                KeyCode::Char('d') => {
+                KeyCode::Enter | KeyCode::Char('d') => {
                     if let Some(node) = tree.selected_node() {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
-                        self.open_describe_view(name, kind, ns).await;
+                        let api_ver = node.api_version.clone();
+                        self.open_describe_view_in_group(name, kind, ns, api_ver)
+                            .await;
                     }
                 }
                 KeyCode::Char('y') => {
@@ -6867,7 +8231,8 @@ impl App {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
-                        self.open_yaml_view(name, kind, ns).await;
+                        let api_ver = node.api_version.clone();
+                        self.open_yaml_view_in_group(name, kind, ns, api_ver).await;
                     }
                 }
                 KeyCode::Char('l') => {
@@ -7090,6 +8455,7 @@ impl App {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
+                        let pin = crate::views::topology_view::pinned_api_version(node, &self.crds);
                         let is_workload = matches!(
                             kind.to_lowercase().as_str(),
                             "deployment" | "statefulset" | "daemonset" | "job" | "cronjob"
@@ -7109,7 +8475,7 @@ impl App {
                                 Theme::status_ok(),
                             );
                         } else if !kind.eq_ignore_ascii_case("External") {
-                            self.open_describe_view(
+                            self.open_describe_view_in_group(
                                 name,
                                 kind,
                                 if ns.is_empty() {
@@ -7117,6 +8483,7 @@ impl App {
                                 } else {
                                     Some(ns.clone())
                                 },
+                                pin,
                             )
                             .await;
                         }
@@ -7127,11 +8494,13 @@ impl App {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
+                        let pin = crate::views::topology_view::pinned_api_version(node, &self.crds);
                         if !kind.eq_ignore_ascii_case("External") {
-                            self.open_describe_view(
+                            self.open_describe_view_in_group(
                                 name,
                                 kind,
                                 if ns.is_empty() { None } else { Some(ns) },
+                                pin,
                             )
                             .await;
                         }
@@ -7142,11 +8511,13 @@ impl App {
                         let name = node.name.clone();
                         let kind = node.kind.clone();
                         let ns = node.namespace.clone();
+                        let pin = crate::views::topology_view::pinned_api_version(node, &self.crds);
                         if !kind.eq_ignore_ascii_case("External") {
-                            self.open_yaml_view(
+                            self.open_yaml_view_in_group(
                                 name,
                                 kind,
                                 if ns.is_empty() { None } else { Some(ns) },
+                                pin,
                             )
                             .await;
                         }
@@ -7174,6 +8545,34 @@ impl App {
                             );
                         }
                     }
+                }
+                _ => {}
+            },
+            ActiveView::Cost(cost) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    if let Some(prev) = self.nav_stack.pop() {
+                        self.active_view = prev;
+                    } else {
+                        self.switch_view_to_kind(ResourceKind::Overview).await;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => cost.scroll_down(),
+                KeyCode::Up | KeyCode::Char('k') => cost.scroll_up(),
+                KeyCode::Right | KeyCode::Char('l') => cost.scroll_right(8),
+                KeyCode::Left | KeyCode::Char('h') => cost.scroll_left(8),
+                KeyCode::PageDown => cost.page_down(10),
+                KeyCode::PageUp => cost.page_up(10),
+                KeyCode::Home | KeyCode::Char('g') => {
+                    cost.scroll_to_top();
+                    cost.hscroll = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') => cost.scroll_to_bottom(),
+                KeyCode::Char('r') => {
+                    self.reload_cost_view();
+                    self.set_toast("Refreshing cost & compute...".to_string(), Theme::status_dim());
+                }
+                KeyCode::Char('i') => {
+                    self.offer_kubecost_install_on_request();
                 }
                 _ => {}
             },
@@ -8145,6 +9544,28 @@ impl App {
         }
     }
 
+    /// Stop every Assistant turn, the open context's, the background ones'
+    /// and a split's parked pane's, and wait (a few seconds at most) until each has ended, its
+    /// agent process with it: on exit srectl then removes the Cursor chat
+    /// root, which a live agent may still be running in.
+    pub async fn stop_assistant_turns(&mut self) {
+        let parked = self.mux_state.as_mut().and_then(|mux| mux.inactive_pane.as_mut());
+        let turns: Vec<_> = std::iter::once(&mut self.assistant_state)
+            .chain(self.assistant_states.values_mut())
+            .chain(parked.map(|pane| &mut pane.assistant_state))
+            .filter_map(|ai| ai.task.take())
+            .collect();
+        for turn in &turns {
+            turn.abort();
+        }
+        // A turn's task is finished once its future, and so its agent guard
+        // (which ends the agent's process tree), has been dropped.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while turns.iter().any(|turn| !turn.is_finished()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     pub fn cancel_assistant_turn(&mut self) {
         let ai = &mut self.assistant_state;
         if ai.is_busy {
@@ -8157,15 +9578,15 @@ impl App {
     }
 
     pub fn submit_assistant_query(&mut self, clean_query: String, agent_query: String) {
+        let persona = self.ai_settings.persona.clone();
+        let read_only = crate::ai_personas::is_read_only(persona.as_deref())
+            .then(|| crate::ai_personas::scan_tools_for(persona.as_deref()));
         let ai = &mut self.assistant_state;
         ai.cancel_turn();
         ai.slash_suggestions.clear();
         ai.start_turn(clean_query);
-        let query = if let Some(lvl) = ai.caveman_level {
-            format!("{}\n\n{}", agent_query, lvl.prompt_instructions())
-        } else {
-            agent_query
-        };
+        let query =
+            crate::ai_personas::compose_turn_query(persona.as_deref(), ai.caveman_level, &agent_query);
         let provider = self.ai_settings.default_provider;
         let active_ctx = self.active_context.clone();
         let active_ns = self.active_namespace.clone();
@@ -8179,37 +9600,52 @@ impl App {
             }
         }
 
-        if provider == crate::ai_config::AiProvider::Cursor {
-            if let Some(cursor_bin) = crate::ai_config::find_cursor_binary() {
-                let event_tx = self.event_tx.clone();
-                let model = self.ai_settings.get_model(provider);
-                let api_key = self.ai_settings.get_api_key(provider);
-                let cache = self.client_cache.clone();
-                let timeout_seconds = self.ai_settings.get_timeout_seconds(provider);
-                let hub_kc_opt = argo_hub_kc.clone();
+        // One agent owns a conversation's resume id. Another one cannot pick
+        // it up, so changing agent starts the conversation over (the
+        // transcript on screen stays).
+        let agent = self.ai_settings.agent;
+        if ai.chat_agent.is_some_and(|owner| owner != agent) {
+            ai.reset_agent_chat();
+        }
+        ai.chat_agent = Some(agent);
 
+        if agent != AgentKind::Srelens {
+            if let Some(binary) = crate::ai_config::find_agent_in(agent, &self.agent_search) {
+                let turn = crate::agent::CliTurn {
+                    kind: agent,
+                    binary,
+                    // The agent's own model, not the provider's: `None` is Default (no flag).
+                    model: self.ai_settings.get_agent_model(agent),
+                    cursor_key: (agent == AgentKind::Cursor)
+                        .then(|| self.ai_settings.get_cursor_key())
+                        .flatten(),
+                    query,
+                    active_ctx,
+                    active_ns,
+                    argo_hub_context: argo_hub_ctx,
+                    cache: self.client_cache.clone(),
+                    kubeconfig_paths,
+                    event_tx: self.event_tx.clone(),
+                    timeout_seconds: self.ai_settings.get_agent_timeout_seconds(agent),
+                    conversation_id: ai.conversation_id.clone(),
+                    resume: ai.cli_resume_id.clone(),
+                    chat_root: crate::agent::process_cursor_chats_root(),
+                    read_only,
+                };
+                let hub_kc_opt = argo_hub_kc.clone();
                 let handle = tokio::spawn(async move {
                     if let Some(ref hub_kc) = hub_kc_opt {
-                        cache.ensure_paths(vec![hub_kc.clone()]).await;
+                        turn.cache.ensure_paths(vec![hub_kc.clone()]).await;
                     }
-                    crate::agent::run_boxed_cursor_turn(
-                        cursor_bin,
-                        model,
-                        api_key,
-                        query,
-                        active_ctx,
-                        active_ns,
-                        argo_hub_ctx,
-                        cache,
-                        kubeconfig_paths,
-                        event_tx,
-                        timeout_seconds,
-                    )
-                    .await;
+                    crate::agent::run_cli_agent_turn(turn).await;
                 });
                 ai.task = Some(handle.abort_handle());
             } else {
-                ai.add_assistant_message("cursor-agent CLI was not found on PATH. Install from https://docs.cursor.com/en/cli/overview or ensure ~/.local/bin is in your PATH.".to_string());
+                ai.add_assistant_message(format!(
+                    "{} CLI was not found on PATH. Install it from {} or add its install folder to your PATH.",
+                    agent.label(),
+                    crate::ai_config::agent_install_url(agent)
+                ));
             }
         } else if let Some(config) = self.ai_settings.resolve_provider_config(provider) {
             let event_tx = self.event_tx.clone();
@@ -8217,12 +9653,26 @@ impl App {
             let history = ai.native_history.clone();
             let timeout_seconds = self.ai_settings.get_timeout_seconds(provider);
             let hub_kc_opt = argo_hub_kc.clone();
+            // Writes and Secret reads ask the user on screen; the count tells
+            // the turn's watchdog it is waiting on them, not stalled.
+            let consent = crate::consent::TuiConsent::new(event_tx.clone(), "srelens", &active_ctx);
+            let waiting = consent.waiting();
+            let policy: std::sync::Arc<dyn srelens_mcp::policy::ConfirmPolicy> = match read_only {
+                Some(scan_tools) => {
+                    std::sync::Arc::new(crate::consent::ReadOnly::new(consent).allowing(scan_tools))
+                }
+                None => std::sync::Arc::new(consent),
+            };
 
             let handle = tokio::spawn(async move {
                 if let Some(ref hub_kc) = hub_kc_opt {
                     cache.ensure_paths(vec![hub_kc.clone()]).await;
                 }
-                let server = crate::agent::build_mcp_server(cache, kubeconfig_paths);
+                let server = crate::agent::build_mcp_server(
+                    cache,
+                    kubeconfig_paths,
+                    policy,
+                );
                 let invoker = std::sync::Arc::new(crate::agent::McpToolInvoker::new(server));
                 crate::agent::run_native_agent_turn(
                     config,
@@ -8234,6 +9684,7 @@ impl App {
                     argo_hub_ctx,
                     event_tx,
                     timeout_seconds,
+                    waiting,
                 )
                 .await;
             });
@@ -8267,8 +9718,78 @@ impl App {
         );
     }
 
+    /// Keep the offset inside the history so Down at the end does not wind up an
+    /// invisible counter that Up then has to unwind.
+    fn settle_notifications_scroll(&mut self) {
+        let max = self.notifications.len().saturating_sub(self.notifications_rows);
+        self.notifications_scroll = self.notifications_scroll.min(max);
+        self.notifications_seen_upto = self.notifications.raised();
+    }
+
+    /// One step of the mouse wheel over the notification history while it is
+    /// open, and over the active view otherwise.
+    pub fn handle_wheel(&mut self, up: bool) {
+        // Scrolling moves content under a screen-anchored drag selection; drop
+        // the stale highlight.
+        self.screen_selection = None;
+        if self.show_notifications {
+            self.notifications_scroll = if up {
+                self.notifications_scroll.saturating_sub(3)
+            } else {
+                self.notifications_scroll.saturating_add(3)
+            };
+            self.settle_notifications_scroll();
+            return;
+        }
+        macro_rules! scroll {
+            ($view:expr) => {
+                if up {
+                    $view.scroll_up(3)
+                } else {
+                    $view.scroll_down(3)
+                }
+            };
+        }
+        match &mut self.active_view {
+            ActiveView::Assistant => scroll!(self.assistant_state),
+            ActiveView::Logs(logs) => scroll!(logs),
+            ActiveView::Describe(desc) => scroll!(desc),
+            ActiveView::Yaml(yaml) => scroll!(yaml),
+            ActiveView::Table(table) if up => table.select_prev(),
+            ActiveView::Table(table) => table.select_next(),
+            ActiveView::Helm(helm) if up => helm.select_prev(),
+            ActiveView::Helm(helm) => helm.select_next(),
+            ActiveView::HelmDetail(detail)
+                if detail.active_tab == crate::views::HelmDetailTab::Revisions =>
+            {
+                if up {
+                    detail.select_prev_revision()
+                } else {
+                    detail.select_next_revision()
+                }
+            }
+            ActiveView::HelmDetail(detail) => scroll!(detail),
+            ActiveView::Cost(cost) if up => cost.page_up(3),
+            ActiveView::Cost(cost) => cost.page_down(3),
+            _ => {}
+        }
+    }
+
     pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
+
+        // Nothing under an agent's approval prompt runs while it is up. The
+        // wheel still scrolls (the event loop handles it before this).
+        if !self.consents.is_empty() {
+            return;
+        }
+
+        // Nor under the notification history or the help, which take every key
+        // too. Their text can still be dragged over to copy it.
+        if self.show_notifications || self.show_help {
+            self.drag_to_copy(mouse);
+            return;
+        }
 
         // 0. Check if clicking on Close Port Forward button in status bar
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -8287,6 +9808,96 @@ impl App {
                 self.close_selected_port_forward().await;
                 return;
             }
+        }
+
+        // Mux split-pane focus, item click, and divider drag
+        let mut mux_action = None;
+        if self.modal.is_none() {
+            if let Some(mux) = &mut self.mux_state {
+                let (left_rect, right_rect) = mux.pane_rects;
+                let total_w = left_rect.width + right_rect.width;
+
+                if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+                    mux.is_dragging_divider = false;
+                }
+
+                if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
+                    if mux.is_dragging_divider
+                        && total_w > 0
+                        && mouse.row >= left_rect.y
+                        && mouse.row < left_rect.y + left_rect.height
+                    {
+                        let col_offset = mouse.column.saturating_sub(left_rect.x);
+                        let new_ratio = ((col_offset as u32 * 100) / total_w as u32) as u16;
+                        mux.split_ratio = new_ratio.clamp(20, 80);
+                        return;
+                    }
+                }
+
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    let divider_col = left_rect.x + left_rect.width;
+                    if total_w > 0
+                        && mouse.row >= left_rect.y
+                        && mouse.row < left_rect.y + left_rect.height
+                        && (mouse.column as i32 - divider_col as i32).abs() <= 1
+                    {
+                        mux.is_dragging_divider = true;
+                    } else {
+                        mux.is_dragging_divider = false;
+                    }
+
+                    let in_left = mouse.column >= left_rect.x
+                        && mouse.column < left_rect.x + left_rect.width
+                        && mouse.row >= left_rect.y
+                        && mouse.row < left_rect.y + left_rect.height;
+                    let in_right = mouse.column >= right_rect.x
+                        && mouse.column < right_rect.x + right_rect.width
+                        && mouse.row >= right_rect.y
+                        && mouse.row < right_rect.y + right_rect.height;
+
+                    if in_left && mux.focused_pane != 0 {
+                        mux_action = Some("switch");
+                    } else if in_right && mux.focused_pane != 1 {
+                        mux_action = Some("switch");
+                    } else if in_right && mux.focused_pane == 1 && mux.picker.is_some() {
+                        let list_y = right_rect.y.saturating_add(4);
+                        let list_h = right_rect.height.saturating_sub(5);
+                        if mouse.row >= list_y && mouse.row < list_y + list_h {
+                            let click_row = (mouse.row - list_y) as usize;
+                            let item_offset = click_row / 2;
+                            let picker = mux.picker.as_mut().unwrap();
+                            let filtered_len = picker.filtered_items().len();
+                            let visible_items = (list_h as usize / 2).max(1);
+                            let sel = picker.selected_idx.min(filtered_len.saturating_sub(1));
+                            let start_idx = if sel >= visible_items {
+                                sel + 1 - visible_items
+                            } else {
+                                0
+                            };
+                            let clicked_idx = start_idx + item_offset;
+                            if clicked_idx < filtered_len {
+                                if picker.selected_idx == clicked_idx {
+                                    mux_action = Some("activate");
+                                } else {
+                                    picker.selected_idx = clicked_idx;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match mux_action {
+            Some("switch") => {
+                self.switch_mux_focus();
+                return;
+            }
+            Some("activate") => {
+                self.activate_mux_right_context().await;
+                return;
+            }
+            _ => {}
         }
 
         // 1. Check if clicking on header context chips
@@ -8344,44 +9955,62 @@ impl App {
             }
         }
 
-        if let ActiveView::Assistant = &self.active_view {
+        if matches!(self.active_view, ActiveView::Assistant) {
             let vp = self.assistant_state.last_viewport_rect.get();
-            if mouse.column >= vp.x
+            let is_inside_vp = mouse.column >= vp.x
                 && mouse.column < vp.x + vp.width
                 && mouse.row >= vp.y
-                && mouse.row < vp.y + vp.height
-            {
-                let screen_row = mouse.row.saturating_sub(vp.y) as usize;
-                let screen_col = mouse.column.saturating_sub(vp.x + 1) as usize;
-                let line_idx = self.assistant_state.effective_scroll() + screen_row;
+                && mouse.row < vp.y + vp.height;
 
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                    if self
-                        .assistant_state
-                        .tool_chip_lines
-                        .borrow()
-                        .contains(&line_idx)
-                    {
-                        self.assistant_state.toggle_tools_expansion();
-                        return;
-                    }
+            // Handle scroll wheel within assistant viewport
+            if is_inside_vp {
+                if mouse.kind == MouseEventKind::ScrollUp {
+                    self.assistant_state.scroll_up(3);
+                    return;
+                } else if mouse.kind == MouseEventKind::ScrollDown {
+                    self.assistant_state.scroll_down(3);
+                    return;
                 }
+            }
 
+            // Implicit release if mouse moved without buttons pressed while selecting:
+            // finalize at the last recorded selection endpoint rather than overwriting with hover coordinates.
+            if mouse.kind == MouseEventKind::Moved && self.assistant_state.is_selecting {
+                if let Some(text) = self.assistant_state.finish_implicit_release() {
+                    self.copy_selection_and_toast(text);
+                }
+                return;
+            }
+
+            if self.assistant_state.is_selecting {
                 match mouse.kind {
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        self.assistant_state.start_selection(line_idx, screen_col);
-                    }
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        self.assistant_state.update_selection(line_idx, screen_col);
+                        self.assistant_state.mouse_drag(mouse.row, mouse.column);
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        self.assistant_state.finish_selection(line_idx, screen_col);
+                        if let Some(text) = self.assistant_state.mouse_up(mouse.row, mouse.column) {
+                            self.copy_selection_and_toast(text);
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        self.assistant_state.clear_selection();
+                        if is_inside_vp {
+                            self.assistant_state.mouse_down(mouse.row, mouse.column);
+                        }
                     }
                     _ => {}
+                }
+            } else if is_inside_vp {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    self.assistant_state.mouse_down(mouse.row, mouse.column);
                 }
             } else if matches!(mouse.kind, MouseEventKind::Down(_)) {
                 self.assistant_state.clear_selection();
             }
+        } else if self.assistant_state.is_selecting {
+            // Mouse event arrived in another view while Assistant selection was pending:
+            // cancel active drag-scroll and selection to prevent background drift.
+            self.assistant_state.clear_selection();
         }
 
         if let ActiveView::Yaml(yaml) = &mut self.active_view {
@@ -8403,13 +10032,7 @@ impl App {
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         if let Some(selected) = yaml.finish_selection(line_idx) {
-                            tokio::spawn(async move {
-                                let _ = copy_to_clipboard(&selected);
-                            });
-                            self.set_toast(
-                                "✓ Copied selection to clipboard".to_string(),
-                                Theme::status_ok(),
-                            );
+                            self.copy_selection_and_toast(selected);
                         }
                     }
                     MouseEventKind::ScrollDown => {
@@ -8603,44 +10226,50 @@ impl App {
             self.active_view,
             ActiveView::Assistant | ActiveView::Yaml(_)
         ) {
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    self.screen_selection =
-                        Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
-                    self.screen_selecting = true;
-                    self.screen_selection_text.borrow_mut().clear();
-                }
-                MouseEventKind::Drag(MouseButton::Left) => {
-                    if self.screen_selecting {
-                        if let Some(sel) = &mut self.screen_selection {
-                            sel.1 = (mouse.column, mouse.row);
-                        }
-                    }
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    if self.screen_selecting {
-                        self.screen_selecting = false;
-                        match self.screen_selection {
-                            Some((anchor, cursor)) if anchor != cursor => {
-                                let text = self.screen_selection_text.borrow().clone();
-                                if text.trim().is_empty() {
-                                    self.screen_selection = None;
-                                } else {
-                                    tokio::spawn(async move {
-                                        let _ = copy_to_clipboard(&text);
-                                    });
-                                    self.set_toast(
-                                        "✓ Copied selection to clipboard".to_string(),
-                                        Theme::status_ok(),
-                                    );
-                                }
-                            }
-                            _ => self.screen_selection = None,
-                        }
-                    }
-                }
-                _ => {}
+            self.drag_to_copy(mouse);
+        }
+    }
+
+    /// Select what is on screen with a left drag, and copy it on release.
+    fn drag_to_copy(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.screen_selection =
+                    Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
+                self.screen_selecting = true;
+                self.screen_selection_text.borrow_mut().clear();
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.screen_selecting {
+                    if let Some(sel) = &mut self.screen_selection {
+                        sel.1 = (mouse.column, mouse.row);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.screen_selecting {
+                    self.screen_selecting = false;
+                    match self.screen_selection {
+                        Some((anchor, cursor)) if anchor != cursor => {
+                            let text = self.screen_selection_text.borrow().clone();
+                            if text.trim().is_empty() {
+                                self.screen_selection = None;
+                            } else {
+                                tokio::spawn(async move {
+                                    let _ = copy_to_clipboard(&text);
+                                });
+                                self.set_toast(
+                                    "✓ Copied selection to clipboard".to_string(),
+                                    Theme::status_ok(),
+                                );
+                            }
+                        }
+                        _ => self.screen_selection = None,
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -8739,9 +10368,16 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: String) {
+        // Nothing under an agent's approval prompt takes input while it is up.
+        if !self.consents.is_empty() {
+            return;
+        }
         if self.input_mode == InputMode::Command {
+            self.command_tab_base = None;
+            self.command_tab_target = None;
             let cleaned = text.replace("\r\n", " ").replace('\n', " ");
             self.command_buffer.push_str(&cleaned);
+            self.command_suggestion_idx = 0;
             return;
         }
         if self.input_mode == InputMode::Filter {
@@ -8749,6 +10385,15 @@ impl App {
             self.filter_buffer.push_str(&cleaned);
             self.apply_current_filter();
             return;
+        }
+        if let Some(mux) = &mut self.mux_state {
+            if mux.focused_pane == 1 && mux.picker.is_some() {
+                let picker = mux.picker.as_mut().unwrap();
+                let cleaned = text.replace(['\r', '\n'], "");
+                picker.filter.push_str(&cleaned);
+                picker.selected_idx = 0;
+                return;
+            }
         }
         if let ActiveView::Assistant = &mut self.active_view {
             // The Assistant input is multi-line: keep a pasted log's lines,
@@ -8758,6 +10403,11 @@ impl App {
             return;
         }
         if let ActiveView::Settings(ref mut settings) = self.active_view {
+            if let Some(picker) = settings.picker.as_mut() {
+                picker.query.push_str(&text.replace(['\r', '\n'], ""));
+                picker.selected = 0;
+                return;
+            }
             if settings.is_editing {
                 let cleaned = text.replace("\r\n", "").replace('\n', "");
                 settings.edit_buffer.push_str(&cleaned);
@@ -8869,7 +10519,7 @@ impl App {
                             Some(self.active_namespace.clone())
                         }
                     });
-                    self.open_resource_tree(kind, name, ns);
+                    self.open_resource_tree(kind, name, ns, None);
                     return;
                 }
             }
@@ -8970,22 +10620,19 @@ impl App {
             (trimmed, None)
         };
 
-        let resolved = resolve_command_with_crds(cmd_base, &self.crds).or_else(|| {
-            let suggestions = command_suggestions_with_crds(cmd_base, &self.crds);
-            if let Some((top, score)) = suggestions.first() {
-                if *score >= 80 {
-                    return Some(top.target.clone());
+        let resolved = resolve_command_with_crds(trimmed, &self.crds).or_else(|| {
+            resolve_command_with_crds(cmd_base, &self.crds).or_else(|| {
+                let suggestions = command_suggestions_with_crds(cmd_base, &self.crds);
+                if let Some((top, score)) = suggestions.first() {
+                    if *score >= 80 {
+                        return Some(top.target.clone());
+                    }
                 }
-            }
-            None
+                None
+            })
         });
 
         if let Some(target) = resolved {
-            if let Some(arg) = arg_opt {
-                if !arg.is_empty() {
-                    self.active_namespace = arg.to_string();
-                }
-            }
             self.execute_command_target(target).await;
             if let Some(arg) = arg_opt {
                 if !arg.is_empty() {
@@ -9009,6 +10656,35 @@ impl App {
         }
     }
 
+    /// Set the Assistant's persona from what the user typed: an id, a name, or
+    /// `off`. Saved with the AI settings; announced either way.
+    pub fn set_persona(&mut self, key: &str) {
+        if crate::ai_personas::is_off_word(key) {
+            self.ai_settings.persona = None;
+            let _ = self.ai_settings.save();
+            self.set_toast("Assistant persona off".to_string(), Theme::status_ok());
+            return;
+        }
+        match crate::ai_personas::find(key) {
+            Some(p) => {
+                self.ai_settings.persona = Some(p.id.to_string());
+                let _ = self.ai_settings.save();
+                let note = if p.read_only { " (read-only)" } else { "" };
+                self.set_toast(
+                    format!("Assistant persona: {}{}", p.name, note),
+                    Theme::status_ok(),
+                );
+            }
+            None => {
+                let ids: Vec<&str> = crate::ai_personas::all().iter().map(|p| p.id).collect();
+                self.set_toast(
+                    format!("Unknown persona '{}'. Choose: {}, or off.", key, ids.join(", ")),
+                    Theme::status_warn(),
+                );
+            }
+        }
+    }
+
     pub fn open_context_picker(&mut self) {
         let items: Vec<crate::ui::dialogs::ContextPickerItem> = self
             .contexts
@@ -9029,6 +10705,245 @@ impl App {
             selected_idx: 0,
             filter: String::new(),
         });
+    }
+
+    pub fn open_mux_split(&mut self) {
+        if self.mux_state.is_some() {
+            self.set_toast("Already in mux split mode".to_string(), Theme::status_ok());
+            return;
+        }
+
+        let items: Vec<crate::ui::dialogs::ContextPickerItem> = self
+            .contexts
+            .iter()
+            .filter(|c| c.name != self.active_context)
+            .map(|c| crate::ui::dialogs::ContextPickerItem {
+                name: c.name.clone(),
+                cluster: c.cluster.clone(),
+                server: c.server.clone(),
+                namespace: c.namespace.clone(),
+                is_local: c.is_local,
+                provider: c.provider.clone(),
+                source_file: c.source_file.clone(),
+            })
+            .collect();
+
+        if items.is_empty() {
+            self.set_toast(
+                "MUX split requires at least two contexts in kubeconfig".to_string(),
+                Theme::status_error(),
+            );
+            return;
+        }
+
+        self.mux_state = Some(crate::mux::MuxState {
+            focused_pane: 1, // Start focused on right pane context picker
+            split_ratio: 50,
+            is_dragging_divider: false,
+            pane_rects: (
+                ratatui::layout::Rect::default(),
+                ratatui::layout::Rect::default(),
+            ),
+            picker: Some(crate::mux::ContextPickerState {
+                contexts: items,
+                selected_idx: 0,
+                filter: String::new(),
+            }),
+            inactive_pane: None,
+            parked_metrics_tick_counter: 0,
+            parked_helm_tick_counter: 0,
+        });
+
+        self.set_toast(
+            "MUX split: select a context for the right pane (Ctrl+b to switch, Shift+D to close)"
+                .to_string(),
+            Theme::status_ok(),
+        );
+    }
+
+    pub async fn activate_mux_right_context(&mut self) {
+        let (selected_ctx, target_ns) = if let Some(mux) = &self.mux_state {
+            if let Some(picker) = &mux.picker {
+                let filtered = picker.filtered_items();
+                if let Some(chosen) = filtered.get(picker.selected_idx) {
+                    (Some(chosen.name.clone()), chosen.namespace.clone())
+                } else {
+                    (None, String::new())
+                }
+            } else {
+                (None, String::new())
+            }
+        } else {
+            (None, String::new())
+        };
+
+        let Some(new_context) = selected_ctx else {
+            return;
+        };
+
+        if new_context == self.active_context {
+            self.set_toast(
+                format!("Cluster '{}' is already active in left pane", new_context),
+                Theme::status_error(),
+            );
+            return;
+        }
+
+        // 1. Snapshot the left pane from App into ClusterPaneState
+        let left_pane = crate::mux::ClusterPaneState::extract_from_app(self);
+
+        // Inherit the left pane's resource view kind if applicable (e.g. Pods, Deployments)
+        let target_kind = match &left_pane.active_view {
+            ActiveView::Table(t) => t.kind.clone(),
+            _ => ResourceKind::Pods,
+        };
+
+        // 2. Park left pane in mux.inactive_pane, clear picker, keep focus on right (pane 1)
+        if let Some(mux) = &mut self.mux_state {
+            mux.picker = None;
+            mux.inactive_pane = Some(left_pane);
+            mux.focused_pane = 1;
+        }
+
+        // 3. Initialize the right cluster in App
+        self.active_context = new_context.clone();
+        if let Some(ctx) = self.contexts.iter().find(|c| c.name == new_context) {
+            self.cluster_name = ctx.cluster.clone();
+            self.server_url = ctx.server.clone();
+            self.active_namespace = if !target_ns.is_empty() {
+                target_ns
+            } else {
+                ctx.namespace.clone()
+            };
+        } else {
+            self.active_namespace = target_ns;
+        }
+
+        self.cluster_version = "Connecting...".to_string();
+        self.is_connected = false;
+        self.connection_attempt_start = Instant::now();
+        self.cluster_unreachable = false;
+        self.active_view = ActiveView::Table(ResourceTableState::new(target_kind));
+        self.nav_stack.clear();
+        self.filter_buffer.clear();
+        self.current_watch_channel = None;
+        self.active_watch_channels.clear();
+        self.active_watch_pool.clear();
+        self.namespaces.clear();
+        self.namespace_discovery_error = None;
+        self.cluster_overview_data = None;
+        // Bring back the conversation this cluster already had, as
+        // `switch_context_internal` does (#1079).
+        self.assistant_state = self
+            .assistant_states
+            .remove(&new_context)
+            .unwrap_or_else(|| {
+                crate::views::assistant_view::AssistantViewState::for_context(&new_context)
+            });
+        self.assistant_state.caveman_level = self.ai_settings.get_caveman_level();
+        self.input_mode = crate::ui::statusbar::InputMode::Normal;
+        self.command_buffer.clear();
+        self.command_suggestion_idx = 0;
+        self.command_tab_base = None;
+        self.command_tab_target = None;
+        self.active_log_channel = None;
+        self.node_metrics_history.clear();
+        self.pod_metrics_history.clear();
+
+        self.set_toast(
+            format!(
+                "Right pane connected to '{}' (Click or Ctrl+b to switch focus)",
+                new_context
+            ),
+            Theme::status_ok(),
+        );
+
+        self.refresh_cluster_info();
+        self.refresh_cluster_overview();
+        self.crds = crate::commands::load_cached_crds(&self.active_context);
+        self.refresh_crds();
+        self.refresh_namespaces();
+        self.restart_active_watch().await;
+    }
+
+    pub fn switch_mux_focus(&mut self) {
+        if self.modal.is_some() {
+            return;
+        }
+
+        self.input_mode = crate::ui::statusbar::InputMode::Normal;
+        self.command_buffer.clear();
+        self.command_suggestion_idx = 0;
+        self.command_tab_base = None;
+        self.command_tab_target = None;
+        // The button's release will reach the other pane, so end a drag in
+        // this one's chat here, or its tick keeps scrolling it (#1087).
+        if self.assistant_state.is_selecting {
+            self.assistant_state.clear_selection();
+        }
+
+        let mut mux = match self.mux_state.take() {
+            Some(m) => m,
+            None => return,
+        };
+
+        if mux.picker.is_some() {
+            mux.focused_pane = 1 - mux.focused_pane;
+            self.mux_state = Some(mux);
+            return;
+        }
+
+        if let Some(mut inactive) = mux.inactive_pane.take() {
+            inactive.swap_with_app(self);
+            mux.focused_pane = 1 - mux.focused_pane;
+            let pane_idx = mux.focused_pane + 1;
+            let ctx = self.active_context.clone();
+            mux.inactive_pane = Some(inactive);
+            self.mux_state = Some(mux);
+            self.set_toast(
+                format!("Focused pane {}: '{}'", pane_idx, ctx),
+                Theme::status_ok(),
+            );
+        } else {
+            self.mux_state = Some(mux);
+        }
+    }
+
+    pub fn close_mux_split(&mut self) {
+        if let Some(mux) = self.mux_state.take() {
+            if let Some(inactive) = mux.inactive_pane {
+                let closed_idx = mux.focused_pane + 1;
+                let closed_ctx = self.active_context.clone();
+
+                // 1. Stop active/focused pane's watch channels and log stream
+                for ch in &self.active_watch_channels {
+                    self.watch_manager.stop(ch);
+                }
+                if let Some(log_ch) = &self.active_log_channel {
+                    self.logs_manager.stop(log_ch);
+                }
+                self.assistant_state.cancel_turn();
+                // Keep the closed cluster's conversation for its next visit,
+                // as a context switch does: `:mux` took it out of
+                // `assistant_states` when the pane opened (#1079).
+                let closed_state = std::mem::replace(
+                    &mut self.assistant_state,
+                    crate::views::assistant_view::AssistantViewState::new(),
+                );
+                self.assistant_states
+                    .insert(closed_ctx.clone(), closed_state);
+
+                // 2. Promote the parked/inactive pane into self as the surviving view
+                inactive.apply_to_app(self);
+
+                self.set_toast(
+                    format!("Closed pane {}: '{}'", closed_idx, closed_ctx),
+                    Theme::status_ok(),
+                );
+            } else {
+                self.set_toast("Cancelled MUX split".to_string(), Theme::status_ok());
+            }
+        }
     }
 
     pub fn open_add_cluster_modal(&mut self) {
@@ -9262,6 +11177,7 @@ impl App {
                 is_current: rc.is_current,
                 is_local: false,
                 provider: None,
+                distribution: None,
                 source_file: rc.source.to_string_lossy().into_owned(),
                 auth_kind: rc.auth_kind.clone(),
             })
@@ -9296,15 +11212,55 @@ impl App {
 
     pub async fn execute_view_target(&mut self, target: CommandTarget) {
         match target {
+            CommandTarget::SwitchNamespace(new_ns) => {
+                self.switch_namespace(new_ns).await;
+                if matches!(self.active_view, ActiveView::Table(ref t) if t.kind == ResourceKind::Namespaces)
+                {
+                    self.switch_view_to_kind(ResourceKind::Pods).await;
+                }
+            }
+            CommandTarget::ResourceInNamespace(kind, target_ns) => {
+                let display_ns = if target_ns.is_empty() {
+                    "all".to_string()
+                } else {
+                    target_ns.clone()
+                };
+                self.set_namespace_raw(target_ns);
+                self.switch_view_to_kind(kind.clone()).await;
+                self.set_toast(
+                    format!("Switched to {} in [{}]", kind.display_name(), display_ns),
+                    Theme::status_ok(),
+                );
+            }
+            CommandTarget::CustomResourceInNamespace(crd, target_ns) => {
+                let display_ns = if target_ns.is_empty() {
+                    "all".to_string()
+                } else {
+                    target_ns.clone()
+                };
+                let crd_kind = crd.kind.clone();
+                self.set_namespace_raw(target_ns);
+                self.switch_view_to_crd(crd).await;
+                self.set_toast(
+                    format!("Switched to {} in [{}]", crd_kind, display_ns),
+                    Theme::status_ok(),
+                );
+            }
             CommandTarget::Resource(kind) => self.switch_view_to_kind(kind).await,
             CommandTarget::CustomResource(crd) => self.switch_view_to_crd(crd).await,
             CommandTarget::Contexts => {
                 self.open_context_picker();
             }
+            CommandTarget::Mux => {
+                self.open_mux_split();
+            }
             CommandTarget::AddCluster => {
                 self.open_add_cluster_modal();
             }
             CommandTarget::Namespaces => {
+                if self.namespaces.is_empty() {
+                    self.refresh_namespaces();
+                }
                 let initial_idx = self
                     .namespaces
                     .iter()
@@ -9322,6 +11278,23 @@ impl App {
             }
             CommandTarget::Quit => {
                 self.is_running = false;
+            }
+            CommandTarget::Notifications => {
+                // Opening is not reading: entries are marked read as they are
+                // drawn, so alerts below the fold stay unread until scrolled to.
+                self.show_notifications = true;
+                self.notifications_scroll = 0;
+                self.notifications_seen_upto = self.notifications.raised();
+            }
+            CommandTarget::Persona => {
+                let active = crate::ai_personas::row_of(self.ai_settings.persona.as_deref());
+                self.modal = Some(Modal::PersonaPicker {
+                    selected_idx: active,
+                    active_idx: active,
+                });
+            }
+            CommandTarget::SetPersona(key) => {
+                self.set_persona(&key);
             }
             CommandTarget::ThemePicker => {
                 let current_idx = Theme::active_index();
@@ -9548,13 +11521,18 @@ impl App {
         };
 
         tokio::spawn(async move {
+            // The reply names the cluster and namespace it was read from, so
+            // a list that lands after `:mux` moved focus reaches its own pane.
+            let reply = |result| AppEvent::CrdInstancesResult {
+                context: ctx.clone(),
+                namespace: ns.clone(),
+                crd: crd_identifier.clone(),
+                result,
+            };
             let client = match cache.get(&ctx).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = event_tx.send(AppEvent::ActionResult {
-                        title: format!("crd_instances_failed:{}", crd_identifier),
-                        result: Err(e.to_string()),
-                    });
+                    let _ = event_tx.send(reply(Err(e.to_string())));
                     return;
                 }
             };
@@ -9587,16 +11565,11 @@ impl App {
                         .map(|item| crd_row_value(item, &ar.api_version, &crd.kind))
                         .collect();
 
-                    let _ = event_tx.send(AppEvent::ActionResult {
-                        title: format!("crd_instances:{}", crd_identifier),
-                        result: Ok(serde_json::to_string(&items).unwrap_or_default()),
-                    });
+                    let _ =
+                        event_tx.send(reply(Ok(serde_json::to_string(&items).unwrap_or_default())));
                 }
                 Err(e) => {
-                    let _ = event_tx.send(AppEvent::ActionResult {
-                        title: format!("crd_instances_failed:{}", crd_identifier),
-                        result: Err(e.to_string()),
-                    });
+                    let _ = event_tx.send(reply(Err(e.to_string())));
                 }
             }
         });
@@ -9673,7 +11646,10 @@ impl App {
             }
             ResourceKind::Toolbox => ActiveView::Toolbox(ToolboxViewState::new()),
             ResourceKind::Assistant => ActiveView::Assistant,
-            ResourceKind::Settings => ActiveView::Settings(SettingsViewState::new()),
+            ResourceKind::Settings => ActiveView::Settings(SettingsViewState::with_settings(
+                self.ai_settings.clone(),
+                &self.agent_search,
+            )),
             ResourceKind::TuiConfig => {
                 let mut cfg = TuiConfigViewState::new();
                 cfg.available_contexts = self.contexts.iter().map(|c| c.name.clone()).collect();
@@ -9710,6 +11686,15 @@ impl App {
                 });
 
                 ActiveView::Topology(topo_state)
+            }
+            ResourceKind::Cost => {
+                let mut state = cost_view::CostViewState::new(&self.active_context);
+                state.request = self.spawn_cost_fetch(self.active_context.clone());
+                if let Some((install, since)) = self.kubecost_installs.get(&self.active_context) {
+                    state.install = install.clone();
+                    state.install_since = *since;
+                }
+                ActiveView::Cost(state)
             }
             ResourceKind::GpuInfo => {
                 let gpu_state = gpu_view::GpuViewState::new();
@@ -10013,6 +11998,7 @@ impl App {
                 Some(logs_state.timestamps),
                 None,
                 Some(200),
+                None,
             )
             .await;
 
@@ -10076,6 +12062,7 @@ impl App {
                 Some(logs_state.timestamps),
                 None,
                 Some(200),
+                None,
             )
             .await;
 
@@ -10092,7 +12079,10 @@ impl App {
         let mut matching_pods = Vec::new();
 
         // 1. Check in-memory resource_cache
-        for ((_, ns, kind), items) in &self.resource_cache {
+        for ((ctx, ns, kind), items) in &self.resource_cache {
+            if ctx != &self.active_context {
+                continue;
+            }
             if kind.eq_ignore_ascii_case("pods") && (ns == namespace || ns.is_empty()) {
                 for item in items {
                     let pod_name = item
@@ -10179,9 +12169,16 @@ impl App {
         matching_pods
     }
 
-    fn find_cached_node_allocatable(&self, node_name: &str) -> (i64, i64) {
-        for ((_, _, kind), items) in &self.resource_cache {
-            if kind.eq_ignore_ascii_case("nodes") {
+    fn find_cached_node_allocatable_for(
+        resource_cache: &std::collections::HashMap<
+            (String, String, String),
+            Vec<serde_json::Value>,
+        >,
+        target_ctx: &str,
+        node_name: &str,
+    ) -> (i64, i64) {
+        for ((ctx, _, kind), items) in resource_cache {
+            if ctx == target_ctx && kind.eq_ignore_ascii_case("nodes") {
                 for item in items {
                     let name = item
                         .get("name")
@@ -10215,15 +12212,39 @@ impl App {
         (0, 0)
     }
 
-    pub fn build_top_rows(
-        &self,
+    fn find_cached_node_allocatable(&self, node_name: &str) -> (i64, i64) {
+        Self::find_cached_node_allocatable_for(
+            &self.resource_cache,
+            &self.active_context,
+            node_name,
+        )
+    }
+
+    pub fn build_top_rows_for(
+        resource_cache: &std::collections::HashMap<
+            (String, String, String),
+            Vec<serde_json::Value>,
+        >,
+        target_ctx: &str,
+        active_namespace: &str,
+        pod_metrics_history: &std::collections::HashMap<
+            String,
+            std::collections::VecDeque<srelens_kube::metrics::MetricSample>,
+        >,
+        node_metrics_history: &std::collections::HashMap<
+            String,
+            std::collections::VecDeque<srelens_kube::metrics::MetricSample>,
+        >,
     ) -> (
         Vec<crate::views::top_view::TopPodRow>,
         Vec<crate::views::top_view::TopNodeRow>,
     ) {
         let mut pod_rows = Vec::new();
 
-        for ((_, ns, kind), items) in &self.resource_cache {
+        for ((ctx, ns, kind), items) in resource_cache {
+            if ctx != target_ctx {
+                continue;
+            }
             if kind.eq_ignore_ascii_case("pods") {
                 for item in items {
                     let name = item
@@ -10242,7 +12263,7 @@ impl App {
                         .unwrap_or(ns)
                         .to_string();
 
-                    if !self.active_namespace.is_empty() && namespace != self.active_namespace {
+                    if !active_namespace.is_empty() && namespace != active_namespace {
                         continue;
                     }
                     if pod_rows
@@ -10257,8 +12278,7 @@ impl App {
                     let (req_cpu, lim_cpu, req_mem, lim_mem) =
                         crate::views::top_view::TopViewState::extract_pod_resources(item);
 
-                    let (cur_cpu, cur_mem) = self
-                        .pod_metrics_history
+                    let (cur_cpu, cur_mem) = pod_metrics_history
                         .get(&name)
                         .and_then(|h| h.back())
                         .map(|s| (s.cpu_millicores as i64, s.memory_mib as i64))
@@ -10278,11 +12298,11 @@ impl App {
             }
         }
 
-        for (pname, history) in &self.pod_metrics_history {
+        for (pname, history) in pod_metrics_history {
             if !pod_rows.iter().any(|r| &r.name == pname) {
                 if let Some(latest) = history.back() {
                     pod_rows.push(crate::views::top_view::TopPodRow {
-                        namespace: self.active_namespace.clone(),
+                        namespace: active_namespace.to_string(),
                         name: pname.clone(),
                         cpu_millicores: latest.cpu_millicores as i64,
                         cpu_req_millicores: 0,
@@ -10296,7 +12316,10 @@ impl App {
         }
 
         let mut node_rows = Vec::new();
-        for ((_, _, kind), items) in &self.resource_cache {
+        for ((ctx, _, kind), items) in resource_cache {
+            if ctx != target_ctx {
+                continue;
+            }
             if kind.eq_ignore_ascii_case("nodes") {
                 for item in items {
                     let name = item
@@ -10340,8 +12363,7 @@ impl App {
                         })
                         .unwrap_or(0);
 
-                    let (cur_cpu, cur_mem) = self
-                        .node_metrics_history
+                    let (cur_cpu, cur_mem) = node_metrics_history
                         .get(&name)
                         .and_then(|h| h.back())
                         .map(|s| (s.cpu_millicores as i64, s.memory_mib as i64))
@@ -10359,10 +12381,11 @@ impl App {
             }
         }
 
-        for (nname, history) in &self.node_metrics_history {
+        for (nname, history) in node_metrics_history {
             if !node_rows.iter().any(|r| &r.name == nname) {
                 if let Some(latest) = history.back() {
-                    let (alloc_cpu, alloc_mem) = self.find_cached_node_allocatable(nname);
+                    let (alloc_cpu, alloc_mem) =
+                        Self::find_cached_node_allocatable_for(resource_cache, target_ctx, nname);
                     node_rows.push(crate::views::top_view::TopNodeRow {
                         name: nname.clone(),
                         status: "Ready".to_string(),
@@ -10376,6 +12399,21 @@ impl App {
         }
 
         (pod_rows, node_rows)
+    }
+
+    pub fn build_top_rows(
+        &self,
+    ) -> (
+        Vec<crate::views::top_view::TopPodRow>,
+        Vec<crate::views::top_view::TopNodeRow>,
+    ) {
+        Self::build_top_rows_for(
+            &self.resource_cache,
+            &self.active_context,
+            &self.active_namespace,
+            &self.pod_metrics_history,
+            &self.node_metrics_history,
+        )
     }
 
     pub fn refresh_top_view_data(&mut self) {
@@ -10499,10 +12537,11 @@ impl App {
                         }
                         _ => kube::Api::all_with(client.clone(), &ar),
                     };
-                    match api.get(&n).await {
-                        Ok(mut obj) => {
-                            obj.metadata.managed_fields = None;
-                            if let Ok(y) = serde_yaml::to_string(&obj) {
+                    match srelens_kube::manifest::get_in_server_order(api, &n).await {
+                        Ok(obj) => {
+                            if let Ok(y) = srelens_capability::yaml::to_string(
+                                &srelens_kube::manifest::readable_manifest(obj),
+                            ) {
                                 return Ok(y);
                             }
                         }
@@ -10532,10 +12571,11 @@ impl App {
                     } else {
                         kube::Api::all_with(client.clone(), &ar)
                     };
-                    match api.get(&n).await {
-                        Ok(mut obj) => {
-                            obj.metadata.managed_fields = None;
-                            if let Ok(y) = serde_yaml::to_string(&obj) {
+                    match srelens_kube::manifest::get_in_server_order(api, &n).await {
+                        Ok(obj) => {
+                            if let Ok(y) = srelens_capability::yaml::to_string(
+                                &srelens_kube::manifest::readable_manifest(obj),
+                            ) {
                                 return Ok(y);
                             }
                         }
@@ -10558,10 +12598,11 @@ impl App {
                     } else {
                         kube::Api::all_with(client.clone(), &ar)
                     };
-                    match api.get(&n).await {
-                        Ok(mut obj) => {
-                            obj.metadata.managed_fields = None;
-                            if let Ok(y) = serde_yaml::to_string(&obj) {
+                    match srelens_kube::manifest::get_in_server_order(api, &n).await {
+                        Ok(obj) => {
+                            if let Ok(y) = srelens_capability::yaml::to_string(
+                                &srelens_kube::manifest::readable_manifest(obj),
+                            ) {
                                 return Ok(y);
                             }
                         }
@@ -10591,9 +12632,11 @@ impl App {
                         };
                         let api: kube::Api<kube::core::DynamicObject> =
                             kube::Api::all_with(client.clone(), &ar);
-                        if let Ok(mut obj) = api.get(&n).await {
-                            obj.metadata.managed_fields = None;
-                            if let Ok(y) = serde_yaml::to_string(&obj) {
+                        if let Ok(obj) = srelens_kube::manifest::get_in_server_order(api, &n).await
+                        {
+                            if let Ok(y) = srelens_capability::yaml::to_string(
+                                &srelens_kube::manifest::readable_manifest(obj),
+                            ) {
                                 return Ok(y);
                             }
                         }
@@ -10607,9 +12650,10 @@ impl App {
                         ns.as_deref().unwrap_or("argocd"),
                         &ar,
                     );
-                    if let Ok(mut obj) = api.get(&n).await {
-                        obj.metadata.managed_fields = None;
-                        if let Ok(y) = serde_yaml::to_string(&obj) {
+                    if let Ok(obj) = srelens_kube::manifest::get_in_server_order(api, &n).await {
+                        if let Ok(y) =
+                            srelens_capability::yaml::to_string(&srelens_kube::manifest::readable_manifest(obj))
+                        {
                             return Ok(y);
                         }
                     }
@@ -10980,9 +13024,19 @@ impl App {
         self.nav_stack.push(old_view);
     }
 
-    pub fn open_resource_tree(&mut self, kind: String, name: String, namespace: Option<String>) {
-        let tree_state =
-            tree_view::TreeViewState::new(kind.clone(), name.clone(), namespace.clone());
+    pub fn open_resource_tree(
+        &mut self,
+        kind: String,
+        name: String,
+        namespace: Option<String>,
+        api_version: Option<String>,
+    ) {
+        let tree_state = tree_view::TreeViewState::with_api_version(
+            kind.clone(),
+            name.clone(),
+            namespace.clone(),
+            api_version.clone(),
+        );
         let old_view = std::mem::replace(&mut self.active_view, ActiveView::Tree(tree_state));
         self.nav_stack.push(old_view);
 
@@ -10992,16 +13046,27 @@ impl App {
         let k = kind.clone();
         let n = name.clone();
         let ns = namespace.clone();
+        let api_ver = api_version.clone();
 
         tokio::spawn(async move {
             let res = match cache.get(&ctx).await {
-                Ok(client) => {
-                    srelens_kube::lineage::resolve_resource_lineage(client, &k, &n, ns.as_deref())
-                        .await
+                Ok(_client) => {
+                    srelens_kube::lineage::resolve_resource_lineage(
+                        cache,
+                        &ctx,
+                        &k,
+                        &n,
+                        ns.as_deref(),
+                        api_ver.as_deref(),
+                        None,
+                        None,
+                    )
+                    .await
                 }
                 Err(e) => Err(format!("Failed to connect to cluster: {}", e)),
             };
             let _ = event_tx.send(crate::event::AppEvent::LineageResult {
+                context: ctx,
                 kind: k,
                 name: n,
                 result: res,
@@ -11009,13 +13074,27 @@ impl App {
         });
     }
 
+    /// A lineage result for the focused pane.
     pub fn handle_lineage_result(
         &mut self,
         kind: &str,
         name: &str,
         result: Result<srelens_kube::lineage::LineageNode, String>,
     ) {
-        if let ActiveView::Tree(tree) = &mut self.active_view {
+        let ctx = self.active_context.clone();
+        self.handle_lineage_result_for(&ctx, kind, name, result);
+    }
+
+    /// A lineage result read from `context`: it fills the Resource Tree of the
+    /// pane showing that cluster, focused or parked by `:mux` (#1083).
+    pub fn handle_lineage_result_for(
+        &mut self,
+        context: &str,
+        kind: &str,
+        name: &str,
+        result: Result<srelens_kube::lineage::LineageNode, String>,
+    ) {
+        if let Some((ActiveView::Tree(tree), _, _)) = self.pane_for_context(context) {
             if tree.root_kind.eq_ignore_ascii_case(kind) && tree.root_name == name {
                 match result {
                     Ok(node) => tree.set_tree(node),
@@ -11050,18 +13129,32 @@ impl App {
                 Err(e) => Err(format!("Failed to connect to cluster: {}", e)),
             };
             let _ = event_tx.send(crate::event::AppEvent::NodeInspectorResult {
+                context: ctx,
                 node_name: n,
                 result: res,
             });
         });
     }
 
+    /// A Node Inspector result for the focused pane.
     pub fn handle_node_inspector_result(
         &mut self,
         node_name: &str,
         result: Result<srelens_kube::node_inspector::NodeInspectorDetails, String>,
     ) {
-        if let ActiveView::NodeInspector(inspector) = &mut self.active_view {
+        let ctx = self.active_context.clone();
+        self.handle_node_inspector_result_for(&ctx, node_name, result);
+    }
+
+    /// A Node Inspector result read from `context`: it fills the inspector of
+    /// the pane showing that cluster, focused or parked by `:mux` (#1083).
+    pub fn handle_node_inspector_result_for(
+        &mut self,
+        context: &str,
+        node_name: &str,
+        result: Result<srelens_kube::node_inspector::NodeInspectorDetails, String>,
+    ) {
+        if let Some((ActiveView::NodeInspector(inspector), _, _)) = self.pane_for_context(context) {
             if inspector.node_name == node_name {
                 match result {
                     Ok(details) => inspector.set_details(details),
@@ -11106,12 +13199,328 @@ impl App {
         _namespaces: Vec<String>,
         result: Result<srelens_kube::topology::TopologyGraphOut, String>,
     ) {
-        if let ActiveView::Topology(topo) = &mut self.active_view {
-            if self.active_context == context {
-                match result {
-                    Ok(graph) => topo.set_graph(graph),
-                    Err(err) => topo.set_error(err),
+        if let Some((ActiveView::Topology(topo), _, _)) = self.pane_for_context(context) {
+            match result {
+                Ok(graph) => topo.set_graph(graph),
+                Err(err) => topo.set_error(err),
+            }
+        }
+    }
+
+    /// The per-hour prices the `:cost` estimate uses: the configured ones, or
+    /// the placeholder defaults for any that is missing or not a positive
+    /// number.
+    pub fn cost_rates(&self) -> srelens_kube::cost::Rates {
+        let defaults = srelens_kube::cost::Rates::default();
+        // Each price is optional and falls back on its own: setting only the CPU
+        // price must not discard it, nor leave the memory estimate unpriced.
+        let ok = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0);
+        srelens_kube::cost::Rates {
+            cpu_core_hour: ok(self.tui_config.cost_cpu_core_hour).unwrap_or(defaults.cpu_core_hour),
+            mem_gib_hour: ok(self.tui_config.cost_mem_gib_hour).unwrap_or(defaults.mem_gib_hour),
+        }
+    }
+
+    /// Start a cost fetch for cluster `ctx` and return its number. Only a
+    /// reply carrying the latest number is accepted, so an older, slower fetch
+    /// can neither replace newer figures nor turn a good refresh into an error.
+    fn spawn_cost_fetch(&mut self, ctx: String) -> u64 {
+        self.cost_request_seq += 1;
+        let request = self.cost_request_seq;
+        let cache = self.client_cache.clone();
+        let event_tx = self.event_tx.clone();
+        let rates = self.cost_rates();
+        tokio::spawn(async move {
+            let result = srelens_kube::cost::fetch_compute(cache, &ctx, rates).await;
+            let _ = event_tx.send(crate::event::AppEvent::CostResult { request, context: ctx, result });
+        });
+        request
+    }
+
+    /// The timed refreshes. A read still in flight is left to finish: starting
+    /// another would renumber the view and make its slow answer look stale,
+    /// so a read that takes longer than the refresh interval would never show.
+    fn refresh_cost_view_if_idle(&mut self) {
+        if matches!(&self.active_view, ActiveView::Cost(c) if !c.is_loading) {
+            self.reload_cost_view();
+        }
+    }
+
+    pub fn reload_cost_view(&mut self) {
+        if matches!(self.active_view, ActiveView::Cost(_)) {
+            let request = self.spawn_cost_fetch(self.active_context.clone());
+            if let ActiveView::Cost(cost) = &mut self.active_view {
+                cost.start_reload();
+                cost.request = request;
+            }
+        }
+    }
+
+    /// Record where a cluster's Kubecost install stands and show it on every
+    /// dashboard for that cluster, including ones parked under other screens.
+    pub fn set_install(
+        &mut self,
+        context: &str,
+        install: cost_view::InstallState,
+        since: Option<Instant>,
+    ) {
+        if install == cost_view::InstallState::Idle {
+            self.kubecost_installs.remove(context);
+        } else {
+            self.kubecost_installs.insert(context.to_string(), (install, since));
+        }
+        self.sync_cost_install();
+    }
+
+    fn sync_cost_install(&mut self) {
+        let installs = std::mem::take(&mut self.kubecost_installs);
+        for cost in self.cost_views_mut() {
+            let (install, since) = installs
+                .get(&cost.context)
+                .cloned()
+                .unwrap_or((cost_view::InstallState::Idle, None));
+            cost.install = install;
+            cost.install_since = since;
+        }
+        self.kubecost_installs = installs;
+    }
+
+    /// Every open cost dashboard: the one on screen, any parked under other
+    /// screens, and those in the unfocused `:mux` pane.
+    fn cost_views_mut(&mut self) -> impl Iterator<Item = &mut cost_view::CostViewState> {
+        let other_pane = self
+            .mux_state
+            .as_mut()
+            .and_then(|mux| mux.inactive_pane.as_mut())
+            .into_iter()
+            .flat_map(|pane| pane.nav_stack.iter_mut().chain(std::iter::once(&mut pane.active_view)));
+        self.nav_stack
+            .iter_mut()
+            .chain(std::iter::once(&mut self.active_view))
+            .chain(other_pane)
+            .filter_map(|view| match view {
+                ActiveView::Cost(cost) => Some(cost),
+                _ => None,
+            })
+    }
+
+    /// An answer for the cost dashboard's latest fetch. See `handle_cost_reply`.
+    pub fn handle_cost_result(
+        &mut self,
+        context: &str,
+        result: Result<srelens_kube::cost::ClusterCompute, String>,
+    ) {
+        let request = match &self.active_view {
+            ActiveView::Cost(c) => c.request,
+            _ => return,
+        };
+        self.handle_cost_reply(request, context, result);
+    }
+
+    /// An answer for fetch number `request`. It goes to the dashboard that asked,
+    /// on screen or parked. One for an older fetch, or for a cluster we have
+    /// since left, matches no dashboard and is dropped, so it can never put
+    /// stale or another cluster's spend on the screen.
+    pub fn handle_cost_reply(
+        &mut self,
+        request: u64,
+        context: &str,
+        result: Result<srelens_kube::cost::ClusterCompute, String>,
+    ) {
+        let is_target = |c: &cost_view::CostViewState| c.context == context && c.request == request;
+        let on_screen = matches!(&self.active_view, ActiveView::Cost(c) if is_target(c));
+        let Some(cost) = self.cost_views_mut().find(|c| is_target(c)) else {
+            return;
+        };
+        let mut offer = false;
+        let mut ready = false;
+        match result {
+            Ok(data) => {
+                // Not found means the look succeeded and came back empty. If the
+                // look itself failed we know nothing, so we do not offer an install.
+                let nothing_found = data.provider.is_none()
+                    && data.provider_note.is_none()
+                    && data.discovery_note.is_none();
+                let has_provider = data.provider.is_some();
+                cost.set_data(data);
+                // Offer only when nothing was found (not when something is
+                // installed but quiet), no install is in hand, and the person is
+                // looking at the dashboard.
+                offer = on_screen && nothing_found && cost.install == cost_view::InstallState::Idle;
+                ready = has_provider
+                    && cost.install
+                        == cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::WaitingForData);
+            }
+            Err(err) => cost.set_error(err),
+        }
+        if ready {
+            self.set_install(context, cost_view::InstallState::Idle, None);
+            let msg = if on_screen {
+                "Kubecost is ready: showing real spend".to_string()
+            } else {
+                format!("Kubecost on {context} is ready: :cost there shows real spend")
+            };
+            self.set_toast(msg, Theme::status_ok());
+        }
+        // If it cannot open now, the next refresh offers again.
+        if offer && self.can_open_dialog_unasked() && self.kubecost_offered.insert(context.to_string()) {
+            self.modal = Some(self.kubecost_install_modal(context));
+        }
+    }
+
+    /// The install question for `context`, with removal commands that work outside
+    /// srectl: they name the context as its own kubeconfig file does.
+    fn kubecost_install_modal(&self, context: &str) -> Modal {
+        use srelens_kube::kubecost_install::removal_steps;
+        let removal = match srelens_kube::context_resolve::resolve_context(&self.kubeconfig_paths, context) {
+            Some(found) => removal_steps(&found.original_name, Some(&found.source)),
+            None => removal_steps(context, None),
+        };
+        Modal::KubecostInstall { context: context.to_string(), removal, scroll: 0 }
+    }
+
+    /// `i` on the cost dashboard: offer the install again, or say why not.
+    fn offer_kubecost_install_on_request(&mut self) {
+        let ctx = self.active_context.clone();
+        let (install, loaded, nothing_found, has_provider, could_not_look) = match &self.active_view {
+            ActiveView::Cost(c) => (
+                c.install.clone(),
+                c.data.is_some(),
+                c.data.as_ref().is_some_and(|d| {
+                    d.provider.is_none() && d.provider_note.is_none() && d.discovery_note.is_none()
+                }),
+                c.data.as_ref().is_some_and(|d| d.provider.is_some()),
+                c.data.as_ref().is_some_and(|d| d.discovery_note.is_some()),
+            ),
+            _ => return,
+        };
+        let message = if matches!(install, cost_view::InstallState::Running(_)) {
+            Some("Kubecost is already being installed")
+        } else if has_provider {
+            Some("Kubecost or OpenCost is already installed here and is being used")
+        } else if !loaded {
+            Some("Wait for the dashboard to load first")
+        } else if could_not_look {
+            // We never learned whether one is installed; say that, not the opposite.
+            Some("Could not check for Kubecost or OpenCost; press r to retry")
+        } else if !nothing_found {
+            Some("A cost tool is already installed here; give it time to collect data")
+        } else {
+            None
+        };
+        match message {
+            Some(msg) => self.set_toast(msg.to_string(), Theme::status_warn()),
+            None => {
+                if self.modal.is_none() {
+                    self.kubecost_offered.insert(ctx.clone());
+                    self.modal = Some(self.kubecost_install_modal(&ctx));
                 }
+            }
+        }
+    }
+
+    /// Start the Kubecost install the user just confirmed, for the cluster the
+    /// dashboard is showing. Runs in the background; the screen shows each step.
+    pub fn start_kubecost_install(&mut self) {
+        let ctx = self.active_context.clone();
+        match &self.active_view {
+            ActiveView::Cost(c) if c.context == ctx => {}
+            _ => return,
+        }
+        if self.kubecost_install_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            self.set_toast("A Kubecost install is already running".to_string(), Theme::status_warn());
+            return;
+        }
+        self.set_install(
+            &ctx,
+            cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::AddingRepo),
+            Some(Instant::now()),
+        );
+        let cache = self.client_cache.clone();
+        let tx = self.event_tx.clone();
+        let handle = tokio::spawn(async move {
+            use srelens_kube::kubecost_install as kc;
+            let done = |result: Result<(), String>| {
+                let _ = tx.send(crate::event::AppEvent::CostInstallDone { context: ctx.clone(), result });
+            };
+            // Somebody's existing Kubecost is left alone. If we cannot tell, we do not install.
+            let existing = match srelens_kube::helm::fetch_helm_releases(&cache, &ctx, None).await {
+                Ok(releases) => releases.into_iter().find(|r| r.name == kc::RELEASE).map(|r| r.namespace),
+                Err(e) => {
+                    return done(Err(format!("Could not check whether Kubecost is already installed: {e}")));
+                }
+            };
+            if existing.is_none() {
+                if let Err(e) = srelens_kube::helm_cli::helm_binary() {
+                    return done(Err(format!(
+                        "{e}. Install Helm (srectl's :toolbox can install it into ~/.srelens/bin; add that folder to PATH), then press i to try again."
+                    )));
+                }
+            }
+            let run = |args: Vec<String>, scope: kc::Scope| {
+                let cache = cache.clone();
+                let ctx = ctx.clone();
+                async move {
+                    match scope {
+                        kc::Scope::Local => srelens_kube::helm_cli::run_helm_local(&args).await,
+                        kc::Scope::Cluster => srelens_kube::helm_cli::run_helm(&cache, &ctx, &args).await,
+                    }
+                }
+            };
+            let progress_tx = tx.clone();
+            let progress_ctx = ctx.clone();
+            let result = kc::install(&ctx, existing.as_deref(), run, move |step| {
+                let _ = progress_tx.send(crate::event::AppEvent::CostInstallStep {
+                    context: progress_ctx.clone(),
+                    step,
+                });
+            })
+            .await;
+            done(result.map_err(|e| e.to_string()));
+        });
+        self.kubecost_install_task = Some(handle.abort_handle());
+    }
+
+    pub fn handle_cost_install_step(&mut self, context: &str, step: srelens_kube::kubecost_install::Step) {
+        // Only an install in hand moves on; a late step after a failure or a
+        // finish must not bring a dead install back.
+        let since = match self.kubecost_installs.get(context) {
+            Some((cost_view::InstallState::Running(_), since)) => *since,
+            _ => return,
+        };
+        self.set_install(context, cost_view::InstallState::Running(step), since);
+    }
+
+    pub fn handle_cost_install_done(&mut self, context: &str, result: Result<(), String>) {
+        let showing = self.active_context == context
+            && matches!(&self.active_view, ActiveView::Cost(c) if c.context == context);
+        match result {
+            Ok(()) => {
+                // Recorded for the cluster, so a dashboard left under another
+                // screen comes back saying so instead of "running" forever.
+                self.set_install(
+                    context,
+                    cost_view::InstallState::Running(srelens_kube::kubecost_install::Step::WaitingForData),
+                    Some(Instant::now()),
+                );
+                if showing {
+                    self.set_toast("Kubecost installed. Waiting for its first figures...".to_string(), Theme::status_ok());
+                    self.reload_cost_view();
+                } else {
+                    self.set_toast(
+                        format!("Kubecost installed on {context}. Open :cost there to see it."),
+                        Theme::status_ok(),
+                    );
+                }
+            }
+            Err(e) => {
+                self.set_install(context, cost_view::InstallState::Failed(e.clone()), None);
+                let msg = if showing {
+                    format!("Kubecost install failed: {e}")
+                } else {
+                    format!("Kubecost install on {context} failed: {e}")
+                };
+                self.set_toast(msg, Theme::status_error());
             }
         }
     }
@@ -11142,12 +13551,10 @@ impl App {
         context: &str,
         result: Result<srelens_kube::gpu_info::GpuClusterInfo, String>,
     ) {
-        if let ActiveView::GpuInfo(gpu) = &mut self.active_view {
-            if self.active_context == context {
-                match result {
-                    Ok(info) => gpu.set_info(info),
-                    Err(err) => gpu.set_error(err),
-                }
+        if let Some((ActiveView::GpuInfo(gpu), _, _)) = self.pane_for_context(context) {
+            match result {
+                Ok(info) => gpu.set_info(info),
+                Err(err) => gpu.set_error(err),
             }
         }
     }
@@ -11178,12 +13585,10 @@ impl App {
         context: &str,
         result: Result<srelens_kube::bgp::BgpClusterSummary, String>,
     ) {
-        if let ActiveView::Bgp(bgp) = &mut self.active_view {
-            if self.active_context == context {
-                match result {
-                    Ok(summary) => bgp.set_summary(summary),
-                    Err(err) => bgp.set_error(err),
-                }
+        if let Some((ActiveView::Bgp(bgp), _, _)) = self.pane_for_context(context) {
+            match result {
+                Ok(summary) => bgp.set_summary(summary),
+                Err(err) => bgp.set_error(err),
             }
         }
     }
@@ -11470,24 +13875,14 @@ impl App {
             return;
         }
 
-        // Said before any request goes out, and said precisely: Cursor has a
-        // key but no HTTP path, so "no API key" would be false for it.
-        let config = if provider == crate::ai_config::AiProvider::Cursor {
-            Err(format!(
-                "Quick AI RCA needs an HTTP provider; {provider_name} runs only through the \
-                 Assistant. Press [a] for it, or pick another provider in :ai-settings."
-            ))
-        } else {
-            config.ok_or_else(|| {
-                format!(
+        // Said before any request goes out.
+        let config = match config {
+            Some(c) => c,
+            None => {
+                let msg = format!(
                     "No API key configured for {provider_name}. Add one in :ai-settings, or set {}.",
                     crate::ai_config::env_var_for_provider(provider)
-                )
-            })
-        };
-        let config = match config {
-            Ok(c) => c,
-            Err(msg) => {
+                );
                 changed
                     .ai_summaries
                     .insert(key, entry(QuickRcaStatus::Error(msg)));
@@ -11585,6 +13980,64 @@ impl App {
         });
     }
 
+    /// Open the settings view's model picker on `target`: its list from
+    /// [`App::model_lists`], or "Loading models…" while the list is fetched
+    /// off the UI thread (once per key, however often the picker reopens).
+    pub fn open_model_picker(&mut self, target: settings_view::PickerTarget) {
+        use crate::model_list;
+        use settings_view::PickerTarget;
+        let ActiveView::Settings(settings) = &mut self.active_view else {
+            return;
+        };
+        let key = match target {
+            PickerTarget::Provider(p) => model_list::provider_cache_key(&settings.settings, p),
+            PickerTarget::Agent(kind) => model_list::agent_cache_key(&settings.settings, kind),
+        };
+        let known = self.model_lists.get(&key).cloned();
+        settings.open_picker(target, key.clone(), known.clone().flatten());
+        if known.is_some() {
+            return; // listed already, or being listed
+        }
+        self.model_lists.insert(key.clone(), None);
+        let snapshot = settings.settings.clone();
+        let binary = match target {
+            PickerTarget::Agent(kind) => crate::ai_config::find_agent_in(kind, &self.agent_search),
+            PickerTarget::Provider(_) => None,
+        };
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let result = match target {
+                PickerTarget::Provider(p) => model_list::provider_models(&snapshot, p).await,
+                PickerTarget::Agent(kind) => {
+                    let cursor_key = snapshot.get_cursor_key();
+                    model_list::agent_models(kind, binary.as_deref(), cursor_key).await
+                }
+            };
+            let _ = event_tx.send(AppEvent::ModelsLoaded { key, result });
+        });
+    }
+
+    /// A fetched model list (or why there is none): kept for the run when it
+    /// is a list, and shown if the settings view's picker is waiting for it.
+    pub fn handle_models_loaded(
+        &mut self,
+        key: &str,
+        result: Result<Vec<srelens_agent::adapter::ModelChoice>, String>,
+    ) {
+        match &result {
+            Ok(models) => {
+                self.model_lists
+                    .insert(key.to_string(), Some(models.clone()));
+            }
+            Err(_) => {
+                self.model_lists.remove(key);
+            }
+        }
+        if let ActiveView::Settings(settings) = &mut self.active_view {
+            settings.models_loaded(key, result);
+        }
+    }
+
     /// Land a GitHub answer on the `:changed` view that asked, whether it is
     /// on screen or waiting under a Describe or YAML view opened from it.
     pub fn handle_changed_cause_result(
@@ -11679,21 +14132,20 @@ impl App {
                 helm.is_loading = true;
             }
         }
-        let ctx = self.active_context.clone();
-        let ns = if self.active_namespace.is_empty() {
-            None
-        } else {
-            Some(self.active_namespace.clone())
-        };
-        let ns_str = self.active_namespace.clone();
+        self.refresh_helm_releases_for(self.active_context.clone(), self.active_namespace.clone());
+    }
+
+    /// Ask `ctx` for its Helm releases in `ns` (every namespace when empty);
+    /// the reply names both.
+    pub fn refresh_helm_releases_for(&self, ctx: String, ns: String) {
         let cache = self.client_cache.clone();
         let event_tx = self.event_tx.clone();
-
         tokio::spawn(async move {
-            let res = srelens_kube::helm::fetch_helm_releases(&cache, &ctx, ns.as_deref()).await;
+            let scope = (!ns.is_empty()).then_some(ns.as_str());
+            let res = srelens_kube::helm::fetch_helm_releases(&cache, &ctx, scope).await;
             let _ = event_tx.send(crate::event::AppEvent::HelmReleasesResult {
                 context: ctx,
-                namespace: ns_str,
+                namespace: ns,
                 result: res,
             });
         });
@@ -11705,20 +14157,45 @@ impl App {
         namespace: &str,
         result: Result<Vec<srelens_kube::helm::HelmReleaseSummary>, String>,
     ) {
-        self.helm_refreshing = false;
-        if let ActiveView::Helm(helm) = &mut self.active_view {
-            if self.active_context == context && self.active_namespace == namespace {
+        let parked = self.release_helm_guard(context);
+        let shown_ns = self.namespace_for_context(context).map(str::to_owned);
+        if let Some((ActiveView::Helm(helm), _, _)) = self.pane_for_context(context) {
+            if shown_ns.as_deref() == Some(namespace) {
                 match result {
                     Ok(summaries) => {
-                        let items: Vec<HelmReleaseItem> =
-                            summaries.into_iter().map(Into::into).collect();
-                        helm.set_releases(items);
+                        helm.set_releases(summaries.into_iter().map(Into::into).collect())
                     }
                     Err(err) => helm.set_error(err),
                 }
-            } else {
-                self.refresh_helm_releases();
+                return;
             }
+        }
+        // An answer the focused list cannot use held its guard while it was
+        // out, so ask again now. The parked pane's answers ask nothing of it.
+        if !parked && matches!(self.active_view, ActiveView::Helm(_)) {
+            self.refresh_helm_releases();
+        }
+    }
+
+    /// A Helm answer ends the fetch of the pane that asked, and only that
+    /// one: one fetch at a time is per pane (#1097). Says whether that was
+    /// the parked pane. An answer for a cluster no pane shows frees nothing:
+    /// switching cluster freed the guard already.
+    fn release_helm_guard(&mut self, context: &str) -> bool {
+        if self.active_context == context {
+            self.helm_refreshing = false;
+            return false;
+        }
+        match self
+            .mux_state
+            .as_mut()
+            .and_then(|mux| mux.inactive_pane.as_mut())
+        {
+            Some(pane) if pane.context == context => {
+                pane.helm_refreshing = false;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -11730,24 +14207,7 @@ impl App {
     ) {
         let mut detail_state = HelmDetailViewState::new(name.clone(), namespace.clone());
         detail_state.set_tab(initial_tab);
-        let ctx = self.active_context.clone();
-        let cache = self.client_cache.clone();
-        let event_tx = self.event_tx.clone();
-        let name_c = name.clone();
-        let ns_c = namespace.clone();
-
-        tokio::spawn(async move {
-            let res =
-                srelens_kube::helm::fetch_helm_release_detail(&cache, &ctx, &ns_c, &name_c, None)
-                    .await;
-            let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
-                context: ctx,
-                namespace: ns_c,
-                name: name_c,
-                revision: None,
-                result: res,
-            });
-        });
+        self.fetch_helm_detail(self.active_context.clone(), namespace, name, None);
 
         let old_view =
             std::mem::replace(&mut self.active_view, ActiveView::HelmDetail(detail_state));
@@ -11759,24 +14219,12 @@ impl App {
             detail.is_loading = true;
             detail.error = None;
         }
-        let ctx = self.active_context.clone();
-        let cache = self.client_cache.clone();
-        let event_tx = self.event_tx.clone();
-        let name_c = name.to_string();
-        let ns_c = namespace.to_string();
-
-        tokio::spawn(async move {
-            let res =
-                srelens_kube::helm::fetch_helm_release_detail(&cache, &ctx, &ns_c, &name_c, None)
-                    .await;
-            let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
-                context: ctx,
-                namespace: ns_c,
-                name: name_c,
-                revision: None,
-                result: res,
-            });
-        });
+        self.fetch_helm_detail(
+            self.active_context.clone(),
+            namespace.to_string(),
+            name.to_string(),
+            None,
+        );
     }
 
     pub fn refresh_helm_detail_silent(&mut self, name: &str, namespace: &str) {
@@ -11784,21 +14232,35 @@ impl App {
             return;
         }
         self.helm_refreshing = true;
-        let ctx = self.active_context.clone();
+        self.fetch_helm_detail(
+            self.active_context.clone(),
+            namespace.to_string(),
+            name.to_string(),
+            None,
+        );
+    }
+
+    /// Ask `ctx` for release `name` in `namespace`: its latest revision, or
+    /// `revision`. The reply names all of them.
+    fn fetch_helm_detail(
+        &self,
+        ctx: String,
+        namespace: String,
+        name: String,
+        revision: Option<i64>,
+    ) {
         let cache = self.client_cache.clone();
         let event_tx = self.event_tx.clone();
-        let name_c = name.to_string();
-        let ns_c = namespace.to_string();
-
         tokio::spawn(async move {
-            let res =
-                srelens_kube::helm::fetch_helm_release_detail(&cache, &ctx, &ns_c, &name_c, None)
-                    .await;
+            let res = srelens_kube::helm::fetch_helm_release_detail(
+                &cache, &ctx, &namespace, &name, revision,
+            )
+            .await;
             let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
                 context: ctx,
-                namespace: ns_c,
-                name: name_c,
-                revision: None,
+                namespace,
+                name,
+                revision,
                 result: res,
             });
         });
@@ -11812,12 +14274,11 @@ impl App {
         revision: Option<i64>,
         result: Result<srelens_kube::helm::HelmReleaseDetail, String>,
     ) {
-        self.helm_refreshing = false;
-        if let ActiveView::HelmDetail(detail) = &mut self.active_view {
-            if self.active_context == context
-                && detail.namespace == namespace
-                && detail.release_name == name
-            {
+        self.release_helm_guard(context);
+        let mut previous = None;
+        // The focused pane's release, or the parked pane's (#1097).
+        if let Some((ActiveView::HelmDetail(detail), _, _)) = self.pane_for_context(context) {
+            if detail.namespace == namespace && detail.release_name == name {
                 match result {
                     Ok(rel_detail) => {
                         if let Some(rev) = revision {
@@ -11832,29 +14293,7 @@ impl App {
                         detail.set_detail(rel_detail);
 
                         if curr_rev > 1 && detail.previous_detail.is_none() {
-                            let prev_rev = curr_rev - 1;
-                            let ctx = self.active_context.clone();
-                            let cache = self.client_cache.clone();
-                            let event_tx = self.event_tx.clone();
-                            let name_c = name.to_string();
-                            let ns_c = namespace.to_string();
-                            tokio::spawn(async move {
-                                let res = srelens_kube::helm::fetch_helm_release_detail(
-                                    &cache,
-                                    &ctx,
-                                    &ns_c,
-                                    &name_c,
-                                    Some(prev_rev),
-                                )
-                                .await;
-                                let _ = event_tx.send(crate::event::AppEvent::HelmDetailResult {
-                                    context: ctx,
-                                    namespace: ns_c,
-                                    name: name_c,
-                                    revision: Some(prev_rev),
-                                    result: res,
-                                });
-                            });
+                            previous = Some(curr_rev - 1);
                         }
                     }
                     Err(err) => {
@@ -11864,6 +14303,15 @@ impl App {
                     }
                 }
             }
+        }
+        // From the cluster that answered, which may be the parked pane's.
+        if let Some(rev) = previous {
+            self.fetch_helm_detail(
+                context.to_string(),
+                namespace.to_string(),
+                name.to_string(),
+                Some(rev),
+            );
         }
     }
 
@@ -13134,7 +15582,7 @@ impl App {
                         self.nav_stack.push(old);
                     }
                     QuickActionId::RelationshipTree => {
-                        self.open_resource_tree(resource_kind, resource_name, namespace);
+                        self.open_resource_tree(resource_kind, resource_name, namespace, None);
                     }
                     QuickActionId::ViewLogs => {
                         self.prompt_pod_logs(resource_name, namespace).await;
@@ -13335,6 +15783,11 @@ impl App {
     }
 
     pub async fn execute_modal_confirm(&mut self, action_name: String) {
+        if action_name == "close_mux" {
+            self.close_mux_split();
+            return;
+        }
+
         if action_name.starts_with("bulk_delete:") {
             let payload = &action_name["bulk_delete:".len()..];
             if let Ok(targets) = serde_json::from_str::<Vec<(String, String, String)>>(payload) {
@@ -14220,19 +16673,37 @@ impl App {
 
     pub fn handle_stream_event(&mut self, channel: String, payload: serde_json::Value) {
         if channel.starts_with("logs:") {
+            let mut target_views: Vec<&mut crate::views::logs_view::LogsViewState> = Vec::new();
             if let ActiveView::Logs(logs) = &mut self.active_view {
                 if logs.channel == channel {
+                    target_views.push(logs);
+                }
+            }
+            if let Some(mux) = &mut self.mux_state {
+                if let Some(inactive) = &mut mux.inactive_pane {
+                    if let ActiveView::Logs(logs) = &mut inactive.active_view {
+                        if logs.channel == channel {
+                            target_views.push(logs);
+                        }
+                    }
+                }
+            }
+            for logs in target_views {
+                if let Some(lines) = payload.get("lines").and_then(|v| v.as_array()) {
+                    for l in lines {
+                        let Some(text) = l.get("line").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let source = l.get("source").and_then(|v| v.as_str()).map(String::from);
+                        let truncated = l.get("truncated").and_then(|v| v.as_bool()) == Some(true);
+                        logs.push_log_line(source, text.to_string(), truncated);
+                    }
+                } else if let Some(status) = payload.get("status").and_then(|v| v.as_str()) {
                     let source = payload
                         .get("source")
                         .and_then(|v| v.as_str())
                         .map(String::from);
-                    if let Some(line) = payload.get("line").and_then(|v| v.as_str()) {
-                        let truncated =
-                            payload.get("truncated").and_then(|v| v.as_bool()) == Some(true);
-                        logs.push_log_line(source, line.to_string(), truncated);
-                    } else if let Some(status) = payload.get("status").and_then(|v| v.as_str()) {
-                        logs.push_entry(source, format!("--- log status: {} ---", status));
-                    }
+                    logs.push_entry(source, format!("--- log status: {} ---", status));
                 }
             }
             return;
@@ -14251,49 +16722,146 @@ impl App {
             return;
         }
 
+        if channel.starts_with("discovery:namespaces:") {
+            let ctx = channel.strip_prefix("discovery:namespaces:").unwrap_or("");
+            if ctx == self.active_context {
+                if let Some(err_msg) = payload.get("error").and_then(|v| v.as_str()) {
+                    self.namespace_discovery_error = Some(err_msg.to_string());
+                } else if let Some(items) = payload.as_array() {
+                    let mut ns_list: Vec<String> = items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("name").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect();
+                    ns_list.sort();
+                    if !ns_list.is_empty() {
+                        self.namespaces = ns_list;
+                        self.namespace_discovery_error = None;
+                        if self.input_mode == InputMode::Command {
+                            if let Some(ref target) = self.command_tab_target {
+                                let query = self
+                                    .command_tab_base
+                                    .as_deref()
+                                    .unwrap_or(&self.command_buffer);
+                                let suggs = command_suggestions_full(
+                                    query,
+                                    &self.crds,
+                                    &self.namespaces,
+                                    self.namespace_discovery_error.as_deref(),
+                                );
+                                if let Some(pos) =
+                                    suggs.iter().position(|(cmd, _)| &cmd.target == target)
+                                {
+                                    self.command_suggestion_idx = pos;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(mux) = &mut self.mux_state {
+                if let Some(inactive) = &mut mux.inactive_pane {
+                    if ctx == inactive.context {
+                        if let Some(err_msg) = payload.get("error").and_then(|v| v.as_str()) {
+                            inactive.namespace_discovery_error = Some(err_msg.to_string());
+                        } else if let Some(items) = payload.as_array() {
+                            let mut ns_list: Vec<String> = items
+                                .iter()
+                                .filter_map(|item| {
+                                    item.get("name").and_then(|v| v.as_str()).map(String::from)
+                                })
+                                .collect();
+                            ns_list.sort();
+                            if !ns_list.is_empty() {
+                                inactive.namespaces = ns_list;
+                                inactive.namespace_discovery_error = None;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         if let Some(err_msg) = payload.get("error").and_then(|v| v.as_str()) {
+            let clean_err =
+                if err_msg.contains("404") || err_msg.to_ascii_lowercase().contains("not found") {
+                    "Resource definition not found on cluster (404 Not Found)".to_string()
+                } else if err_msg.to_ascii_lowercase().contains("forbidden") {
+                    "Access forbidden by RBAC permissions (403 Forbidden)".to_string()
+                } else {
+                    let first_line = err_msg.lines().next().unwrap_or(err_msg);
+                    first_line
+                        .split(" (Status {")
+                        .next()
+                        .unwrap_or(first_line)
+                        .trim()
+                        .to_string()
+                };
+
             if let Some(cur_ch) = &self.current_watch_channel {
                 if *cur_ch == channel {
-                    let clean_err = if err_msg.contains("404")
-                        || err_msg.to_ascii_lowercase().contains("not found")
-                    {
-                        "Resource definition not found on cluster (404 Not Found)".to_string()
-                    } else if err_msg.to_ascii_lowercase().contains("forbidden") {
-                        "Access forbidden by RBAC permissions (403 Forbidden)".to_string()
-                    } else {
-                        let first_line = err_msg.lines().next().unwrap_or(err_msg);
-                        first_line
-                            .split(" (Status {")
-                            .next()
-                            .unwrap_or(first_line)
-                            .trim()
-                            .to_string()
-                    };
-
                     if let ActiveView::Table(table) = &mut self.active_view {
                         table.set_error(clean_err.clone());
                     }
                     self.set_toast(format!("Watch error: {}", clean_err), Theme::status_error());
                 }
             }
+            if let Some(mux) = &mut self.mux_state {
+                if let Some(inactive) = &mut mux.inactive_pane {
+                    if let Some(inact_ch) = &inactive.current_watch_channel {
+                        if *inact_ch == channel {
+                            if let ActiveView::Table(table) = &mut inactive.active_view {
+                                table.set_error(clean_err);
+                            }
+                        }
+                    }
+                }
+            }
             return;
         }
 
         if let Some(items) = payload.as_array() {
-            if !items.is_empty() {
+            let ch_ctx = watch_channel_parts(&channel).map(|(ctx, _, _)| ctx).or_else(|| {
+                let (ctx, _ns) = channel.strip_prefix("workloads:")?.rsplit_once(':')?;
+                Some(ctx)
+            });
+
+            if let Some(ctx) = ch_ctx {
+                if ctx == self.active_context && !items.is_empty() {
+                    self.is_connected = true;
+                    self.cluster_unreachable = false;
+                } else if let Some(mux) = &mut self.mux_state {
+                    if let Some(inactive) = &mut mux.inactive_pane {
+                        if inactive.context == ctx && !items.is_empty() {
+                            inactive.is_connected = true;
+                            inactive.cluster_unreachable = false;
+                        }
+                    }
+                }
+            } else if !items.is_empty() {
                 self.is_connected = true;
                 self.cluster_unreachable = false;
             }
-            // Save to in-memory Informer Cache if this is a watch stream
-            if channel.starts_with("watch:") {
-                let parts: Vec<&str> = channel.split(':').collect();
-                if parts.len() >= 4 {
-                    let ctx = parts[1].to_string();
-                    let ns = parts[2].to_string();
-                    let kind = parts[3].to_string();
-                    self.resource_cache
-                        .insert((ctx, ns, kind.clone()), items.clone());
 
+            // Save to in-memory Informer Cache if this is a watch stream
+            if let Some((ctx, ns, kind)) = watch_channel_parts(&channel) {
+                let (ctx, ns, kind) = (ctx.to_string(), ns.to_string(), kind.to_string());
+                if kind == "pods" && ctx == self.active_context {
+                    let raised = self.notifications.observe_pods(&ctx, &ns, items);
+                    // Already in the history; the toast is only the pop-up.
+                    if let Some((level, msg)) = raised.last() {
+                        let text = match raised.len() {
+                            1 => msg.clone(),
+                            n => format!("{n} pod alerts - latest: {msg}"),
+                        };
+                        self.toast = Some((text, Instant::now(), level.style()));
+                    }
+                }
+                self.resource_cache
+                    .insert((ctx.clone(), ns.clone(), kind.clone()), items.clone());
+
+                if ctx == self.active_context {
                     let is_wl_table = if let ActiveView::Table(table) = &self.active_view {
                         table.kind == ResourceKind::Workloads
                     } else {
@@ -14311,6 +16879,43 @@ impl App {
                         && matches!(kind.as_str(), "nodes" | "pods")
                     {
                         self.refresh_top_view_data();
+                    }
+                } else if let Some(mux) = &mut self.mux_state {
+                    if let Some(inactive) = &mut mux.inactive_pane {
+                        if inactive.context == ctx {
+                            if matches!(
+                                kind.as_str(),
+                                "deployments"
+                                    | "statefulsets"
+                                    | "daemonsets"
+                                    | "pods"
+                                    | "cronjobs"
+                            ) {
+                                if let ActiveView::Table(table) = &mut inactive.active_view {
+                                    if table.kind == ResourceKind::Workloads {
+                                        Self::rebuild_workloads_table_into(
+                                            &self.resource_cache,
+                                            &inactive.context,
+                                            &inactive.namespace,
+                                            &inactive.filter_buffer,
+                                            table,
+                                        );
+                                    }
+                                }
+                            }
+                            if matches!(kind.as_str(), "nodes" | "pods") {
+                                if let ActiveView::Top(top) = &mut inactive.active_view {
+                                    let (pods, nodes) = Self::build_top_rows_for(
+                                        &self.resource_cache,
+                                        &inactive.context,
+                                        &inactive.namespace,
+                                        &inactive.pod_metrics_history,
+                                        &inactive.node_metrics_history,
+                                    );
+                                    top.set_data(pods, nodes);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -14377,19 +16982,132 @@ impl App {
                     }
                 }
             }
-        }
 
-        if channel.contains("namespaces") {
-            if let Some(items) = payload.as_array() {
-                let mut ns_list: Vec<String> = items
-                    .iter()
-                    .filter_map(|item| item.get("name").and_then(|v| v.as_str()).map(String::from))
-                    .collect();
-                ns_list.sort();
-                if !ns_list.is_empty() {
-                    self.namespaces = ns_list;
+            if let Some(mux) = &mut self.mux_state {
+                if let Some(inactive) = &mut mux.inactive_pane {
+                    if let Some(inact_ch) = &inactive.current_watch_channel {
+                        if *inact_ch == channel {
+                            inactive.is_connected = true;
+                            inactive.cluster_unreachable = false;
+                            if let ActiveView::Table(table) = &mut inactive.active_view {
+                                if table.kind == ResourceKind::Pods {
+                                    let mut merged_items = items.clone();
+                                    let prev_metrics: std::collections::HashMap<
+                                        String,
+                                        (Option<String>, Option<String>),
+                                    > = table
+                                        .raw_items
+                                        .iter()
+                                        .filter_map(|it| {
+                                            let name = it.get("name")?.as_str()?.to_string();
+                                            let cpu = it
+                                                .get("cpu")
+                                                .and_then(|v| v.as_str())
+                                                .map(String::from);
+                                            let mem = it
+                                                .get("memory")
+                                                .and_then(|v| v.as_str())
+                                                .map(String::from);
+                                            Some((name, (cpu, mem)))
+                                        })
+                                        .collect();
+
+                                    for item in merged_items.iter_mut() {
+                                        if let Some(name) =
+                                            item.get("name").and_then(|v| v.as_str())
+                                        {
+                                            if let Some((cpu, mem)) = prev_metrics.get(name) {
+                                                if let Some(obj) = item.as_object_mut() {
+                                                    if let Some(c) = cpu {
+                                                        obj.insert(
+                                                            "cpu".to_string(),
+                                                            serde_json::Value::String(c.clone()),
+                                                        );
+                                                    }
+                                                    if let Some(m) = mem {
+                                                        obj.insert(
+                                                            "memory".to_string(),
+                                                            serde_json::Value::String(m.clone()),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    table.set_items(merged_items, &inactive.filter_buffer);
+                                } else {
+                                    if let ResourceKind::CustomResource(crd) = &mut table.kind {
+                                        if crd.printer_columns.is_empty() {
+                                            if let Some(discovered) =
+                                                inactive.crds.iter().find(|c| {
+                                                    c.crd_name == crd.crd_name
+                                                        || (c.group == crd.group
+                                                            && c.kind == crd.kind)
+                                                })
+                                            {
+                                                crd.printer_columns =
+                                                    discovered.printer_columns.clone();
+                                                table.columns =
+                                                    crate::views::resource_table::default_columns_for_kind(
+                                                        &table.kind,
+                                                    );
+                                            }
+                                        }
+                                    }
+                                    table.set_items(items.clone(), &inactive.filter_buffer);
+                                }
+                            }
+                        }
+                    }
                 }
             }
+        }
+
+        if channel.starts_with("watch:") && channel.ends_with(":namespaces") {
+            if let Some((watch_ctx, _, _)) = watch_channel_parts(&channel) {
+                if let Some(items) = payload.as_array() {
+                    let mut ns_list: Vec<String> = items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("name").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect();
+                    ns_list.sort();
+                    if !ns_list.is_empty() {
+                        if watch_ctx == self.active_context {
+                            self.namespaces = ns_list;
+                            self.namespace_discovery_error = None;
+                            if self.input_mode == InputMode::Command {
+                                if let Some(ref target) = self.command_tab_target {
+                                    let query = self
+                                        .command_tab_base
+                                        .as_deref()
+                                        .unwrap_or(&self.command_buffer);
+                                    let suggs = command_suggestions_full(
+                                        query,
+                                        &self.crds,
+                                        &self.namespaces,
+                                        self.namespace_discovery_error.as_deref(),
+                                    );
+                                    if let Some(pos) =
+                                        suggs.iter().position(|(cmd, _)| &cmd.target == target)
+                                    {
+                                        self.command_suggestion_idx = pos;
+                                    }
+                                }
+                            }
+                        } else if let Some(mux) = &mut self.mux_state {
+                            if let Some(inactive) = &mut mux.inactive_pane {
+                                if watch_ctx == inactive.context {
+                                    inactive.namespaces = ns_list;
+                                    inactive.namespace_discovery_error = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
         }
     }
 
@@ -14436,6 +17154,7 @@ impl App {
             ActiveView::NodeInspector(_) => "Node & GPU Hardware Inspector",
             ActiveView::Topology(_) => "Workload & Traffic Topology Flow",
             ActiveView::GpuInfo(_) => "GPU Info & VRAM Allocation",
+            ActiveView::Cost(_) => "Cost & Compute",
             ActiveView::Bgp(_) => "BGP Peering & Route Advertisements",
             ActiveView::Top(top) => match top.active_tab {
                 top_view::TopTab::Pods => "Top Pods Hotspots",
@@ -14484,55 +17203,204 @@ impl App {
                 contexts: &context_chips,
                 context_chip_rects: Some(&self.context_chip_rects),
                 update_available: self.tui_config.update_available.as_deref(),
+                alert_badge: crate::ui::header::AlertBadge {
+                    count: self.notifications.unread(),
+                    has_error: self.notifications.unread_has_error(),
+                },
             },
         );
 
         // 2. Render Main View Body — Clear first to prevent ghosting artifacts
         //    (e.g. log lines lingering below the table when switching views)
-        f.render_widget(ratatui::widgets::Clear, chunks[1]);
-        match &self.active_view {
-            ActiveView::Table(table) => {
-                if self.cluster_unreachable && table.raw_items.is_empty() {
-                    let elapsed = self.connection_attempt_start.elapsed().as_secs();
-                    crate::views::cracked_lens::render_cracked_lens(
+        if self.mux_state.is_none() {
+            self.render_view_body(
+                f,
+                chunks[1],
+                &self.active_view,
+                &self.active_context,
+                &self.cluster_name,
+                &self.server_url,
+                self.cluster_unreachable,
+                self.connection_attempt_start,
+                &self.assistant_state,
+                &self.ai_settings,
+            );
+        } else {
+            let split_ratio = self
+                .mux_state
+                .as_ref()
+                .map(|m| m.split_ratio.clamp(20, 80))
+                .unwrap_or(50);
+            let h_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(split_ratio),
+                    Constraint::Percentage(100 - split_ratio),
+                ])
+                .split(chunks[1]);
+
+            if let Some(mux) = self.mux_state.as_mut() {
+                mux.pane_rects = (h_chunks[0], h_chunks[1]);
+            }
+
+            let mux = self.mux_state.as_ref().unwrap();
+
+            let focused = mux.focused_pane;
+
+            // 1. Left Pane
+            let left_is_focused = focused == 0;
+            let left_title = if left_is_focused {
+                format!(" [1: {}] ● ACTIVE ", self.active_context)
+            } else if let Some(inactive) = &mux.inactive_pane {
+                format!(" [1: {}] ", inactive.context)
+            } else {
+                format!(" [1: {}] ", self.active_context)
+            };
+
+            let left_block = ratatui::widgets::Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_type(Theme::border_type())
+                .border_style(Style::default().fg(Theme::BORDER_FOCUS))
+                .title(ratatui::text::Span::styled(
+                    left_title,
+                    if left_is_focused {
+                        Style::default()
+                            .fg(Theme::CYAN)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Theme::DIM)
+                    },
+                ));
+            let left_inner = left_block.inner(h_chunks[0]);
+            f.render_widget(left_block, h_chunks[0]);
+
+            if left_is_focused {
+                self.render_view_body(
+                    f,
+                    left_inner,
+                    &self.active_view,
+                    &self.active_context,
+                    &self.cluster_name,
+                    &self.server_url,
+                    self.cluster_unreachable,
+                    self.connection_attempt_start,
+                    &self.assistant_state,
+                    &self.ai_settings,
+                );
+            } else if let Some(inactive) = &mux.inactive_pane {
+                self.render_view_body(
+                    f,
+                    left_inner,
+                    &inactive.active_view,
+                    &inactive.context,
+                    &inactive.cluster_name,
+                    &inactive.server_url,
+                    inactive.cluster_unreachable,
+                    inactive.connection_attempt_start,
+                    &inactive.assistant_state,
+                    &inactive.ai_settings,
+                );
+            } else {
+                self.render_view_body(
+                    f,
+                    left_inner,
+                    &self.active_view,
+                    &self.active_context,
+                    &self.cluster_name,
+                    &self.server_url,
+                    self.cluster_unreachable,
+                    self.connection_attempt_start,
+                    &self.assistant_state,
+                    &self.ai_settings,
+                );
+            }
+
+            // 2. Right Pane
+            let right_is_focused = focused == 1;
+            if let Some(picker) = &mux.picker {
+                let right_block = ratatui::widgets::Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .border_type(Theme::border_type())
+                    .border_style(Style::default().fg(Theme::BORDER_FOCUS))
+                    .title(ratatui::text::Span::styled(
+                        if right_is_focused {
+                            " [2: Select Context] ● ACTIVE "
+                        } else {
+                            " [2: Select Context] "
+                        },
+                        if right_is_focused {
+                            Style::default()
+                                .fg(Theme::CYAN)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Theme::DIM)
+                        },
+                    ));
+                let right_inner = right_block.inner(h_chunks[1]);
+                f.render_widget(right_block, h_chunks[1]);
+                crate::ui::render_context_picker_into(
+                    f,
+                    right_inner,
+                    &picker.contexts,
+                    &self.active_context,
+                    picker.selected_idx,
+                    &picker.filter,
+                    true,
+                );
+            } else {
+                let right_title = if right_is_focused {
+                    format!(" [2: {}] ● ACTIVE ", self.active_context)
+                } else if let Some(inactive) = &mux.inactive_pane {
+                    format!(" [2: {}] ", inactive.context)
+                } else {
+                    format!(" [2: {}] ", self.active_context)
+                };
+
+                let right_block = ratatui::widgets::Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .border_type(Theme::border_type())
+                    .border_style(Style::default().fg(Theme::BORDER_FOCUS))
+                    .title(ratatui::text::Span::styled(
+                        right_title,
+                        if right_is_focused {
+                            Style::default()
+                                .fg(Theme::CYAN)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Theme::DIM)
+                        },
+                    ));
+                let right_inner = right_block.inner(h_chunks[1]);
+                f.render_widget(right_block, h_chunks[1]);
+
+                if right_is_focused {
+                    self.render_view_body(
                         f,
-                        chunks[1],
+                        right_inner,
+                        &self.active_view,
                         &self.active_context,
                         &self.cluster_name,
                         &self.server_url,
-                        elapsed,
+                        self.cluster_unreachable,
+                        self.connection_attempt_start,
+                        &self.assistant_state,
+                        &self.ai_settings,
                     );
-                } else {
-                    render_resource_table(f, chunks[1], table);
+                } else if let Some(inactive) = &mux.inactive_pane {
+                    self.render_view_body(
+                        f,
+                        right_inner,
+                        &inactive.active_view,
+                        &inactive.context,
+                        &inactive.cluster_name,
+                        &inactive.server_url,
+                        inactive.cluster_unreachable,
+                        inactive.connection_attempt_start,
+                        &inactive.assistant_state,
+                        &inactive.ai_settings,
+                    );
                 }
             }
-            ActiveView::Yaml(yaml) => render_yaml_view(f, chunks[1], yaml),
-            ActiveView::Describe(desc) => render_describe_view(f, chunks[1], desc),
-            ActiveView::Logs(logs) => render_logs_view(f, chunks[1], logs),
-            ActiveView::PortForwards(pf) => render_port_forward_view(f, chunks[1], pf),
-            ActiveView::Helm(helm) => render_helm_view(f, chunks[1], helm),
-            ActiveView::HelmDetail(detail) => render_helm_detail_view(f, chunks[1], detail),
-            ActiveView::Argo(argo) => argo_view::render_argo_view(f, chunks[1], argo),
-            ActiveView::ArgoDetail(detail) => argo_detail_view::render_argo_detail_view_with(
-                f,
-                chunks[1],
-                detail,
-                self.tui_config.argo_ui_url.is_some(),
-            ),
-            ActiveView::Overview(ov) => render_overview_view(f, chunks[1], ov),
-            ActiveView::Toolbox(tb) => render_toolbox_view(f, chunks[1], tb),
-            ActiveView::Assistant => {
-                render_assistant_view(f, chunks[1], &self.assistant_state, &self.ai_settings)
-            }
-            ActiveView::Settings(s) => render_settings_view(f, chunks[1], s),
-            ActiveView::TuiConfig(s) => render_tui_config_view(f, chunks[1], s, &self.tui_config),
-            ActiveView::Tree(tree) => render_tree_view(f, chunks[1], tree),
-            ActiveView::NodeInspector(ni) => render_node_inspector_view(f, chunks[1], ni),
-            ActiveView::Topology(topo) => topology_view::render_topology_view(f, chunks[1], topo),
-            ActiveView::GpuInfo(gpu) => gpu_view::render(f, chunks[1], gpu),
-            ActiveView::Bgp(bgp) => render_bgp_view(f, chunks[1], bgp),
-            ActiveView::Top(top) => top_view::render_top_view(f, chunks[1], top),
-            ActiveView::Changed(changed) => render_changed_view(f, chunks[1], changed),
         }
 
         // 3. Render Status Bar
@@ -14606,16 +17474,39 @@ impl App {
             _ => (0, 0, false),
         };
 
+        // Unread alerts outlive the 3-4s toast: a standing hint until opened.
+        let unread_hint = match self.notifications.unread() {
+            0 => None,
+            1 => Some("1 alert - :notifications".to_string()),
+            n => Some(format!("{n} alerts - :notifications")),
+        };
         let toast_prop = self
             .toast
             .as_ref()
-            .map(|(msg, _, style)| (msg.as_str(), *style));
+            .map(|(msg, _, style)| (msg.as_str(), *style))
+            .or_else(|| {
+                unread_hint
+                    .as_deref()
+                    .map(|h| (h, crate::notifications::Level::Error.style()))
+            });
 
         let suggestions = if self.input_mode == InputMode::Command {
-            Some(command_suggestions_with_crds(
-                &self.command_buffer,
+            let query = self
+                .command_tab_base
+                .as_deref()
+                .unwrap_or(&self.command_buffer);
+            let suggs = command_suggestions_full(
+                query,
                 &self.crds,
-            ))
+                &self.namespaces,
+                self.namespace_discovery_error.as_deref(),
+            );
+            if let Some(ref target) = self.command_tab_target {
+                if let Some(pos) = suggs.iter().position(|(cmd, _)| &cmd.target == target) {
+                    self.command_suggestion_idx = pos;
+                }
+            }
+            Some(suggs)
         } else {
             None
         };
@@ -14733,6 +17624,16 @@ impl App {
                     )
                 }
             }
+            ActiveView::Cost(_) => Some(
+                &[
+                    ("<:>", "Cmd"),
+                    ("<↑/↓>", "Scroll"),
+                    ("<←/→>", "Columns"),
+                    ("<r>", "Refresh"),
+                    ("<Esc>", "Back"),
+                    ("<?>", "Help"),
+                ][..],
+            ),
             ActiveView::GpuInfo(_) => Some(
                 &[
                     ("<:>", "Cmd"),
@@ -14785,6 +17686,7 @@ impl App {
                 &[
                     ("<:>", "Cmd"),
                     ("<↑/↓>", "Move"),
+                    ("<t>", "Re-root"),
                     ("<Enter>", "Jump"),
                     ("<x>", "Actions"),
                     ("<l>", "Logs"),
@@ -15162,6 +18064,30 @@ impl App {
             render_modal(f, size, modal);
         } else if self.show_help {
             render_help_modal(f, size);
+        } else if self.show_notifications {
+            let shown = crate::ui::render_notifications_modal(
+                f,
+                size,
+                &self.notifications,
+                self.notifications_scroll,
+            );
+            self.notifications_rows = shown.rows;
+            self.notifications_scroll = shown.scroll;
+            self.notifications
+                .mark_seen(shown.scroll, shown.rows, self.notifications_seen_upto);
+        }
+
+        // An agent's approval prompt, over every view and dialog. Before the
+        // selection pass, so a drag still copies what is on screen.
+        self.consents.shown();
+        if let Some(pending) = self.consents.front() {
+            crate::ui::dialogs::render_consent(
+                f,
+                size,
+                pending,
+                self.consents.seconds_left(),
+                self.consents.ready_in(self.consent_arm_delay),
+            );
         }
 
         // 5. Global drag-to-copy selection overlay: highlight the selected
@@ -15170,6 +18096,65 @@ impl App {
         if let Some((anchor, cursor)) = self.screen_selection {
             let text = apply_screen_selection(f.buffer_mut(), anchor, cursor);
             *self.screen_selection_text.borrow_mut() = text;
+        }
+    }
+
+    pub fn render_view_body(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        view: &ActiveView,
+        context: &str,
+        cluster_name: &str,
+        server_url: &str,
+        cluster_unreachable: bool,
+        connection_attempt_start: Instant,
+        assistant_state: &crate::views::assistant_view::AssistantViewState,
+        ai_settings: &crate::ai_config::AiSettings,
+    ) {
+        f.render_widget(ratatui::widgets::Clear, area);
+        match view {
+            ActiveView::Table(table) => {
+                if cluster_unreachable && table.raw_items.is_empty() {
+                    let elapsed = connection_attempt_start.elapsed().as_secs();
+                    crate::views::cracked_lens::render_cracked_lens(
+                        f,
+                        area,
+                        context,
+                        cluster_name,
+                        server_url,
+                        elapsed,
+                    );
+                } else {
+                    render_resource_table(f, area, table);
+                }
+            }
+            ActiveView::Yaml(yaml) => render_yaml_view(f, area, yaml),
+            ActiveView::Describe(desc) => render_describe_view(f, area, desc),
+            ActiveView::Logs(logs) => render_logs_view(f, area, logs),
+            ActiveView::PortForwards(pf) => render_port_forward_view(f, area, pf),
+            ActiveView::Helm(helm) => render_helm_view(f, area, helm),
+            ActiveView::HelmDetail(detail) => render_helm_detail_view(f, area, detail),
+            ActiveView::Argo(argo) => argo_view::render_argo_view(f, area, argo),
+            ActiveView::ArgoDetail(detail) => argo_detail_view::render_argo_detail_view_with(
+                f,
+                area,
+                detail,
+                self.tui_config.argo_ui_url.is_some(),
+            ),
+            ActiveView::Overview(ov) => render_overview_view(f, area, ov),
+            ActiveView::Toolbox(tb) => render_toolbox_view(f, area, tb),
+            ActiveView::Assistant => render_assistant_view(f, area, assistant_state, ai_settings),
+            ActiveView::Settings(s) => render_settings_view(f, area, s),
+            ActiveView::TuiConfig(s) => render_tui_config_view(f, area, s, &self.tui_config),
+            ActiveView::Tree(tree) => render_tree_view(f, area, tree),
+            ActiveView::NodeInspector(ni) => render_node_inspector_view(f, area, ni),
+            ActiveView::Topology(topo) => topology_view::render_topology_view(f, area, topo),
+            ActiveView::GpuInfo(gpu) => gpu_view::render(f, area, gpu),
+            ActiveView::Cost(cost) => cost_view::render(f, area, cost),
+            ActiveView::Bgp(bgp) => render_bgp_view(f, area, bgp),
+            ActiveView::Top(top) => top_view::render_top_view(f, area, top),
+            ActiveView::Changed(changed) => render_changed_view(f, area, changed),
         }
     }
 }
@@ -15347,95 +18332,6 @@ pub fn get_clipboard_text() -> Option<String> {
         }
     }
     None
-}
-
-pub fn extract_tool_call_start_info(v: &serde_json::Value) -> Option<(String, String, String)> {
-    let call_id = v
-        .get("call_id")
-        .or_else(|| v.get("callId"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let tool_call_obj = v.get("tool_call").or_else(|| v.get("toolCall"))?;
-    let inner_map = tool_call_obj.as_object()?;
-    // Strictly find the payload key ending with "ToolCall" (e.g. bashToolCall, readToolCall),
-    // ignoring metadata siblings like hookAdditionalContexts, toolCallId, startedAtMs, completedAtMs.
-    let (key, inner) = inner_map.iter().find(|(k, _)| k.ends_with("ToolCall"))?;
-    let mut tool_name = key.strip_suffix("ToolCall").unwrap_or(key).to_string();
-
-    // Skip internal hooks that are not executable tools
-    if tool_name == "hookAdditionalContexts" {
-        return None;
-    }
-
-    if tool_name == "callMcpTool" || tool_name == "mcp" {
-        if let Some(t) = inner
-            .pointer("/args/tool")
-            .or_else(|| inner.pointer("/args/name"))
-            .and_then(|s| s.as_str())
-        {
-            tool_name = t.to_string();
-        }
-    }
-
-    let mut args_summary = String::new();
-    if let Some(sub_args) = inner.pointer("/args/arguments") {
-        if let Some(obj) = sub_args.as_object() {
-            args_summary = serde_json::to_string(obj).unwrap_or_default();
-        } else {
-            args_summary = sub_args.to_string();
-        }
-    } else if let Some(args) = inner.get("args") {
-        if let Some(cmd) = args.get("command").and_then(|s| s.as_str()) {
-            args_summary = cmd.to_string();
-        } else if let Some(path) = args.get("path").and_then(|s| s.as_str()) {
-            args_summary = format!("path: {}", path);
-        } else if let Some(pattern) = args.get("pattern").and_then(|s| s.as_str()) {
-            args_summary = format!("pattern: {}", pattern);
-        } else if let Some(query) = args.get("query").and_then(|s| s.as_str()) {
-            args_summary = format!("query: {}", query);
-        } else if let Some(name) = args.get("name").and_then(|s| s.as_str()) {
-            args_summary = format!("name: {}", name);
-        } else if let Some(s) = args.as_str() {
-            args_summary = s.to_string();
-        } else if let Some(obj) = args.as_object() {
-            if obj.is_empty() {
-                args_summary = String::new();
-            } else {
-                args_summary = serde_json::to_string(obj).unwrap_or_default();
-            }
-        } else {
-            args_summary = args.to_string();
-        }
-    }
-
-    Some((call_id, tool_name, args_summary))
-}
-
-pub fn extract_tool_call_completed_info(v: &serde_json::Value) -> Option<(String, bool)> {
-    let call_id = v
-        .get("call_id")
-        .or_else(|| v.get("callId"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    // Check if this completion corresponds to an internal metadata hook that has no ToolCall
-    if let Some(tool_call_obj) = v.get("tool_call").or_else(|| v.get("toolCall")) {
-        if let Some(inner_map) = tool_call_obj.as_object() {
-            if !inner_map.iter().any(|(k, _)| k.ends_with("ToolCall")) {
-                return None;
-            }
-        }
-    }
-
-    let is_error = v
-        .get("is_error")
-        .or_else(|| v.get("isError"))
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
-    Some((call_id, is_error))
 }
 
 pub fn parse_involved_object(item: &serde_json::Value) -> (String, String) {

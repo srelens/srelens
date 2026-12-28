@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import * as layout from "../lib/consoleLayout";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fluxManifest from "../../../../examples/extensions/flux.json";
 import { takeExtensionAction } from "../extensions/actionRequests";
@@ -7,12 +8,14 @@ import userEvent from "@testing-library/user-event";
 import { Console } from "./Console";
 import { invalidateAgentInventory } from "../lib/agentInventory";
 import { ConsoleProvider, useConsole } from "../console";
+import { setAssistantEnabled, setClusterAssistant } from "../lib/assistant";
 import { pinContextKey, resetContexts, setContexts } from "../lib/clusters";
 import { defaultState } from "../lib/tabs";
 import { logsRoute } from "../screens/Logs";
 import * as tabsStore from "../lib/tabsStore";
+import { setNamespaces } from "../lib/workspace";
 import { lockWorkspace, resetLock, __setKnownVaultMode } from "./LockGate";
-import { extensionClusterResourceRoute, extensionClusterRoute, type ClusterContext } from "@srelens/core";
+import { extensionClusterResourceRoute, extensionClusterRoute, extensionRoute, type ClusterContext } from "@srelens/core";
 
 const {
   useAgentRun,
@@ -55,6 +58,10 @@ vi.mock("../lib/agentRun", () => ({
   useActiveRunKey,
   chooseAgent,
   useRunSubject,
+  // What `lib/assistant` asks when a switch flips (#968): no run is busy here.
+  getRunSummaries: () => [],
+  getRun: () => ({ busy: false }),
+  getRunSubject: () => undefined,
 }));
 
 // The dock is desktop-only: nothing in a browser can answer a question, since
@@ -191,9 +198,61 @@ beforeEach(() => {
   stopAgentRun.mockReset();
   chooseAgent.mockReset();
   useActiveRunKey.mockReset().mockReturnValue(null);
+  layout.__resetConsoleLayoutForTests();
 });
 
 describe("Console", () => {
+  it("is resized from its top edge, the reader's height kept by the app (#944)", async () => {
+    const user = userEvent.setup();
+    useAgentRun.mockReturnValue(runState({ turns: [{ id: 1, role: "user", text: "how many pods fit?", calls: [], at: 1 }] }));
+    useRun.mockReturnValue(runState({ turns: [{ id: 1, role: "user", text: "how many pods fit?", calls: [], at: 1 }] }));
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    const grip = screen.getByRole("separator", { name: "Resize console" });
+    fireEvent.keyDown(grip, { key: "End" });
+    // The window's height less the room the page always keeps.
+    expect(layout.consoleHeight()).toBe(layout.consoleHeightBounds(window.innerHeight).max);
+    expect(screen.getByRole("log").style.height).toBe(`${layout.consoleHeight()}px`);
+  });
+
+  it("fills the content area when maximized, and steps back when it is folded away (#944)", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    await user.click(screen.getByRole("button", { name: "Maximize console" }));
+    expect(layout.consoleMaximized()).toBe(true);
+    expect(screen.queryByRole("separator")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Minimize console" }));
+    expect(layout.consoleMaximized()).toBe(false);
+  });
+
+  it("hands the room the page above can spare to the dock (#948)", async () => {
+    const user = userEvent.setup();
+    useAgentRun.mockReturnValue(runState({ turns: [{ id: 1, role: "user", text: "q", calls: [], at: 1 }] }));
+    useRun.mockReturnValue(runState({ turns: [{ id: 1, role: "user", text: "q", calls: [], at: 1 }] }));
+    render(
+      <ConsoleProvider onToggleTheme={() => {}}>
+        <Elsewhere />
+        <Console spareAbove={40} />
+      </ConsoleProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    expect(screen.getByRole("log").style.maxHeight).toContain("px)");
+  });
+
+  it("offers neither Maximize nor a grip in the full view, where the screen is the conversation", () => {
+    render(<ConsoleProvider onToggleTheme={() => {}}><Console fullView /></ConsoleProvider>);
+    expect(screen.queryByRole("button", { name: "Maximize console" })).toBeNull();
+    expect(screen.queryByRole("separator")).toBeNull();
+  });
+
+  it("keeps a dragged height off the full view's command list, which it could not shrink", async () => {
+    layout.setConsoleHeight(500);
+    render(<ConsoleProvider onToggleTheme={() => {}}><Console fullView /></ConsoleProvider>);
+    await userEvent.type(screen.getByRole("textbox", { name: "Console prompt" }), "/");
+    expect(screen.getByRole("log").style.height).toBe("");
+  });
+
   it("asks the agent with what was typed at the prompt, and clears it", async () => {
     const user = userEvent.setup();
     setup();
@@ -323,6 +382,82 @@ describe("Console", () => {
         }),
       }),
     );
+  });
+
+  /**
+   * An app's page pins its cluster in its route (#695), as a detail tab does
+   * (#834), so the rail can be somewhere else. The dock's label names the tab's
+   * cluster, so a question sent to the rail's names one and reaches the other.
+   */
+  const APP_ROUTES = [
+    ["a list, where a peek opens", extensionClusterRoute("prod", "org.example.argocd", "applications")],
+    ["a resource's tab", extensionClusterResourceRoute("prod", "org.example.argocd", "applications", "payments", "web")],
+  ];
+  const onAppWithTheRailElsewhere = (route: string) => {
+    const contexts = [ctx("prod", "prod-eu"), ctx("stage", "stage-eu")];
+    setContexts(contexts);
+    tabsStore.setState(defaultState(contexts));
+    tabsStore.setActiveCluster("stage", "stage-eu");
+    tabsStore.openTab(route, { clusterName: "prod-eu" });
+    expect(tabsStore.currentWorkspace().activeCluster).toBe("stage");
+  };
+
+  it.each(APP_ROUTES)("asks from %s about the app's cluster, not the rail's", async (_, route) => {
+    const user = userEvent.setup();
+    onAppWithTheRailElsewhere(route);
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    expect(askAgent).toHaveBeenCalledWith("x", expect.objectContaining({ about: expect.objectContaining({ cluster: "prod-eu" }) }));
+  });
+
+  it.each(APP_ROUTES)("narrows a question from %s to the app's cluster, not the rail's", async (_, route) => {
+    const user = userEvent.setup();
+    onAppWithTheRailElsewhere(route);
+    setNamespaces("prod", ["payments"]);
+    setNamespaces("stage", ["somewhere-else"]);
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    expect(askAgent).toHaveBeenCalledWith("x", expect.objectContaining({ about: expect.objectContaining({ namespaces: ["payments"] }) }));
+  });
+
+  it("does not retarget a legacy app page when another context reuses its old display name", async () => {
+    const user = userEvent.setup();
+    const original = ctx("original-id", "cluster/a");
+    const stage = ctx("stage-id", "stage");
+    const initial = [original, stage];
+    setContexts(initial);
+    tabsStore.setState(defaultState(initial));
+    tabsStore.setActiveCluster(stage.stableId, stage.name);
+    tabsStore.openTab(extensionRoute("cluster/a", "org.example.argocd", "applications"), {
+      clusterName: original.name,
+    });
+
+    // ExtensionPage has pinned `original-id` locally. Its static route still
+    // says `cluster/a`, so a fresh name lookup after this listing would point
+    // the console at the replacement while the visible page stays original.
+    const renamed = { ...original, name: "first/cluster/a" };
+    const replacement = ctx("replacement-id", "cluster/a");
+    setContexts([renamed, replacement, stage]);
+    setNamespaces(replacement.stableId, ["replacement-only"]);
+
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    const box = screen.getByRole("textbox", { name: "Console prompt" });
+    await user.type(box, "what is on this page");
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await screen.findByText(/no cluster is active/i)).toBeTruthy();
+    expect(askAgent).not.toHaveBeenCalled();
+  });
+
+  it("asks about the rail's cluster from an app page that cannot say which cluster it is on", async () => {
+    const user = userEvent.setup();
+    const stage = ctx("stage", "stage-eu");
+    setContexts([stage]);
+    tabsStore.setState(defaultState([stage]));
+    tabsStore.openTab(extensionClusterRoute("gone", "org.example.argocd", "applications"), { clusterName: "gone" });
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    expect(askAgent).toHaveBeenCalledWith("x", expect.objectContaining({ about: expect.objectContaining({ cluster: "stage-eu" }) }));
   });
 
   it("opens and forwards a question asked from anywhere else", async () => {
@@ -1782,5 +1917,88 @@ describe("app commands in the palette (#544)", () => {
       expect(takeExtensionAction({ ...helmReleaseSelection, context: "srelens-context:/kube/a%23b#c" })).toBeNull();
       expect(takeExtensionAction({ ...helmReleaseSelection, context: "srelens-context:/kube/a#b%23c" })).toBe("helmreleases-reconcile");
     });
+  });
+});
+
+/**
+ * #968: where the AI Assistant is off, the dock stays as the app's command
+ * palette and nothing else — no question leaves it, and nothing on it says AI.
+ */
+describe("Console — where the AI Assistant is off", () => {
+  const prompt = () => screen.getByRole("textbox", { name: "Console prompt" }) as HTMLTextAreaElement;
+
+  it("runs a / command while the AI Assistant is off for the cluster", async () => {
+    const user = userEvent.setup();
+    const onToggleTheme = vi.fn();
+    setClusterAssistant(HARNESS_CTX.stableId, false);
+    setup({ onToggleTheme });
+    await user.type(prompt(), "/theme{Enter}");
+    expect(onToggleTheme).toHaveBeenCalledTimes(1);
+    expect(askAgent).not.toHaveBeenCalled();
+  });
+
+  it("says only that nothing matched, with no offer to ask the agent", async () => {
+    const user = userEvent.setup();
+    setClusterAssistant(HARNESS_CTX.stableId, false);
+    setup();
+    await user.type(prompt(), "/zzzz");
+    expect(await screen.findByText("No command matches.")).toBeTruthy();
+    expect(screen.queryByText(/ask the agent/)).toBeNull();
+  });
+
+  it("sends nothing and keeps the draft and the image when the cluster is switched off mid-question", async () => {
+    const user = userEvent.setup();
+    const shot = () => new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
+    setup();
+    // Open the dock (its attachments row is drawn only then); that question is not this test's.
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    askAgent.mockClear();
+    fireEvent.paste(prompt(), { clipboardData: { files: [shot()], types: ["Files"] } });
+    await screen.findByAltText("Attachment 1");
+    await user.type(prompt(), "why is it slow");
+
+    act(() => { setClusterAssistant(HARNESS_CTX.stableId, false); });
+    fireEvent.keyDown(prompt(), { key: "Enter" });
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(askAgent).not.toHaveBeenCalled();
+    expect(prompt().value).toBe("why is it slow");
+
+    // Switched back on, the question is exactly as it was left, image and all.
+    act(() => { setClusterAssistant(HARNESS_CTX.stableId, true); });
+    expect(prompt().value).toBe("why is it slow");
+    expect(screen.getByAltText("Attachment 1")).toBeTruthy();
+  });
+
+  it("ignores a question from a screen, and says why with a way to Settings", async () => {
+    const user = userEvent.setup();
+    setClusterAssistant(HARNESS_CTX.stableId, false);
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    expect(askAgent).not.toHaveBeenCalled();
+    expect(screen.getByText("AI Assistant is off for prod-eu")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Open Settings" }));
+    expect(tabsStore.activeRoute()).toBe("/settings");
+  });
+
+  it("shows no Ask wording and no agent picker while the assistant is off", async () => {
+    setClusterAssistant(HARNESS_CTX.stableId, false);
+    setup();
+    await act(async () => {});
+    expect(prompt().getAttribute("placeholder")).toBe("Type / for commands");
+    expect(screen.queryByText(/Ask about/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Choose agent/ })).toBeNull();
+    expect(screen.queryByText(/^Agent$/)).toBeNull();
+  });
+
+  it("says the assistant is off, not off for a cluster, when it is off everywhere", async () => {
+    const user = userEvent.setup();
+    setAssistantEnabled(false);
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    expect(screen.getByText("AI Assistant is off")).toBeTruthy();
+    expect(askAgent).not.toHaveBeenCalled();
   });
 });

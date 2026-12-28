@@ -1,5 +1,5 @@
 import { createElement } from "react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Body } from "../shell/Body";
@@ -16,6 +16,7 @@ const core = vi.hoisted(() => ({
   getManifest: vi.fn(),
   applyManifest: vi.fn(),
   diffManifest: vi.fn(),
+  diffSecret: vi.fn(),
   validateManifest: vi.fn(),
   deleteResource: vi.fn(),
   getSecret: vi.fn(),
@@ -34,8 +35,16 @@ vi.mock("@srelens/core/react", async (orig) => ({
 // editor the way a reader would.
 const { active } = vi.hoisted(() => ({ active: { name: "prod-eu", stableId: "prod-eu", key: "prod-eu" } }));
 // The console the Review button hands the draft to.
-const { ask } = vi.hoisted(() => ({ ask: vi.fn() }));
-vi.mock("../console", () => ({ useConsole: () => ({ ask }) }));
+// `useAsk` answers nothing where the AI Assistant may not act (#968), and says
+// which cluster it was asked about.
+const { ask, assistant } = vi.hoisted(() => ({ ask: vi.fn(), assistant: { off: false, askedFor: [] as unknown[] } }));
+vi.mock("../console", () => ({
+  useConsole: () => ({ ask }),
+  useAsk: (cluster?: string | null) => {
+    assistant.askedFor.push(cluster);
+    return assistant.off ? undefined : ask;
+  },
+}));
 vi.mock("../lib/clusters", async (orig) => ({
   ...(await orig<typeof import("../lib/clusters")>()),
   useActiveContext: () => ({ ...active }),
@@ -55,6 +64,11 @@ vi.mock("@srelens/ui-kit", async (importOriginal) => {
 });
 
 import { EditResource, TEMPLATES } from "./Edit";
+import type { ClusterContext } from "@srelens/core";
+import { resetContexts, setContexts } from "../lib/clusters";
+import { defaultState } from "../lib/tabs";
+import { TabScope } from "../lib/tabScope";
+import * as store from "../lib/tabsStore";
 
 // The same jsdom gaps every screen with a Radix dialog or picker stubs.
 if (!("ResizeObserver" in globalThis)) {
@@ -130,6 +144,8 @@ async function pick(label: string, option: string) {
 
 beforeEach(() => {
   editors.length = 0;
+  assistant.off = false;
+  assistant.askedFor.length = 0;
   active.name = "prod-eu";
   active.stableId = "prod-eu";
   core.getManifest.mockReset().mockResolvedValue({ yaml: LIVE });
@@ -138,9 +154,10 @@ beforeEach(() => {
     applied: true,
   });
   core.diffManifest.mockReset().mockResolvedValue({ documents: [] });
+  core.diffSecret.mockReset().mockResolvedValue({ documents: [] });
   core.validateManifest.mockReset().mockResolvedValue({ valid: true, errors: [] });
   core.deleteResource.mockReset().mockResolvedValue({ ok: true });
-  core.getSecret.mockReset().mockResolvedValue({ data: { password: "s3cret" } });
+  core.getSecret.mockReset().mockResolvedValue({ data: { password: "czNjcmV0" }, annotations: {}, yaml: SECRET });
   core.listCrds.mockReset().mockResolvedValue({ crds: [] });
   core.openApiSchema.mockReset().mockResolvedValue(SCHEMA);
   ask.mockReset();
@@ -191,6 +208,12 @@ describe("EditResource", () => {
     expect(latestEditor().ariaLabel).toBe("web manifest");
     // Nothing typed yet, so there is nothing to apply.
     expect(screen.getByRole("button", { name: "Apply" })).toHaveProperty("disabled", true);
+  });
+
+  it("says it is loading the manifest until the cluster answers", async () => {
+    core.getManifest.mockReturnValue(new Promise(() => {}));
+    render(<EditResource route={ROUTE} />);
+    expect(await screen.findByRole("status", { name: "Loading the manifest" })).toBeTruthy();
   });
 
   it("offers a Copy control over the manifest", async () => {
@@ -262,7 +285,7 @@ describe("EditResource", () => {
 
     await userEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() =>
-      expect(core.deleteResource).toHaveBeenCalledWith("prod-eu", "ConfigMap", "checkout", "web"),
+      expect(core.deleteResource).toHaveBeenCalledWith("prod-eu", "ConfigMap", "checkout", "web", undefined, undefined),
     );
     // The tab says what happened rather than showing an editor over nothing.
     expect(await screen.findByText(/ConfigMap web was deleted/)).toBeDefined();
@@ -287,24 +310,69 @@ describe("EditResource", () => {
     expect(core.getManifest).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a Secret's values out of the editor until they are revealed through the gated read", async () => {
-    // `k8s.getManifest` returns a Secret in the clear; the detail pane
-    // redacts it and the editor has to, or one tab over undoes the gate.
-    core.getManifest.mockResolvedValue({ yaml: SECRET });
+  it("opens a Secret with its values, editable, read through k8s.getSecret (#1085)", async () => {
+    // What the host sends on the ungated read: every value blanked. The
+    // editor must not show that, least of all with Apply live beside it.
+    core.getManifest.mockResolvedValue({ yaml: 'kind: Secret\ndata:\n  password: ""\n' });
     render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
-    await waitFor(() => expect(latestEditor()?.value).toBeDefined());
-    const shown = latestEditor().value as string;
-    expect(shown).not.toContain("czNjcmV0");
-    expect(shown).toContain("REDACTED");
-    expect(latestEditor().readOnly).toBe(true);
-    expect(screen.getByTestId("secret-redacted")).toBeDefined();
-    expect(core.getSecret).not.toHaveBeenCalled();
-
-    await userEvent.click(screen.getByRole("button", { name: "Reveal values" }));
-    await waitFor(() => expect(core.getSecret).toHaveBeenCalledWith("prod-eu", "checkout", "db"));
-    await waitFor(() => expect(latestEditor().value).toBe(SECRET));
-    expect(latestEditor().readOnly).toBe(false);
+    await waitFor(() => expect(latestEditor()?.value).toBe(SECRET));
+    expect(core.getSecret).toHaveBeenCalledWith("prod-eu", "checkout", "db");
+    expect(latestEditor().readOnly).not.toBe(true);
+    expect(screen.queryByRole("button", { name: "Reveal values" })).toBeNull();
     expect(screen.queryByTestId("secret-redacted")).toBeNull();
+  });
+
+  it("diffs a Secret through the gated k8s.diffSecret while the panel is open, so a changed value shows (#1085)", async () => {
+    // `k8s.diffManifest` blanks a Secret on both sides, so a changed value
+    // came back as an unchanged blank line. It still runs in the background
+    // for the "changed elsewhere" check; the audited read runs only while the
+    // reader is looking at the diff.
+    core.diffManifest.mockResolvedValue({
+      documents: [{ kind: "Secret", name: "db", exists: true, changed: false, currentResourceVersion: "1", rows: [{ tag: "same", left: '  password: ""', right: '  password: ""' }] }],
+    });
+    core.diffSecret.mockResolvedValue({
+      documents: [{ kind: "Secret", name: "db", exists: true, changed: true, currentResourceVersion: "1", rows: [{ tag: "replace", left: "  password: czNjcmV0", right: "  password: bmV3LXMzY3JldA==" }] }],
+    });
+    render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(SECRET));
+    act(() => latestEditor().onChange(SECRET.replace("czNjcmV0", "bmV3LXMzY3JldA==")));
+    await waitFor(() => expect(core.diffManifest).toHaveBeenCalled(), { timeout: 3000 });
+    expect(core.diffSecret).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Diff" }));
+    const panel = await screen.findByRole("complementary", { name: "Diff" });
+    await waitFor(() => expect(panel.textContent).toContain("bmV3LXMzY3JldA=="), { timeout: 3000 });
+    expect(core.diffSecret).toHaveBeenCalledWith("prod-eu", "checkout", "db", expect.stringContaining("bmV3LXMzY3JldA=="));
+  });
+
+  it("says it is comparing while a Secret's gated diff is on its way, not the blanked 'unchanged' (#1085)", async () => {
+    // The background diff blanks the values, so a changed value reads as an
+    // unchanged line. Shown under the open panel until the gated diff came
+    // back, it told the reader nothing would change.
+    core.diffManifest.mockResolvedValue({
+      documents: [{ kind: "Secret", name: "db", exists: true, changed: false, currentResourceVersion: "1", rows: [{ tag: "same", left: '  password: ""', right: '  password: ""' }] }],
+    });
+    core.diffSecret.mockImplementation(() => new Promise(() => {}));
+    render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(SECRET));
+    act(() => latestEditor().onChange(SECRET.replace("czNjcmV0", "bmV3LXMzY3JldA==")));
+    await waitFor(() => expect(core.diffManifest).toHaveBeenCalled(), { timeout: 3000 });
+    await waitFor(() => expect(screen.queryByText("Not compared")).toBeNull());
+
+    await userEvent.click(screen.getByRole("button", { name: "Diff" }));
+    const panel = await screen.findByRole("complementary", { name: "Diff" });
+    expect(panel.textContent).not.toContain('password: ""');
+    expect(within(panel).getByText("Comparing with the cluster")).toBeDefined();
+    await waitFor(() => expect(core.diffSecret).toHaveBeenCalled(), { timeout: 3000 });
+    expect(panel.textContent).not.toContain('password: ""');
+  });
+
+  it("says a Secret could not be read, rather than opening a blanked manifest to edit", async () => {
+    core.getManifest.mockResolvedValue({ yaml: 'kind: Secret\ndata:\n  password: ""\n' });
+    core.getSecret.mockResolvedValue({ error: "secrets \"db\" is forbidden" });
+    render(<EditResource route="/edit/prod-eu/Secret/checkout/db" />);
+    await waitFor(() => expect(document.body.textContent).toContain("forbidden"));
+    expect(latestEditor()?.value ?? "").not.toContain("password");
   });
 
   it("resolves a custom kind's group before reading its manifest", async () => {
@@ -321,9 +389,16 @@ describe("EditResource", () => {
       version: "v1",
       plural: "widgets",
     });
-    // `k8s.deleteResource` has no CRD path, so Delete on a custom resource
-    // would fail every time; it is withheld, as the list menu withholds it.
-    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+    // And Delete is told the same group, version and plural.
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(core.deleteResource).toHaveBeenCalledWith("prod-eu", "Widget", "checkout", "w1", undefined, {
+        group: "acme.io",
+        version: "v1",
+        plural: "widgets",
+      }),
+    );
   });
 
   it("keeps the cluster it opened on when the rail moves, and asks before writing there", async () => {
@@ -415,7 +490,7 @@ describe("EditResource", () => {
     act(() => latestEditor().onChange(EDITED));
     await userEvent.click(screen.getByRole("button", { name: "Diff" }));
     expect(await screen.findByText("Could not compare with the cluster", {}, { timeout: 3000 })).toBeDefined();
-    expect(screen.queryByText("No changes.")).toBeNull();
+    expect(screen.queryByText("No changes")).toBeNull();
     // And the header says so, whether or not the panel is open.
     expect(screen.getByText("Not compared")).toBeDefined();
   });
@@ -513,6 +588,15 @@ describe("EditResource", () => {
     expect((await screen.findByTestId("dry-run-verdict")).textContent).toContain("Dry run passed");
   });
 
+  it("offers no Review where the AI Assistant may not act on the pinned cluster (#968)", async () => {
+    assistant.off = true;
+    render(<EditResource route={ROUTE} />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+    expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
+    // Asked about the cluster the editor is pinned to, not the rail's.
+    expect(assistant.askedFor).toContain("prod-eu");
+  });
+
   it("hands the draft to the assistant for review, naming the cluster it is bound for", async () => {
     render(<EditResource route={ROUTE} />);
     await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
@@ -579,9 +663,17 @@ describe("EditResource", () => {
       version: "v1",
       plural: "deployments",
     });
-    // And no Delete: `k8s.deleteResource` resolves by kind alone, which here
-    // would be the built-in Deployment of the same name.
-    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+    // And Delete reaches this group's object, not the built-in Deployment of
+    // the same name.
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(core.deleteResource).toHaveBeenCalledWith("prod-eu", "Deployment", "checkout", "api", undefined, {
+        group: "acme.io",
+        version: "v1",
+        plural: "deployments",
+      }),
+    );
   });
 
   it("says when the manifest could not be read, instead of an empty editor", async () => {
@@ -642,5 +734,269 @@ describe("EditResource on /new", () => {
     // template's.
     await pick("Namespace", "payments");
     await waitFor(() => expect(latestEditor()?.value).toBe(TEMPLATES.ConfigMap("payments")));
+  });
+});
+
+/**
+ * On a protected cluster (#101) every write from the editor asks for the
+ * cluster's name. Apply and Delete already confirm through the gate; Force
+ * apply and Create had no confirm, and get one that carries it.
+ */
+describe("EditResource on a protected cluster (#101)", () => {
+  const PROD_EU: ClusterContext = { name: "prod-eu", stableId: "prod-eu", key: "prod-eu", cluster: "prod", server: "", isCurrent: true, sourceFile: "", authKind: "token" };
+  const typedIn = (dialog: HTMLElement) => within(dialog).getByRole("textbox", { name: "Type prod-eu to confirm" }) as HTMLInputElement;
+
+  beforeEach(() => {
+    setContexts([PROD_EU]);
+    store.setState(defaultState([PROD_EU]));
+    store.setWorkspaceProtected(store.getState().currentId, true);
+  });
+  afterEach(() => {
+    resetContexts();
+    store.setState(defaultState([]));
+  });
+
+  it("applies nothing from the Apply confirm until the name is typed", async () => {
+    render(<EditResource route={ROUTE} />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+    act(() => latestEditor().onChange(EDITED));
+    await userEvent.click(screen.getByRole("button", { name: "Apply" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("prod-eu is protected (workspace Default).")).toBeTruthy();
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Apply" }));
+    expect(core.applyManifest).not.toHaveBeenCalled();
+    expect(within(screen.getByRole("dialog")).getByText("Type prod-eu to confirm.")).toBeTruthy();
+
+    await userEvent.type(typedIn(dialog), "prod-eu");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(core.applyManifest).toHaveBeenCalledWith("prod-eu", EDITED, false));
+  });
+
+  it("deletes nothing from the Delete confirm until the name is typed", async () => {
+    render(<EditResource route={ROUTE} />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog");
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    expect(core.deleteResource).not.toHaveBeenCalled();
+    expect(within(dialog).getByText("Type prod-eu to confirm.")).toBeTruthy();
+
+    await userEvent.type(typedIn(dialog), "prod-eu");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(core.deleteResource).toHaveBeenCalledWith("prod-eu", "ConfigMap", "checkout", "web", undefined, undefined));
+  });
+
+  it("puts Force apply behind its own confirm, asking for the name afresh", async () => {
+    core.applyManifest.mockResolvedValueOnce({
+      documents: [
+        { kind: "ConfigMap", name: "web", applied: false, conflict: { managers: ["helm"], fields: [".data.key"], message: "conflict" } },
+      ],
+      applied: false,
+    });
+    render(<EditResource route={ROUTE} />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+    act(() => latestEditor().onChange(EDITED));
+    await userEvent.click(screen.getByRole("button", { name: "Apply" }));
+    const apply = await screen.findByRole("dialog");
+    await userEvent.type(typedIn(apply), "prod-eu");
+    await userEvent.click(within(apply).getByRole("button", { name: "Apply" }));
+
+    const banner = await screen.findByRole("alert");
+    await userEvent.click(within(banner).getByRole("button", { name: "Force apply" }));
+    const force = await screen.findByRole("dialog");
+    expect(within(force).getByText("Force apply?")).toBeTruthy();
+    // The name was typed for the plain apply; forcing is its own question.
+    expect(typedIn(force).value).toBe("");
+
+    await userEvent.click(within(force).getByRole("button", { name: "Force apply" }));
+    expect(core.applyManifest).toHaveBeenCalledTimes(1);
+    expect(within(force).getByText("Type prod-eu to confirm.")).toBeTruthy();
+
+    await userEvent.type(typedIn(force), "prod-eu");
+    await userEvent.click(within(force).getByRole("button", { name: "Force apply" }));
+    await waitFor(() => expect(core.applyManifest).toHaveBeenLastCalledWith("prod-eu", EDITED, true));
+  });
+
+  it("puts Create behind a confirm, and draws no field on the page itself", async () => {
+    render(<EditResource route="/new/prod-eu" />);
+    await waitFor(() => expect(latestEditor()?.value).toBe(TEMPLATES.Deployment("default")));
+    // The question is Create's confirm's, not the page's.
+    expect(screen.queryByRole("textbox", { name: "Type prod-eu to confirm" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(core.applyManifest).not.toHaveBeenCalled();
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(core.applyManifest).not.toHaveBeenCalled();
+    expect(within(dialog).getByText("Type prod-eu to confirm.")).toBeTruthy();
+
+    await userEvent.type(typedIn(dialog), "prod-eu");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(core.applyManifest).toHaveBeenCalledWith("prod-eu", TEMPLATES.Deployment("default"), false),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});
+
+/**
+ * The lock screen replaces the tabs, so locking unmounts the editor and
+ * unlocking mounts it again (#367).
+ */
+describe("a manifest behind the lock screen", () => {
+  const LIVE_101 = LIVE.replace('"100"', '"101"');
+
+  function open(route: string) {
+    store.setState(defaultState([]));
+    store.openTab(route);
+    const { tabs, activeId } = store.currentWorkspace();
+    const tab = tabs.find((t) => t.id === activeId)!;
+    return () => {
+      editors.length = 0;
+      return render(
+        <TabScope.Provider value={tab.id}>
+          <EditResource route={tab.route} />
+        </TabScope.Provider>,
+      );
+    };
+  }
+
+  /** The editor with an unsaved change in it. */
+  async function edited() {
+    const mount = open(ROUTE);
+    const view = mount();
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+    act(() => latestEditor().onChange(EDITED));
+    return { mount, view };
+  }
+  const applyButton = () => screen.getByRole("button", { name: "Apply" });
+
+  it("comes back as it was typed", async () => {
+    const { mount, view } = await edited();
+    view.unmount();
+    mount();
+    await waitFor(() => expect(applyButton()).toHaveProperty("disabled", false));
+    expect(latestEditor().value).toBe(EDITED);
+  });
+
+  it("still says the object changed while it was locked", async () => {
+    const { mount, view } = await edited();
+    view.unmount();
+    core.getManifest.mockResolvedValue({ yaml: LIVE_101 });
+    core.diffManifest.mockResolvedValue({
+      documents: [{ kind: "ConfigMap", name: "web", currentResourceVersion: "101", current: "", proposed: "" }],
+    });
+    mount();
+    expect(await screen.findByText("Changed elsewhere", {}, { timeout: 3000 })).toBeTruthy();
+  });
+
+  it("starts from the live manifest again after Revert", async () => {
+    const { mount, view } = await edited();
+    await userEvent.click(screen.getByRole("button", { name: "Revert" }));
+    view.unmount();
+    mount();
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+  });
+
+  it("does not bring back a draft whose apply finished behind the lock", async () => {
+    const { mount, view } = await edited();
+    let answer!: (out: unknown) => void;
+    core.applyManifest.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await userEvent.click(applyButton());
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Apply" }));
+    view.unmount();
+    await act(async () => answer({ documents: [{ kind: "ConfigMap", name: "web" }] }));
+    core.getManifest.mockResolvedValue({ yaml: LIVE_101 });
+    mount();
+    await waitFor(() => expect(latestEditor()?.value).toBe(LIVE_101));
+  });
+
+  /** Apply or Delete confirmed and still running, then a lock and an unlock. */
+  async function slow(button: "Apply" | "Delete", call: typeof core.applyManifest) {
+    const { mount, view } = await edited();
+    let answer!: (out: unknown) => void;
+    call.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await userEvent.click(screen.getByRole("button", { name: button }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: button }));
+    await waitFor(() => expect(call).toHaveBeenCalled());
+    view.unmount();
+    mount();
+    await waitFor(() => expect(applyButton()).toHaveProperty("disabled", false));
+    return answer;
+  }
+  const NEWER = EDITED.replace("key: changed", "key: changed again");
+
+  it.each([
+    ["Apply", core.applyManifest, { documents: [{ kind: "ConfigMap", name: "web" }] }],
+    ["Delete", core.deleteResource, { ok: true }],
+  ] as const)("keeps text typed after the unlock when an earlier %s finishes", async (button, call, out) => {
+    const answer = await slow(button, call);
+    act(() => latestEditor().onChange(NEWER));
+    await act(async () => answer(out));
+    expect(latestEditor().value).toBe(NEWER);
+  });
+
+  it("reads the manifest again when an apply finishes after the unlock", async () => {
+    const answer = await slow("Apply", core.applyManifest);
+    core.getManifest.mockResolvedValue({ yaml: LIVE_101 });
+    await act(async () => answer({ documents: [{ kind: "ConfigMap", name: "web" }] }));
+    await waitFor(() => expect(latestEditor().value).toBe(LIVE_101));
+  });
+
+  it("shows the draft and a retry when the manifest cannot be read after unlocking", async () => {
+    const { mount, view } = await edited();
+    view.unmount();
+    core.getManifest.mockResolvedValueOnce({ error: "connection refused" });
+    mount();
+    expect(await screen.findByText(/Could not load ConfigMap web/)).toBeTruthy();
+    expect(latestEditor()?.value).toBe(EDITED);
+    expect(applyButton()).toHaveProperty("disabled", true);
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(applyButton()).toHaveProperty("disabled", false));
+    expect(latestEditor().value).toBe(EDITED);
+  });
+
+  it("drops the draft of a resource deleted from the editor", async () => {
+    const { mount, view } = await edited();
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await screen.findByText("ConfigMap web was deleted");
+    view.unmount();
+    core.getManifest.mockResolvedValue({ error: "not found" });
+    mount();
+    expect(await screen.findByText(/Could not load ConfigMap web/)).toBeTruthy();
+    expect(editors).toHaveLength(0);
+  });
+
+  it("brings a new resource back with its template and namespace", async () => {
+    const mount = open("/new/prod-eu");
+    const view = mount();
+    await pick("Template", "Service");
+    await pick("Namespace", "payments");
+    act(() => latestEditor().onChange("kind: Service # mine"));
+    view.unmount();
+    mount();
+    expect(latestEditor().value).toBe("kind: Service # mine");
+    expect(screen.getByRole("combobox", { name: "Template" }).textContent).toContain("Service");
+    expect(screen.getByRole("combobox", { name: "Namespace" }).textContent).toContain("payments");
+  });
+
+  it("keeps the cluster a bare /new was opened on", async () => {
+    const mount = open("/new");
+    const view = mount();
+    act(() => latestEditor().onChange("kind: Service # mine"));
+    view.unmount();
+    const before = { ...active };
+    Object.assign(active, { name: "prod-us", stableId: "prod-us", key: "prod-us" });
+    try {
+      mount();
+      await userEvent.click(screen.getByRole("button", { name: "Dry run" }));
+      expect(core.validateManifest).toHaveBeenLastCalledWith("prod-eu", "kind: Service # mine");
+    } finally {
+      Object.assign(active, before);
+    }
   });
 });

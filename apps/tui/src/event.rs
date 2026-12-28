@@ -22,12 +22,26 @@ pub enum AppEvent {
         title: String,
         result: Result<String, String>,
     },
+    /// A list of a custom resource's instances, from `fetch_crd_instances`.
+    CrdInstancesResult {
+        context: String,
+        namespace: String,
+        /// The CRD's name, or its kind when it has none.
+        crd: String,
+        /// The rows as a JSON array.
+        result: Result<String, String>,
+    },
     LineageResult {
+        /// The cluster it was read from, so it reaches the pane that asked
+        /// even after `:mux` moved focus.
+        context: String,
         kind: String,
         name: String,
         result: Result<srelens_kube::lineage::LineageNode, String>,
     },
     NodeInspectorResult {
+        /// The cluster it was read from, as for `LineageResult`.
+        context: String,
         node_name: String,
         result: Result<srelens_kube::node_inspector::NodeInspectorDetails, String>,
     },
@@ -35,6 +49,22 @@ pub enum AppEvent {
         context: String,
         namespaces: Vec<String>,
         result: Result<srelens_kube::topology::TopologyGraphOut, String>,
+    },
+    CostResult {
+        /// Which fetch this answers; only the latest is accepted.
+        request: u64,
+        context: String,
+        result: Result<srelens_kube::cost::ClusterCompute, String>,
+    },
+    /// The Kubecost install (started from `:cost`) moved on to `step`.
+    CostInstallStep {
+        context: String,
+        step: srelens_kube::kubecost_install::Step,
+    },
+    /// The Kubecost install ended; `Err` carries what went wrong and where.
+    CostInstallDone {
+        context: String,
+        result: Result<(), String>,
     },
     GpuInfoResult {
         context: String,
@@ -101,6 +131,13 @@ pub enum AppEvent {
     ChangedCauseResult {
         key: String,
         result: Result<srelens_registry::github::RolloutCause, String>,
+    },
+    /// A local agent's gated tool call, waiting on the user's yes or no.
+    AgentConsent(crate::consent::PendingConsent),
+    /// The model list fetched for a picker under cache `key`, or why not.
+    ModelsLoaded {
+        key: String,
+        result: Result<Vec<srelens_agent::adapter::ModelChoice>, String>,
     },
 }
 

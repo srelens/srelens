@@ -222,7 +222,7 @@ fn an_update_keeps_the_replaced_package_for_rollback_and_prunes_what_nothing_kee
     let state = configure(
         &path,
         json!({"action": "rollback", "id": "org.example.packaged",
-            "revision": installed.history[0].revision, "grants": GRANTS}),
+            "revision": installed.history[0].revision, "grants": GRANTS, "downgradeFrom": "1.1.0"}),
     )
     .unwrap();
     let installed = app(&state, "org.example.packaged");

@@ -1,5 +1,35 @@
 [
   {
+    "id": "collections.matchNames",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null,
+    "uiOnly": true
+  },
+  {
+    "id": "collections.resolveNamespaces",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null,
+    "uiOnly": true
+  },
+  {
+    "id": "collections.validate",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null,
+    "uiOnly": true
+  },
+  {
     "id": "extension.secretStore",
     "readOnly": false,
     "destructive": false,
@@ -282,6 +312,24 @@
     "confirm": "Change scheduling[ on {resource}][ in cluster {cluster}]?"
   },
   {
+    "id": "k8s.costOverview",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
+    "id": "k8s.countResources",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.createNodeDebugPod",
     "readOnly": false,
     "destructive": true,
@@ -352,6 +400,15 @@
     "sensitive": true,
     "impact": "low",
     "confirm": null
+  },
+  {
+    "id": "k8s.diffSecret",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": true,
+    "sensitive": true,
+    "impact": "medium",
+    "confirm": "Reveal secret material[ from {resource}][ in cluster {cluster}] to the caller?"
   },
   {
     "id": "k8s.drainNode",
@@ -505,6 +562,16 @@
     "sensitive": false,
     "impact": "low",
     "confirm": null
+  },
+  {
+    "id": "k8s.listApiKinds",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null,
+    "uiOnly": true
   },
   {
     "id": "k8s.listCRDs",
@@ -822,6 +889,15 @@
     "confirm": "Apply the change this action declares[ to {resource}][ in cluster {cluster}]? It can start work the controller runs straight away, including replacing what is running."
   },
   {
+    "id": "k8s.nodeCapacityOverview",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.nodeInspect",
     "readOnly": true,
     "destructive": false,
@@ -993,6 +1069,15 @@
     "confirm": null
   },
   {
+    "id": "k8s.rbacSubjects",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.requestCordonNode",
     "readOnly": false,
     "destructive": false,
@@ -1011,6 +1096,15 @@
     "confirm": "Request a rolling restart[ of {resource}][ in cluster {cluster}]? Running pods will be replaced."
   },
   {
+    "id": "k8s.resourceTree",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.rolloutRestart",
     "readOnly": false,
     "destructive": false,
@@ -1027,6 +1121,15 @@
     "sensitive": false,
     "impact": "medium",
     "confirm": "Roll back Deployment[ {namespace}/{name}][ in cluster {cluster}] to an earlier revision?"
+  },
+  {
+    "id": "k8s.runKubeBench",
+    "readOnly": false,
+    "destructive": false,
+    "requiresConfirm": true,
+    "sensitive": false,
+    "impact": "high",
+    "confirm": "Run kube-bench, a Job with host PID access[ in namespace {namespace}][ in cluster {cluster}]?"
   },
   {
     "id": "k8s.scale",
@@ -1063,6 +1166,15 @@
     "sensitive": false,
     "impact": "medium",
     "confirm": "Write the action's status condition[ on {resource}][ in cluster {cluster}]? The controller acts on it."
+  },
+  {
+    "id": "k8s.subjectAccess",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
   },
   {
     "id": "k8s.synthesizeClusterKubeconfig",
@@ -1119,6 +1231,15 @@
     "confirm": null
   },
   {
+    "id": "k8s.whoCan",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
+  },
+  {
     "id": "k8s.whyNotReady",
     "readOnly": true,
     "destructive": false,
@@ -1162,6 +1283,15 @@
     "sensitive": false,
     "impact": "medium",
     "confirm": "Allow this change[ to {resource}][ in cluster {cluster}]?"
+  },
+  {
+    "id": "skills.get",
+    "readOnly": true,
+    "destructive": false,
+    "requiresConfirm": false,
+    "sensitive": false,
+    "impact": "low",
+    "confirm": null
   },
   {
     "id": "toolbox.diagnoseContext",

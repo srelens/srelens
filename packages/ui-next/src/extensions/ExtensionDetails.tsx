@@ -1,4 +1,4 @@
-import { useContext, useState } from "react";
+import { useState } from "react";
 import {
   NETWORK_HTTP,
   clearExtensionSecret,
@@ -9,14 +9,14 @@ import {
   type ExtensionPreviousVersion,
   type InstalledExtension,
 } from "@srelens/core";
-import { CodeEditor } from "@srelens/ui-kit";
+import { Button, CodeEditor, EmptyState, Tabs, Toolbar } from "@srelens/ui-kit";
 import { saveOrDownload } from "../lib/saveOrDownload";
 import { ExtensionClusters } from "./ExtensionClusters";
 import { ExtensionNetwork } from "./ExtensionNetwork";
 import { ExtensionBindings } from "./ExtensionBindings";
+import { DowngradeWarning } from "./DowngradeWarning";
 import { describeGrant, installedOn, origin } from "./detailsText";
 import { networkReach, networkRequests, reachText } from "./networkText";
-import { ExtensionControls } from "./ExtensionControls";
 import { ExtensionInspector } from "./ExtensionInspector";
 import { ExtensionLogs } from "./ExtensionLogs";
 import { escapeFormatCharacters } from "./displayText";
@@ -51,13 +51,19 @@ export function ExtensionDetails({
   plugin: InstalledExtension;
   busy: boolean;
   change(action: ExtensionChange): Promise<boolean>;
-  onError(message: string): void;
+  /** What failed, as a headline, and the reason under it. */
+  onError(title: string, reason: string): void;
 }) {
-  const { Button, Tabs } = useContext(ExtensionControls);
   // The Overview first, as Details opened before the Inspector and Logs (#575) existed.
   const [tab, setTab] = useState<DetailsTab>("overview");
   const [resetting, setResetting] = useState(false);
   const [rollback, setRollback] = useState<ExtensionPreviousVersion | null>(null);
+  /** Whether the reader accepted going back to an older version (#563), for the rollback reviewed now. */
+  const [downgradeAccepted, setDowngradeAccepted] = useState(false);
+  const reviewRollback = (version: ExtensionPreviousVersion | null) => {
+    setRollback(version);
+    setDowngradeAccepted(false);
+  };
   const { manifest } = plugin;
 
   // The web host keeps no app secrets yet (#522): an app there has none for a reset to
@@ -74,7 +80,7 @@ export function ExtensionDetails({
       try {
         await clearExtensionSecret(manifest.id);
       } catch (e) {
-        onError(e instanceof Error ? e.message : String(e));
+        onError("Could not reset the settings", e instanceof Error ? e.message : String(e));
         return;
       }
     }
@@ -86,7 +92,7 @@ export function ExtensionDetails({
       // A browser download on the web, which has no `save_text_file` command.
       await saveOrDownload(`${manifest.id}-settings.json`, `${JSON.stringify(plugin.settings, null, 2)}\n`);
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      onError("Could not export the settings", e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -156,14 +162,14 @@ export function ExtensionDetails({
           <p className="extension-message">
             Settings are exported as saved. A secret is never saved in settings, so an export never holds one.
           </p>
-          <div className="extension-toolbar">
+          <Toolbar wrap>
             <Button variant="secondary" disabled={busy} onClick={() => void exportSettings()}>
               Export settings
             </Button>
             <Button variant="secondary" disabled={busy} onClick={() => setResetting(true)}>
               Reset settings
             </Button>
-          </div>
+          </Toolbar>
           {resetting && (
             <div
               className="extension-install"
@@ -193,7 +199,7 @@ export function ExtensionDetails({
 
           <h3>Previous versions</h3>
           {plugin.history.length === 0 ? (
-            <p className="extension-message">No earlier version is kept. Each update keeps up to three.</p>
+            <EmptyState compact title="No earlier version is kept" hint="Each update keeps up to three." />
           ) : (
             <ul className="extension-versions" aria-label="Previous versions">
               {plugin.history.map((version) => (
@@ -201,7 +207,7 @@ export function ExtensionDetails({
                   <span>
                     {version.manifest.version} · {origin(version)} · installed {installedOn(version.installedAt)}
                   </span>
-                  <Button variant="secondary" size="xs" disabled={busy} onClick={() => setRollback(version)}>
+                  <Button variant="secondary" size="xs" disabled={busy} onClick={() => reviewRollback(version)}>
                     Roll back to {version.manifest.version}
                   </Button>
                 </li>
@@ -226,22 +232,27 @@ export function ExtensionDetails({
                 Settings are kept, and the versions after it are discarded.
               </p>
               {changesRequests && <ExtensionBindings manifest={rollback.manifest} permissions={[NETWORK_HTTP]} />}
+              {rollback.downgradeFrom !== undefined && (
+                <DowngradeWarning version={rollback.manifest.version} from={rollback.downgradeFrom}
+                  accepted={downgradeAccepted} disabled={busy} onAccept={setDowngradeAccepted} />
+              )}
               <Button
-                disabled={busy}
+                disabled={busy || (rollback.downgradeFrom !== undefined && !downgradeAccepted)}
                 onClick={() =>
                   void change({
                     action: "rollback",
                     id: manifest.id,
                     revision: rollback.revision,
                     grants: requested,
+                    ...(rollback.downgradeFrom === undefined ? {} : { downgradeFrom: rollback.downgradeFrom }),
                   }).then((done) => {
-                    if (done) setRollback(null);
+                    if (done) reviewRollback(null);
                   })
                 }
               >
                 {changesGrants ? "Roll back and grant permissions" : "Roll back"}
               </Button>
-              <Button variant="secondary" onClick={() => setRollback(null)}>
+              <Button variant="secondary" onClick={() => reviewRollback(null)}>
                 Cancel
               </Button>
             </section>
