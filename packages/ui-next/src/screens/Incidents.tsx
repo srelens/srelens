@@ -26,6 +26,7 @@ import {
   type Column,
   type TabItem,
 } from "@srelens/ui-kit";
+import { eachLimited } from "../lib/attention";
 import { useCachedResource } from "../lib/cachedResource";
 import { getKubeconfigFiles, useActiveContext } from "../lib/clusters";
 import { ContextLabel } from "../lib/contextLabel";
@@ -193,7 +194,11 @@ function ClusterIncidents({ title, context }: { title: string; context: ClusterC
  */
 async function checkNamespaces(context: string, since: string, selection: readonly string[]): Promise<ChangesReport> {
   if (selection.length <= 1) return listChanges(context, { since, namespace: selection[0] ?? "" });
-  const checks = await Promise.allSettled(selection.map((namespace) => listChanges(context, { since, namespace })));
+  const checks: PromiseSettledResult<ChangesReport>[] = [];
+  // A few at a time: each check is a dozen lists and the failing pods' logs.
+  await eachLimited([...selection.entries()], 3, async ([i, namespace]) => {
+    [checks[i]] = await Promise.allSettled([listChanges(context, { since, namespace })]);
+  });
   const reports = checks.flatMap((check) => check.status === "fulfilled" ? [check.value] : []);
   if (reports.length === 0) throw (checks[0] as PromiseRejectedResult).reason;
   return {

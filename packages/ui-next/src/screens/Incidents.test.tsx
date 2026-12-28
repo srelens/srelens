@@ -188,6 +188,23 @@ describe("Incidents", () => {
     expect(screen.getByText(/Argo CD could not be read in full/)).toBeTruthy();
   });
 
+  it("checks a few namespaces at a time, however many are in scope", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => `ns-${i}`);
+    mocks.namespaces.mockReturnValue(many);
+    let running = 0;
+    let most = 0;
+    mocks.listChanges.mockImplementation(async (_: string, { namespace }: { namespace: string }) => {
+      most = Math.max(most, ++running);
+      await new Promise((done) => setTimeout(done, 1));
+      running--;
+      return { deployments: [change(`${namespace}-app`, { namespace })], omitted: [], argo: { state: "none", error: null } };
+    });
+    render(<Incidents route="/incidents" />);
+    expect(await screen.findByText("ns-11-app")).toBeTruthy();
+    expect(screen.getAllByText(/^ns-\d+-app$/)).toHaveLength(12);
+    expect(most).toBe(3);
+  });
+
   it("keeps the namespaces it could check when another is refused, and says which was not", async () => {
     mocks.namespaces.mockReturnValue(["payments", "checkout"]);
     mocks.listChanges.mockImplementation(async (_: string, { namespace }: { namespace: string }) => {
