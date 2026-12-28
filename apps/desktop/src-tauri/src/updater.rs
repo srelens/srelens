@@ -37,14 +37,15 @@ fn endpoint_for(channel: &str) -> &'static str {
 /// the updater would run (`dpkg -i` / `rpm -U`) isn't there. In that case the
 /// install belongs to a package manager the updater knows nothing about, and
 /// self-updating would both fail and desync that manager's database.
+/// `store_managed` is an install Nix or snapd owns, whatever the binary says.
 fn self_updatable(
     os: &str,
     bundle: Option<BundleType>,
     has_dpkg: bool,
     has_rpm: bool,
-    nix_managed: bool,
+    store_managed: bool,
 ) -> bool {
-    if nix_managed {
+    if store_managed {
         return false;
     }
     if os != "linux" {
@@ -73,6 +74,14 @@ fn is_nix_store_path(executable: &std::path::Path) -> bool {
     executable.starts_with("/nix/store")
 }
 
+fn is_snap_path(executable: &std::path::Path) -> bool {
+    crate::snap::launcher(executable).is_some()
+}
+
+fn is_snap_managed() -> bool {
+    std::env::current_exe().is_ok_and(|executable| is_snap_path(&executable))
+}
+
 fn is_nix_managed() -> bool {
     std::env::current_exe().is_ok_and(|executable| {
         let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
@@ -80,7 +89,7 @@ fn is_nix_managed() -> bool {
     })
 }
 
-fn externally_managed(nix_managed: bool) -> bool {
+fn externally_managed(store_managed: bool) -> bool {
     let rpm_db = std::path::Path::new("/var/lib/rpm").exists()
         || std::path::Path::new("/usr/lib/sysimage/rpm").exists();
     !self_updatable(
@@ -88,7 +97,7 @@ fn externally_managed(nix_managed: bool) -> bool {
         tauri::utils::platform::bundle_type(),
         std::path::Path::new("/var/lib/dpkg").exists(),
         rpm_db,
-        nix_managed,
+        store_managed,
     )
 }
 
@@ -103,6 +112,8 @@ pub struct UpdateMeta {
     pub external: bool,
     /// True when Nix owns the executable and updates must use `nix profile upgrade`.
     pub nix_managed: bool,
+    /// True when snapd owns the install and refreshes it by itself.
+    pub snap_managed: bool,
     /// True when applying the update needs administrator rights (a .deb or
     /// .rpm install, which runs `dpkg -i` / `rpm -U` under pkexec or sudo), so
     /// the UI can warn before a password prompt appears unannounced.
@@ -136,12 +147,14 @@ async fn fetch_update(
 pub async fn update_check(app: AppHandle, channel: String) -> Result<Option<UpdateMeta>, String> {
     let update = fetch_update(&app, &channel).await?;
     let nix_managed = is_nix_managed();
+    let snap_managed = is_snap_managed();
     Ok(update.map(|u| UpdateMeta {
         version: u.version.clone(),
         current_version: u.current_version.clone(),
         notes: u.body.clone(),
-        external: externally_managed(nix_managed),
+        external: externally_managed(nix_managed || snap_managed),
         nix_managed,
+        snap_managed,
         elevates: needs_privileges(std::env::consts::OS, tauri::utils::platform::bundle_type()),
     }))
 }
@@ -153,6 +166,11 @@ pub async fn update_install(app: AppHandle, channel: String) -> Result<(), Strin
     if is_nix_managed() {
         return Err(
             "This install is managed by Nix; update it with `nix profile upgrade`".to_string(),
+        );
+    }
+    if is_snap_managed() {
+        return Err(
+            "This install is managed by snap; update it with `sudo snap refresh srelens`".to_string(),
         );
     }
     if externally_managed(false) {
@@ -249,6 +267,18 @@ mod tests {
             false,
             false,
             false
+        ));
+    }
+
+    #[test]
+    fn a_snap_is_externally_managed_even_where_dpkg_exists() {
+        // The snap repacks the AppImage, so the binary still says AppImage.
+        assert!(!self_updatable(
+            "linux",
+            Some(BundleType::AppImage),
+            true,
+            false,
+            is_snap_path(std::path::Path::new("/snap/srelens/12/usr/bin/srelens"))
         ));
     }
 

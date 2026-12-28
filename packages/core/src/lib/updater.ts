@@ -13,6 +13,8 @@ export interface UpdateMeta {
   external: boolean;
   /** The executable is in the Nix store and must be updated with Nix. */
   nixManaged?: boolean;
+  /** snapd owns the install and refreshes it by itself. */
+  snapManaged?: boolean;
   /**
    * Applying the update needs administrator rights — a .deb or .rpm install,
    * which runs `dpkg -i` / `rpm -U` under pkexec or sudo. Warn first, so the
@@ -27,6 +29,7 @@ interface RawUpdateMeta {
   notes: string | null;
   external?: boolean;
   nix_managed?: boolean;
+  snap_managed?: boolean;
   elevates?: boolean;
 }
 
@@ -45,6 +48,7 @@ export async function checkForUpdate(channel: UpdateChannel): Promise<UpdateMeta
     notes: meta.notes ?? "",
     external: meta.external ?? false,
     nixManaged: meta.nix_managed ?? false,
+    snapManaged: meta.snap_managed ?? false,
     elevates: meta.elevates ?? false,
   };
 }

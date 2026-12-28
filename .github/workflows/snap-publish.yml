@@ -1,0 +1,147 @@
+name: Publish Snap
+
+# Packs the desktop app's released AppImage as a snap and uploads it to the
+# Snap Store. Called by the release workflow after a stable release goes
+# public, and runnable BY HAND for any already published version.
+#
+# Split out for the same reason `aur-publish.yml` is: welded to the release
+# pipeline, a failed upload could only be retried by cutting another release.
+#
+# On a pull request that touches the packaging it packs the newest stable
+# release, installs it and starts it, and never uploads.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version to publish, without a leading v (e.g. 1.2.3)'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published version to upload, without a leading v. Defaults to the newest stable release.'
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - 'packaging/snap/**'
+      - '.github/workflows/snap-publish.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snap-publish-${{ github.event_name == 'pull_request' && github.ref || 'store' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish Snap (desktop)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the packaging scripts
+        run: |
+          shellcheck -s sh packaging/snap/build.sh packaging/snap/smoke.sh packaging/snap/test.sh
+          shellcheck packaging/snap/launch.sh
+          sh packaging/snap/test.sh
+
+      # Until the name is registered and the token set, this skips rather than
+      # failing: a release should not go red because a distribution channel is
+      # not set up yet. Same rule the Homebrew and AUR publishes follow.
+      - name: Skip when the store isn't set up
+        id: gate
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            echo "Pull request: building and testing the snap, not uploading it."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "${CREDENTIALS:-}" ]; then
+            echo "SNAPCRAFT_STORE_CREDENTIALS not set — skipping the Snap publish."
+            echo "See packaging/snap/README.md for what it needs."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve version
+        id: resolve
+        if: steps.gate.outputs.build == 'true'
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-}"
+          if [ -z "$VERSION" ]; then
+            TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name // empty')
+            VERSION="${TAG#srelens-v}"
+            echo "No version given — using the newest stable release: ${TAG:-<none>}"
+          fi
+          VERSION="${VERSION#v}"
+          if ! echo "$VERSION" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::'${VERSION}' is not a stable X.Y.Z version. The stable channel is what 'snap install' reads."
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # The sha256 digest GitHub recorded when the asset was uploaded, as the
+      # Homebrew cask uses: a truncated or replaced download stops here.
+      - name: Download the released AppImage
+        if: steps.gate.outputs.build == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ASSET="srelens_${VERSION}_amd64.AppImage"
+          DIGEST=$(gh release view "srelens-v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq ".assets[] | select(.name == \"${ASSET}\") | .digest")
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::srelens-v${VERSION} lists no sha256 digest for ${ASSET}"
+            exit 1
+          fi
+          gh release download "srelens-v${VERSION}" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET"
+          echo "${DIGEST#sha256:}  ${ASSET}" | sha256sum --check
+
+      - name: Pack the snap
+        if: steps.gate.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: sh packaging/snap/build.sh "$VERSION" "srelens_${VERSION}_amd64.AppImage" out
+
+      # A package that does not start must never reach users.
+      - name: Install it and start it
+        if: steps.gate.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb dbus imagemagick
+          sh packaging/snap/smoke.sh "out/srelens_${VERSION}_amd64.snap" out/window.png
+
+      - name: Keep the snap and its screenshot
+        if: always() && steps.gate.outputs.build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snap
+          path: out/
+          retention-days: 7
+
+      - name: Upload to the Snap Store
+        if: steps.gate.outputs.upload == 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          sudo snap install snapcraft --classic
+          snapcraft upload --release=stable "out/srelens_${VERSION}_amd64.snap"

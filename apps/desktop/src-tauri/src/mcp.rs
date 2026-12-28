@@ -637,12 +637,15 @@ fn usable_cli_path(path: &std::path::Path, expected_exe: &std::path::Path) -> bo
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn select_linux_cli_source(
     current_exe: std::path::PathBuf,
     appimage: Option<std::path::PathBuf>,
     appdir: Option<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf, String> {
+    if let Some(launcher) = crate::snap::launcher(&current_exe) {
+        return Ok(launcher);
+    }
     let Some(path) = appimage else {
         return Ok(current_exe);
     };
@@ -724,9 +727,9 @@ fn posix_shell_path(path: &std::path::Path) -> String {
 
 /// Symlink the persistent executable to `~/.local/bin/srelens` so MCP clients
 /// can spawn `srelens --mcp-stdio`. AppImage builds use `$APPIMAGE`, not the
-/// temporary FUSE-mounted process path. Creates the directory if needed (no
-/// elevation); returns the install path on success, or the manual command on
-/// failure.
+/// temporary FUSE-mounted process path, and a snap uses the command snapd
+/// keeps. Creates the directory if needed (no elevation); returns the install
+/// path on success, or the manual command on failure.
 #[tauri::command]
 pub fn install_srelens_cli() -> Result<String, String> {
     let exe = cli_source_executable()?;
@@ -801,6 +804,15 @@ mod tests {
             select_linux_cli_source(appimage.clone(), Some(appimage.clone()), Some(mount))
                 .unwrap(),
             appimage
+        );
+    }
+
+    #[test]
+    fn a_snap_installs_the_launcher_that_survives_a_refresh() {
+        assert_eq!(
+            select_linux_cli_source("/snap/srelens/12/usr/bin/srelens".into(), None, None)
+                .unwrap(),
+            std::path::PathBuf::from("/snap/bin/srelens")
         );
     }
 

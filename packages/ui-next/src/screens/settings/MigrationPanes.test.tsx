@@ -143,6 +143,13 @@ it("offers package-manager guidance without an install button", async () => {
   expect(await screen.findByText(/managed by your system package manager/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Download & install" })).toBeNull();
 });
+it("tells a snap install to refresh, not to use pacman", async () => {
+  core.checkForUpdate.mockResolvedValue({ ...update, external: true, snapManaged: true }); render(<UpdatesPane />);
+  await userEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+  expect(await screen.findByText("sudo snap refresh srelens")).toBeTruthy();
+  expect(screen.queryByText("paru -Syu")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Download & install" })).toBeNull();
+});
 it("retains the installed state when restarting fails", async () => {
   core.relaunchApp.mockRejectedValue(new Error("restart refused")); render(<UpdatesPane />);
   await userEvent.click(screen.getByRole("button", { name: "Check for updates" }));

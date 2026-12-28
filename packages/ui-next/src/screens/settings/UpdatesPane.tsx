@@ -105,7 +105,8 @@ export function UpdatesPane() {
           {update && !update.external && phase === "available" && <Button variant="primary" onClick={() => void install()}>Download &amp; install</Button>}
           {update && !update.external && (phase === "ready" || phase === "restarting") && <Button variant="primary" disabled={busy} onClick={() => void restart()}>{phase === "restarting" ? "Restarting…" : "Restart srelens"}</Button>}
         </div>
-        {update?.external && <p className="px-3 py-3 text-muted">This install is managed by your system package manager. Update it there. On Arch: <code>paru -Syu</code> or <code>yay -Syu</code>.</p>}
+        {update?.external && update.snapManaged && <p className="px-3 py-3 text-muted">This install is managed by snap, which updates it by itself. To update now, run <code>sudo snap refresh srelens</code>.</p>}
+        {update?.external && !update.snapManaged && <p className="px-3 py-3 text-muted">This install is managed by your system package manager. Update it there. On Arch: <code>paru -Syu</code> or <code>yay -Syu</code>.</p>}
         {update && !update.external && update.elevates && phase === "available" && <p className="px-3 py-2 text-muted">Installing this update needs administrator rights. Your system will ask for your password.</p>}
         {phase === "installing" && <div className="border-b border-rule px-3 py-3">
           <p role="status">{percent === null ? "Downloading…" : `Downloading — ${percent}%`}</p>
