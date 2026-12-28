@@ -3,7 +3,7 @@
 #
 #   sh packaging/snap/test.sh
 #
-# Needs snap, unsquashfs and patchelf. Installing the result for real is smoke.sh's job.
+# Needs snap, unsquashfs, patchelf, convert (ImageMagick) and tesseract. Installing the result for real is smoke.sh's job.
 set -eu
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -88,6 +88,20 @@ check "starts srelens with the snap's own files (said: $said)" grep -qxF "$want"
 
 check "refuses a pre-release version" refuses build 1.2.3-45 "$appimage" "$work/no"
 check "refuses a missing AppImage" refuses build 1.2.3 "$work/none.AppImage" "$work/no"
+
+# What smoke.sh takes for a window that opened. A page that failed to load
+# leaves a live process and an empty window, or WebKit's own error.
+picture() {
+    convert -size 1440x900 'xc:#0b0b12' -fill '#c8c8d0' -pointsize 15 -gravity center \
+        -annotate 0 "$1" "$work/window.png"
+}
+shows_ui() { sh "$here/shows-ui.sh" "$work/window.png"; }
+picture "srelens seals its stored secrets"
+check "sees srelens in its window" shows_ui
+picture ""
+check "refuses an empty window" refuses shows_ui
+picture "Could not connect to localhost: Connection refused"
+check "refuses an error page" refuses shows_ui
 
 [ "$failures" -eq 0 ] || { echo "$failures failed"; exit 1; }
 echo "all passed"

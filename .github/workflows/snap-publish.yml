@@ -47,7 +47,7 @@ jobs:
       - name: Test the packaging scripts
         run: |
           sudo apt-get update
-          sudo apt-get install -y patchelf squashfs-tools
+          sudo apt-get install -y patchelf squashfs-tools imagemagick tesseract-ocr
           shellcheck -s sh packaging/snap/build.sh packaging/snap/smoke.sh packaging/snap/test.sh
           shellcheck packaging/snap/launch.sh
           sh packaging/snap/test.sh
