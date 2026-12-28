@@ -5,6 +5,7 @@
 use base64::Engine;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 
 use crate::oidc_detect::OidcClusterConfig;
@@ -29,7 +30,7 @@ pub fn synthesize_kubeconfig(form: &ClusterForm) -> Result<String, String> {
         return Err("server URL must not be empty".into());
     }
 
-    let mut cluster = serde_yaml::Mapping::new();
+    let mut cluster = yaml::Mapping::new();
     cluster.insert("server".into(), form.server.trim().into());
     if form.insecure_skip_tls_verify {
         cluster.insert("insecure-skip-tls-verify".into(), true.into());
@@ -38,7 +39,7 @@ pub fn synthesize_kubeconfig(form: &ClusterForm) -> Result<String, String> {
         cluster.insert("certificate-authority-data".into(), data.into());
     }
 
-    let mut user = serde_yaml::Mapping::new();
+    let mut user = yaml::Mapping::new();
     if let Some(oidc) = &form.oidc {
         // Emit the `exec` kubelogin form (not the legacy `auth-provider: oidc`
         // block), stamped with srelens's managed-OIDC marker below. Both desktop
@@ -46,7 +47,7 @@ pub fn synthesize_kubeconfig(form: &ClusterForm) -> Result<String, String> {
         // srelens-managed token instead of running the plugin — so one
         // synthesized kubeconfig works on both surfaces. The exec block is still
         // emitted so the file stays a valid, portable kubeconfig for `kubectl`.
-        let mut args: Vec<serde_yaml::Value> = vec![
+        let mut args: Vec<yaml::Value> = vec![
             "get-token".into(),
             format!("--oidc-issuer-url={}", oidc.issuer).into(),
             format!("--oidc-client-id={}", oidc.client_id).into(),
@@ -57,55 +58,55 @@ pub fn synthesize_kubeconfig(form: &ClusterForm) -> Result<String, String> {
         for scope in &oidc.extra_scopes {
             args.push(format!("--oidc-extra-scope={scope}").into());
         }
-        let mut exec = serde_yaml::Mapping::new();
+        let mut exec = yaml::Mapping::new();
         exec.insert(
             "apiVersion".into(),
             "client.authentication.k8s.io/v1beta1".into(),
         );
         exec.insert("command".into(), "kubelogin".into());
-        exec.insert("args".into(), serde_yaml::Value::Sequence(args));
+        exec.insert("args".into(), yaml::Value::Sequence(args));
         exec.insert("interactiveMode".into(), "IfAvailable".into());
         // Stamp srelens's managed-OIDC marker so this context (and only clusters
         // added through the srelens OIDC form) is routed to the managed browser
         // sign-in; native kubeconfig+plugin contexts carry no marker and are
         // left to run their own exec plugin. `kubelogin` ignores unknown env.
-        let mut env_entry = serde_yaml::Mapping::new();
+        let mut env_entry = yaml::Mapping::new();
         env_entry.insert("name".into(), crate::oidc_detect::SRELENS_MANAGED_OIDC_ENV.into());
         env_entry.insert("value".into(), "1".into());
         exec.insert(
             "env".into(),
-            serde_yaml::Value::Sequence(vec![serde_yaml::Value::Mapping(env_entry)]),
+            yaml::Value::Sequence(vec![yaml::Value::Mapping(env_entry)]),
         );
-        user.insert("exec".into(), serde_yaml::Value::Mapping(exec));
+        user.insert("exec".into(), yaml::Value::Mapping(exec));
     }
 
-    let named = |name: &str, inner_key: &str, inner: serde_yaml::Value| {
-        let mut m = serde_yaml::Mapping::new();
+    let named = |name: &str, inner_key: &str, inner: yaml::Value| {
+        let mut m = yaml::Mapping::new();
         m.insert("name".into(), name.into());
         m.insert(inner_key.into(), inner);
-        serde_yaml::Value::Sequence(vec![serde_yaml::Value::Mapping(m)])
+        yaml::Value::Sequence(vec![yaml::Value::Mapping(m)])
     };
-    let mut context_inner = serde_yaml::Mapping::new();
+    let mut context_inner = yaml::Mapping::new();
     context_inner.insert("cluster".into(), name.into());
     context_inner.insert("user".into(), name.into());
 
-    let mut root = serde_yaml::Mapping::new();
+    let mut root = yaml::Mapping::new();
     root.insert("apiVersion".into(), "v1".into());
     root.insert("kind".into(), "Config".into());
     root.insert("current-context".into(), name.into());
     root.insert(
         "clusters".into(),
-        named(name, "cluster", serde_yaml::Value::Mapping(cluster)),
+        named(name, "cluster", yaml::Value::Mapping(cluster)),
     );
     root.insert(
         "users".into(),
-        named(name, "user", serde_yaml::Value::Mapping(user)),
+        named(name, "user", yaml::Value::Mapping(user)),
     );
     root.insert(
         "contexts".into(),
-        named(name, "context", serde_yaml::Value::Mapping(context_inner)),
+        named(name, "context", yaml::Value::Mapping(context_inner)),
     );
-    let doc = serde_yaml::to_string(&serde_yaml::Value::Mapping(root)).map_err(|e| e.to_string())?;
+    let doc = yaml::to_string(&yaml::Value::Mapping(root)).map_err(|e| e.to_string())?;
     Ok(doc)
 }
 

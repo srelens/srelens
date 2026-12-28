@@ -74,6 +74,42 @@ fn seed_chat_messages(app: &mut App, count: usize) {
     }
 }
 
+/// D5: help or the notification history opens over a chat drag that is scrolling
+/// upwards. The button's release goes to the overlay, so the drag ends there and
+/// the chat behind it stays where it was.
+#[tokio::test]
+async fn journey_an_overlay_ends_the_chat_drag_behind_it() {
+    let _settings = common::env::isolate_settings();
+    for overlay in ["help", "notifications"] {
+        let (mut app, _rx) = common::app().await;
+        seed_chat_messages(&mut app, 40);
+        render_app(&mut app, 80, 24);
+        let vp = app.assistant_state.last_viewport_rect.get();
+        app.handle_mouse(click(vp.x + 5, vp.y + vp.height - 2)).await;
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), vp.x + 5, 0))
+            .await;
+        assert!(app.assistant_state.drag_scroll.is_some());
+
+        if overlay == "help" {
+            common::press(&mut app, common::ch('?')).await;
+            assert!(app.show_help);
+        } else {
+            app.show_notifications = true;
+        }
+        let scroll = app.assistant_state.effective_scroll();
+        for _ in 0..5 {
+            app.handle_tick();
+        }
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), vp.x + 5, 0))
+            .await;
+        for _ in 0..5 {
+            app.handle_tick();
+        }
+        assert_eq!(app.assistant_state.effective_scroll(), scroll, "{overlay}");
+        assert!(!app.assistant_state.is_selecting, "{overlay}");
+    }
+}
+
 /// D1: Boundary Escape & Implicit Release.
 /// A user clicks near the bottom, drags upward into the header bar (row 0),
 /// and releases outside the window where the terminal emulator emits `Moved`

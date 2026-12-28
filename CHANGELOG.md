@@ -13,6 +13,23 @@ release: its Features and Fixes lists. This file holds what a subject cannot say
 what to do when upgrading and which features are previews. Issue and pull request numbers
 are in srelens/srelens.
 
+### The workspace locks itself when idle
+
+The new desktop design now locks after 15 minutes without a key, click or scroll in any
+srelens window. **Settings → Security → Lock when idle** changes the time or turns it off.
+Port-forwards, shells and Helm operations keep running behind the lock, and manifests,
+Helm values and Secret values you are editing are still there when you unlock. Other text you
+have not applied, such as a pasted kubeconfig, is dropped. *Lock now* does the same (srelens/srelens#367).
+
+### App updates and older versions
+
+**Settings → Apps → Updates** lists the installed apps the catalog has a newer version of.
+Nothing installs by itself. Installing or rolling back to an older version than srelens has
+verified for that app now needs a separate confirmation, and `extensions.configure` refuses
+it unless the call names the version it goes back from as `downgradeFrom`. An older srelens
+cannot read the app inventory once this release has recorded a verified version in it
+(srelens/srelens#563).
+
 ### The new design is the default
 
 The desktop app and the web build now open in the new design for new installs and for
@@ -43,8 +60,8 @@ Reinstall Flux and Argo CD from **Settings → Apps → Catalog**. The reinstall
 quarantine and keeps each app's cluster selection and its **Allow plain HTTP to this
 computer** choice. A saved setting is kept only if the new release still declares it, and
 the current Flux and Argo CD releases declare none, so settings saved under 0.15.0 are
-dropped. Until an Updates view exists (srelens/srelens#563), srelens does not look for new
-releases or offer them, so the reinstall is by hand. The details are in
+dropped. **Settings → Apps → Updates** offers new releases (srelens/srelens#563) but
+installs none by itself, so the reinstall is by hand. The details are in
 [migration.md](docs/extensions/migration.md#upgrading-from-0150).
 
 #### Preview

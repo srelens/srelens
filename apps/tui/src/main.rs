@@ -81,6 +81,7 @@ impl Drop for TerminalCleanupGuard {
 
 mod agent;
 mod ai_config;
+mod ai_personas;
 mod ai_skills;
 mod app;
 mod cli;
@@ -89,6 +90,7 @@ mod consent;
 mod deep_link;
 mod event;
 mod mcp_server;
+mod notifications;
 mod model_list;
 mod mux;
 mod sink;
@@ -335,49 +337,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AppEvent::Mouse(mouse) => {
                     use crossterm::event::MouseEventKind;
                     match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            // Scrolling moves content under a screen-anchored
-                            // drag selection; drop the stale highlight.
-                            app.screen_selection = None;
-                            match &mut app.active_view {
-                                app::ActiveView::Assistant => app.assistant_state.scroll_up(3),
-                                app::ActiveView::Logs(logs) => logs.scroll_up(3),
-                                app::ActiveView::Describe(desc) => desc.scroll_up(3),
-                                app::ActiveView::Yaml(yaml) => yaml.scroll_up(3),
-                                app::ActiveView::Table(table) => table.select_prev(),
-                                app::ActiveView::Helm(helm) => helm.select_prev(),
-                                app::ActiveView::HelmDetail(detail) => {
-                                    if detail.active_tab == views::HelmDetailTab::Revisions {
-                                        detail.select_prev_revision();
-                                    } else {
-                                        detail.scroll_up(3);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        MouseEventKind::ScrollDown => {
-                            app.screen_selection = None;
-                            match &mut app.active_view {
-                                app::ActiveView::Assistant => app.assistant_state.scroll_down(3),
-                                app::ActiveView::Logs(logs) => logs.scroll_down(3),
-                                app::ActiveView::Describe(desc) => desc.scroll_down(3),
-                                app::ActiveView::Yaml(yaml) => yaml.scroll_down(3),
-                                app::ActiveView::Table(table) => table.select_next(),
-                                app::ActiveView::Helm(helm) => helm.select_next(),
-                                app::ActiveView::HelmDetail(detail) => {
-                                    if detail.active_tab == views::HelmDetailTab::Revisions {
-                                        detail.select_next_revision();
-                                    } else {
-                                        detail.scroll_down(3);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        _ => {
-                            app.handle_mouse(mouse).await;
-                        }
+                        MouseEventKind::ScrollUp => app.handle_wheel(true),
+                        MouseEventKind::ScrollDown => app.handle_wheel(false),
+                        _ => app.handle_mouse(mouse).await,
                     }
                 }
                 AppEvent::Paste(text) => {
@@ -407,8 +369,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.handle_crds_update_for_context(event_ctx, &msg);
                             } else if title == "update_available" {
                                 app.handle_update_available(&msg);
-                            } else if title.starts_with("crd_instances:") {
-                                app.handle_crd_instances_update(&title, &msg);
                             } else if action.starts_with("ai_") {
                                 let target_state = app.assistant_state_mut_for_context(event_ctx);
 
@@ -497,8 +457,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 || title == "crds_failed"
                             {
                                 app.handle_crds_failed_for_context(event_ctx, &err);
-                            } else if title.starts_with("crd_instances:") || title.starts_with("crd_instances_failed:") {
-                                app.handle_crd_instances_failed(&title, &err);
                             } else if action == "cluster_overview_updated" || title == "cluster_overview_updated" {
                                 // Best-effort: ignore if cluster overview cannot connect
                             } else if action == "pod_metrics_updated"
@@ -520,14 +478,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                AppEvent::LineageResult { kind, name, result } => {
-                    app.handle_lineage_result(&kind, &name, result);
+                AppEvent::CrdInstancesResult { context, namespace, crd, result } => match result {
+                    Ok(rows) => app.handle_crd_instances_update_for(&context, &namespace, &crd, &rows),
+                    Err(err) => {
+                        app.handle_crd_instances_failed_for(&context, &namespace, &crd, &err)
+                    }
+                },
+                AppEvent::LineageResult { context, kind, name, result } => {
+                    app.handle_lineage_result_for(&context, &kind, &name, result);
                 }
-                AppEvent::NodeInspectorResult { node_name, result } => {
-                    app.handle_node_inspector_result(&node_name, result);
+                AppEvent::NodeInspectorResult { context, node_name, result } => {
+                    app.handle_node_inspector_result_for(&context, &node_name, result);
                 }
                 AppEvent::TopologyResult { context, namespaces, result } => {
                     app.handle_topology_result(&context, namespaces, result);
+                }
+                AppEvent::CostResult { request, context, result } => {
+                    app.handle_cost_reply(request, &context, result);
+                }
+                AppEvent::CostInstallStep { context, step } => {
+                    app.handle_cost_install_step(&context, step);
+                }
+                AppEvent::CostInstallDone { context, result } => {
+                    app.handle_cost_install_done(&context, result);
                 }
                 AppEvent::GpuInfoResult { context, result } => {
                     app.handle_gpu_info_result(&context, result);
@@ -790,6 +763,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // No agent may still be running in the chat root it removes.
     app.stop_assistant_turns().await;
     crate::agent::cleanup_process_cursor_chats();
+    if let Some(home) = srelens_agent::copilot_home() {
+        crate::agent::cleanup_process_copilot_sessions(&home);
+    }
 
     Ok(())
 }

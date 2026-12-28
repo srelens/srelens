@@ -1,4 +1,4 @@
-import { isTauri, saveTextFile } from "@srelens/core";
+import { isTauri, saveBytesFile, saveTextFile } from "@srelens/core";
 
 /**
  * Save `content` to `filename`: through the native save dialog in the desktop
@@ -10,12 +10,15 @@ import { isTauri, saveTextFile } from "@srelens/core";
  * (`apps/desktop/src/components/LogsView.tsx`); this is that decision written
  * where the new design's screens can use it, not a second policy.
  */
-export async function saveOrDownload(filename: string, content: string): Promise<void> {
+export async function saveOrDownload(filename: string, content: string | Uint8Array): Promise<void> {
+  const text = typeof content === "string";
   if (isTauri()) {
-    await saveTextFile(filename, content);
+    await (text ? saveTextFile(filename, content) : saveBytesFile(filename, content));
     return;
   }
-  const url = URL.createObjectURL(new Blob([content], { type: "text/plain" }));
+  const url = URL.createObjectURL(
+    new Blob([content as BlobPart], { type: text ? "text/plain" : "application/octet-stream" }),
+  );
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename;

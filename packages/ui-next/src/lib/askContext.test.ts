@@ -7,6 +7,12 @@ describe("what a question asked from a route is about", () => {
   // The case a screenshot caught: the reader is on a pod's logs, presses
   // "Summarise this stream", and the agent received only the cluster — so it
   // searched four namespaces looking for a pod to read.
+  it("names the ServiceAccount whose access is on screen (#157)", () => {
+    expect(askContextFor("/access/ci/builder", "prod")).toEqual({
+      cluster: "prod", namespace: "ci", kind: "ServiceAccount", name: "builder",
+    });
+  });
+
   it("carries the pod's namespace and name off a logs route", () => {
     const route = logsRoute("Pod", "m01-cnips-01-services", "ai-editor");
     expect(askContextFor(route, "prod-eu")).toEqual({
@@ -24,6 +30,20 @@ describe("what a question asked from a route is about", () => {
       cluster: "prod-eu",
       namespace: "checkout",
       kind: "Deployment",
+      name: "api",
+    });
+  });
+
+  it("carries a custom kind's API group off a detail route (#1076)", () => {
+    // `Deployment` in `acme.io` is not a Deployment. Without the group the
+    // agent reads `apps/v1`, and `k8s.getCustomResource`, which takes a group,
+    // has nothing to call with.
+    const route = detailRoute("Deployment", "checkout", "api", { cluster: "prod-eu", group: "acme.io" });
+    expect(askContextFor(route, "prod-eu")).toEqual({
+      cluster: "prod-eu",
+      namespace: "checkout",
+      kind: "Deployment",
+      group: "acme.io",
       name: "api",
     });
   });

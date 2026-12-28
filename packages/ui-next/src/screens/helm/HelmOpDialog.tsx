@@ -16,6 +16,7 @@ import {
 } from "@srelens/ui-kit";
 import { type HelmOpKind, startHelmOperation } from "../../lib/helmOps";
 import { useProtectedConfirm } from "../../lib/protectedConfirm";
+import { useLockState } from "../../lib/tabState";
 
 /** §A.5's width, in px. */
 const WIDTH = 620;
@@ -253,6 +254,8 @@ export interface HelmOpDialogProps {
   history?: readonly HelmRevision[];
   /** The revision running now: the one a rollback moves away from. */
   revision?: number;
+  /** The revision in the newest listing. Past `revision`, the release moved on while this was open. */
+  latestRevision?: number;
   /**
    * The rendered-manifest diff, when the caller has one. Rendering a chart is
    * a round trip this dialog does not make; the screen that opens it does.
@@ -312,6 +315,7 @@ export function HelmOpDialog({
   valuesUnavailable,
   history = [],
   revision: current,
+  latestRevision,
   diff,
   extraKubeconfigs,
   onClose,
@@ -369,15 +373,18 @@ export function HelmOpDialog({
 
   // Install's own two fields. Seeded from the props, and read by everything
   // downstream from there: the title, the argv, and what the store is told.
-  const [name, setName] = useState(release);
-  const [ns, setNs] = useState(namespace);
-  const [chart, setChart] = useState(initialChart);
-  const [chartVersion, setChartVersion] = useState(initialVersion);
-  const [values, setValues] = useState(initialValues);
+  //
+  // Every field is kept through a lock. The two confirmations further down are
+  // not: those are asked again.
+  const [name, setName] = useLockState("helm.name", () => release);
+  const [ns, setNs] = useLockState("helm.ns", () => namespace);
+  const [chart, setChart] = useLockState("helm.chart", () => initialChart);
+  const [chartVersion, setChartVersion] = useLockState("helm.chartVersion", () => initialVersion);
+  const [values, setValues] = useLockState("helm.values", () => initialValues);
   const [panel, setPanel] = useState("values");
-  const [atomic, setAtomic] = useState(false);
-  const [wait, setWait] = useState(false);
-  const [targetText, setTargetText] = useState(suggested ? String(suggested.revision) : "");
+  const [atomic, setAtomic] = useLockState("helm.atomic", () => false);
+  const [wait, setWait] = useLockState("helm.wait", () => false);
+  const [targetText, setTargetText] = useLockState("helm.target", () => suggested ? String(suggested.revision) : "");
   /**
    * Rollback's consent, held as the REVISION it was given against rather than
    * as a boolean.
@@ -560,6 +567,13 @@ export function HelmOpDialog({
             The target revision's chart and values are applied over the current
             one, which stays in the release's history — so you can roll forward
             again.
+          </Alert>
+        )}
+
+        {kind === "upgrade" && current !== undefined && latestRevision !== undefined && latestRevision !== current && (
+          <Alert tone="warn" title={`This release is at revision ${latestRevision} now`}>
+            This was opened on revision {current}. Upgrading replaces what changed since then. Cancel
+            and open this again to start from the values it has now.
           </Alert>
         )}
 

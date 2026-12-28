@@ -188,7 +188,9 @@ The detail drawer has three tabs:
 CPU and memory sparklines with a 5m/10m/30m/1h range picker, when a metrics server
 is installed.
 
-**Secrets.** Secret values are masked; use **Reveal**/**Hide** per key. Secrets and
+**Secrets.** On a Secret's Overview each value is masked until you press its
+**Reveal**, which shows it decoded; **Hide** masks it again. Its annotations, its YAML tab and the
+editor show the Secret as the cluster has it, with nothing redacted. Secrets and
 ConfigMaps can be edited inline — only the keys you changed are sent, and the edit
 respects your RBAC permissions.
 
@@ -613,7 +615,8 @@ catalog and worked examples — is documented in [MCP.md](MCP.md).
 Beyond the standalone MCP server above, srelens also has an in-app assistant:
 a chat drawer, opened from a resource's **Ask assistant** action, that drives
 srelens's own capabilities through your own installed coding-agent CLI —
-Claude Code today, with other agents following later. It needs two things to
+Claude Code, Codex, Cursor or GitHub Copilot (the `copilot` CLI, signed in
+to a GitHub account that has Copilot). It needs two things to
 be usable: that CLI installed and on your PATH, and the MCP server running
 (**Settings → MCP**, [above](#mcp-server-for-ai-agents)) — until both are
 true the drawer shows what's missing and disables sending.
@@ -691,6 +694,14 @@ as the others.
    ([above](#application-logs)).
 8. **Updates** — version, release channel, and the in-app updater
    ([below](#updating)).
+
+In the new design, **Settings → Security** also has **Lock when idle**: Never, or
+after 5, 15, 30 or 60 minutes without a key, click or scroll in any srelens window
+(15 unless you change it). The lock asks for your passphrase again. Port-forwards,
+shells and Helm operations keep running behind it, and manifests, Helm values and Secret
+values you are editing are still there when you unlock. They are kept in memory only, so
+quitting srelens or closing the tab loses them. Other text you have not applied, such as a
+pasted kubeconfig, is dropped.
 
 Desktop preferences are stored in a schema-versioned `settings.json` under the
 OS application-config directory (`app.srelens.desktop`). That location is tied

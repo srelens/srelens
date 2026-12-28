@@ -11,7 +11,6 @@ srelens-registry = { path = "../registry" }
 srelens-streams = { path = "../streams" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
 # `sync`: each user's app-inventory lock is a tokio mutex taken from blocking tasks.
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "signal", "sync"] }
 axum = { version = "0.7", features = ["ws"] }

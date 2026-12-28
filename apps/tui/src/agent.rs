@@ -457,6 +457,25 @@ pub fn cleanup_process_cursor_chats() {
     }
 }
 
+/// The Copilot sessions this process's turns have named. srectl keeps no
+/// conversation past its own exit, so [`cleanup_process_copilot_sessions`]
+/// removes them all then (#1120). Kept here, by the turn itself, and not read
+/// off the Assistant's state: a quit can come before the Assistant has read
+/// the turn's `ai_session` event, and a split's parked pane has its own state.
+///
+/// ponytail: a turn ended before Copilot printed its first line names no
+/// session, so one it had already created stays; passing our own
+/// `--session-id` would close that.
+static COPILOT_SESSIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Remove from Copilot's store under `home` every session a turn of this
+/// process named. Call it once the turns have ended.
+pub fn cleanup_process_copilot_sessions(home: &std::path::Path) {
+    for session in std::mem::take(&mut *COPILOT_SESSIONS.lock().unwrap()) {
+        let _ = srelens_agent::remove_copilot_session(home, &session);
+    }
+}
+
 /// Synchronization lock per conversation ID to serialize workspace creation, execution,
 /// and teardown across rapid turns or turn cancellation retries.
 pub fn conversation_lock(conv_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -507,6 +526,9 @@ pub struct CliTurn {
     pub resume: Option<String>,
     /// Where Cursor chats are kept ([`process_cursor_chats_root`]).
     pub chat_root: PathBuf,
+    /// A read-only persona: the turn's writes are refused, not asked about,
+    /// except for the named scan tools in the list. `None` is not read-only.
+    pub read_only: Option<&'static [&'static str]>,
 }
 
 /// `cmd` with Cursor's API key in the child's environment — never in argv,
@@ -575,6 +597,7 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
         conversation_id,
         resume,
         chat_root,
+        read_only,
     } = turn;
     let send = |action: &str, result: Result<String, String>| {
         let _ = tx.send(AppEvent::ActionResult {
@@ -613,9 +636,13 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
     let consent =
         crate::consent::TuiConsent::new(tx.clone(), kind.label(), &ctx).for_turn(turn_over.clone());
     let waiting = consent.waiting();
+    let policy: Arc<dyn srelens_mcp::policy::ConfirmPolicy> = match read_only {
+        Some(scan_tools) => Arc::new(crate::consent::ReadOnly::new(consent).allowing(scan_tools)),
+        None => Arc::new(consent),
+    };
     let registry = srelens_registry::build_registry_with_paths(cache.clone(), kubeconfig_paths);
     let server = McpServer::new(Arc::new(registry))
-        .with_policy(Arc::new(consent))
+        .with_policy(policy)
         // #968: the desktop app's AI Assistant switches hold here too.
         .with_assistant(Arc::new(srelens_registry::assistant::SettingsAssistant::new(
             srelens_registry::default_settings_path(),
@@ -658,6 +685,7 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
         AgentKind::Codex => srelens_agent::codex::parse_line,
         // `prepare_turn` refused the native agent above.
         AgentKind::Cursor | AgentKind::Srelens => srelens_agent::cursor::parse_line,
+        AgentKind::Copilot => srelens_agent::copilot::parse_line,
     };
 
     let cmd = with_cursor_key(prepared.cmd.clone(), cursor_key.as_deref());
@@ -727,6 +755,9 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
             if captured.is_none() {
                 captured = srelens_agent::stream_session_id(&line);
                 if let Some(id) = &captured {
+                    if kind == AgentKind::Copilot {
+                        COPILOT_SESSIONS.lock().unwrap().push(id.clone());
+                    }
                     send("ai_session", Ok(format!("{conversation_id}|{id}")));
                 }
             }
@@ -818,7 +849,11 @@ pub async fn run_cli_agent_turn(turn: CliTurn) {
         send("ai_chunk", Ok(format!("\n[Error: {why}]")));
     }
 
-    let next = srelens_agent::next_resume_id(captured, resume, crashed);
+    // A resumed Copilot turn names its session only on its last line, so one
+    // ended here for its silence has named none. That is not its resume
+    // failing (which exits by itself): the conversation keeps its session.
+    let resume_failed = crashed && !(timed_out && kind == AgentKind::Copilot);
+    let next = srelens_agent::next_resume_id(captured, resume, resume_failed);
     send(
         "ai_session",
         Ok(format!("{conversation_id}|{}", next.unwrap_or_default())),

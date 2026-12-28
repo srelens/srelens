@@ -10,6 +10,7 @@ use std::sync::Arc;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use flate2::read::GzDecoder;
+use srelens_capability::yaml;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 use k8s_openapi::api::core::v1::Secret;
 use kube::api::ListParams;
@@ -279,22 +280,22 @@ pub async fn fetch_helm_release_detail(
     let current = pick_revision(&revisions, revision).map_err(|e| e.to_string())?;
     let sum = summarise_release(current);
     let values_yaml = match current.get("config") {
-        Some(cfg) if !cfg.is_null() => serde_yaml::to_string(cfg).unwrap_or_default(),
+        Some(cfg) if !cfg.is_null() => yaml::to_string(cfg).unwrap_or_default(),
         _ => String::new(),
     };
     let chart_values = current.get("chart").and_then(|c| c.get("values"));
     let chart_values_yaml = match chart_values {
-        Some(cv) if !cv.is_null() => serde_yaml::to_string(cv).unwrap_or_default(),
+        Some(cv) if !cv.is_null() => yaml::to_string(cv).unwrap_or_default(),
         _ => String::new(),
     };
     let computed_values_yaml = match (chart_values, current.get("config")) {
         (Some(cv), Some(cfg)) if !cv.is_null() && !cfg.is_null() => {
             let mut merged = cv.clone();
             merge_json_values(&mut merged, cfg);
-            serde_yaml::to_string(&merged).unwrap_or_default()
+            yaml::to_string(&merged).unwrap_or_default()
         }
-        (Some(cv), _) if !cv.is_null() => serde_yaml::to_string(cv).unwrap_or_default(),
-        (_, Some(cfg)) if !cfg.is_null() => serde_yaml::to_string(cfg).unwrap_or_default(),
+        (Some(cv), _) if !cv.is_null() => yaml::to_string(cv).unwrap_or_default(),
+        (_, Some(cfg)) if !cfg.is_null() => yaml::to_string(cfg).unwrap_or_default(),
         _ => String::new(),
     };
 

@@ -10,6 +10,7 @@ import {
   Circle,
   Clock3,
   Compass,
+  Download,
   Copy,
   Cpu,
   Database,
@@ -32,6 +33,7 @@ import {
   Maximize,
   Maximize2,
   Minimize2,
+  Minus,
   Moon,
   Network,
   Pause,
@@ -116,6 +118,7 @@ export const Icons = {
   /** A protected workspace and cluster (#101): the sealed chip and the strip above a protected tab. */
   shield: Shield,
   add: Plus,
+  minus: Minus,
   close: X,
   search: Search,
   warn: TriangleAlert,
@@ -209,6 +212,7 @@ export const Icons = {
   // The application log screen's own actions.
   refresh: RefreshCw,
   copy: Copy,
+  download: Download,
   reveal: FolderOpen,
 
   // The row menu's write actions, shared by every kind that offers them.

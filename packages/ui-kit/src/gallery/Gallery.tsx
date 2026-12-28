@@ -46,6 +46,7 @@ import { MetricTile } from "../MetricTile";
 import { NavIcon } from "../NavIcon";
 import { PairList } from "../PairList";
 import { Panel } from "../Panel";
+import { PaneIntro } from "../PaneIntro";
 import { OptionCheck } from "../OptionCheck";
 import { Popover } from "../Popover";
 import { Progress } from "../Progress";
@@ -71,6 +72,7 @@ import { Switch } from "../Switch";
 import { Table, type Column } from "../Table";
 import { TabStrip } from "../TabStrip";
 import { Tabs } from "../Tabs";
+import { TextArea } from "../TextArea";
 import { TextInput } from "../TextInput";
 import { Titlebar } from "../Titlebar";
 import { Toast } from "../Toast";
@@ -315,6 +317,15 @@ export function Gallery() {
       </section>
 
       <section>
+        <h2>TextArea</h2>
+        <div className="kit-gallery__row">
+          <TextArea value={"kind: Config\nclusters: []"} onValueChange={() => {}} rows={3} aria-label="a filled text area" />
+          <TextArea value="" onValueChange={() => {}} rows={3} placeholder={"prod-*\n*-canary"} aria-label="an empty text area" />
+          <TextArea value="not: [valid" onValueChange={() => {}} rows={3} invalid aria-label="an invalid text area" />
+        </div>
+      </section>
+
+      <section>
         <h2>Field</h2>
         <Field label="Namespace">
           <TextInput value={text} onValueChange={setText} />
@@ -519,6 +530,22 @@ export function Gallery() {
         <Panel description="No title, still a header">Body.</Panel>
         {/* Untitled omits the header rather than ruling off an empty one. */}
         <Panel>No title at all.</Panel>
+        {/* Flush: the table's rules meet the card's border. */}
+        <Panel title="Link forms" flush>
+          <Section padded={false}>
+            <Table
+              columns={[{ key: "link", header: "Link" }] as Column<{ link: string }>[]}
+              data={[{ link: "srelens://pod/default/web" }]}
+              getRowKey={(row) => row.link}
+            />
+          </Section>
+        </Panel>
+      </section>
+
+      <section>
+        <h2>PaneIntro</h2>
+        <PaneIntro title="Workspaces" description="Each workspace has its own clusters and tabs." />
+        <PaneIntro title="Apps" actions={<Button variant="secondary">Refresh</Button>} />
       </section>
 
       <section>
@@ -613,6 +640,19 @@ export function Gallery() {
           {/* The figure stays in the body colour whatever the tone: severity is
               context around the number, not the number itself. */}
           <MetricTile label="Pending" value={3} tone="warn" action={<Button size="xs">view</Button>} />
+        </div>
+        {/* An app's dashboard card: it opens the list behind its figure, shows
+            a breakdown under it, and says no figure at all while loading. */}
+        <div className="kit-gallery__row">
+          <MetricTile label="Certificates" value={12} onOpen={() => {}} description="cert-manager">
+            <ul className="text-[0.75rem]">
+              <li className="flex justify-between gap-2"><span>Ready</span> <span className="num">10</span></li>
+              <li className="flex justify-between gap-2"><span>Expiring</span> <span className="num">2</span></li>
+            </ul>
+          </MetricTile>
+          <MetricTile label="Issuers" description="cert-manager">
+            <LoadingState compact />
+          </MetricTile>
         </div>
       </section>
 
@@ -1004,6 +1044,8 @@ export function Gallery() {
             through a list. */}
         <KV k="Status" v="Running" />
         <KV k="Image" v="nginx:1.25" mono />
+        {/* Machine text keeps its line and scrolls rather than breaking mid-token. */}
+        <KV k="Kubeconfig" v="/home/sre/.kube/clusters/prod-eu-west-1/platform-team-admin.kubeconfig.yaml" mono wrap={false} />
       </section>
 
       <section>
@@ -1175,6 +1217,8 @@ export function Gallery() {
           {/* `label={connected && "Streaming"}` is how a caller makes it
               conditional; a bare coloured dot would say nothing at all. */}
           <LiveSignal label={false} tone="muted" />
+          {/* Stopped: the dot stays, still, because nothing is arriving. */}
+          <LiveSignal label="Not live" tone="muted" still />
         </div>
       </section>
 

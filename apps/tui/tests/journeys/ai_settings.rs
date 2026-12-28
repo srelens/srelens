@@ -96,7 +96,7 @@ async fn journey_settings_space_on_a_provider_and_on_an_agent_each_change_their_
     assert_eq!(app.ai_settings.default_provider, AiProvider::OpenAi);
 
     let screen = common::render_app(&mut app, 160, 40);
-    assert!(screen.contains("● OpenAI (GPT-4o)  [DEFAULT]"), "{screen}");
+    assert!(screen.contains("● OpenAI  [DEFAULT]"), "{screen}");
     assert!(screen.contains("○ Anthropic (Claude)"), "{screen}");
     assert!(screen.contains("● Claude Code"), "{screen}");
     assert!(screen.contains("○ srelens (built-in)"), "{screen}");
@@ -238,7 +238,7 @@ async fn journey_settings_an_unwritable_settings_file_is_reported_not_hidden() {
     env.set_env("SRELENS_AI_SETTINGS_PATH", dir.path());
 
     press(&mut app, ch('k')).await;
-    assert_eq!(settings(&app).focused_agent(), AgentKind::Cursor);
+    assert_eq!(settings(&app).focused_agent(), AgentKind::Copilot);
     press(&mut app, ch(' ')).await;
     let screen = common::render_app(&mut app, 160, 40);
     assert!(screen.contains("Failed to save settings"), "{screen}");
@@ -257,13 +257,14 @@ async fn journey_settings_both_lists_read_whole_at_200x50_and_scroll_at_80x24() 
     let wide = common::render_app(&mut app, 200, 50);
     for row in [
         "● Anthropic (Claude)  [DEFAULT]",
-        "○ OpenAI (GPT-4o)",
+        "○ OpenAI",
         "○ Google Gemini",
         "○ OpenAI-Compatible / Ollama (Local)",
         "● srelens (built-in)",
         "○ Claude Code",
         "○ Codex",
         "○ Cursor",
+        "○ GitHub Copilot",
         "SRElens AI & Assistant Settings",
         "[Esc/q] Back",
     ] {
@@ -272,9 +273,9 @@ async fn journey_settings_both_lists_read_whole_at_200x50_and_scroll_at_80x24() 
 
     press(&mut app, ch('k')).await;
     let narrow = common::render_app(&mut app, 80, 24);
-    assert!(narrow.contains("○ Cursor"), "{narrow}");
+    assert!(narrow.contains("○ GitHub Copilot"), "{narrow}");
     assert!(
-        narrow.contains("Install: https://docs.cursor.com"),
+        narrow.contains("Install: https://docs.github.com/copilot"),
         "{narrow}"
     );
     assert!(narrow.contains("[Esc/q] Back"), "{narrow}");

@@ -435,11 +435,12 @@ impl SettingsViewState {
 }
 
 /// The Assistant's agents, in the order their rows are listed.
-const AGENTS: [AgentKind; 4] = [
+const AGENTS: [AgentKind; 5] = [
     AgentKind::Srelens,
     AgentKind::Claude,
     AgentKind::Codex,
     AgentKind::Cursor,
+    AgentKind::Copilot,
 ];
 
 /// An agent row's fields: the agent and its model, and for a local agent its
@@ -454,7 +455,7 @@ fn agent_fields(kind: AgentKind) -> &'static [SettingField] {
             SettingField::ApiKey,
             SettingField::Timeout,
         ],
-        AgentKind::Claude | AgentKind::Codex => &[
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Copilot => &[
             SettingField::Agent,
             SettingField::Model,
             SettingField::Timeout,
@@ -1094,6 +1095,15 @@ fn render_model_picker(f: &mut Frame, area: Rect, picker: &ModelPicker) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn copilot_is_an_agent_row_with_a_model_and_a_timeout() {
+        assert!(AGENTS.contains(&AgentKind::Copilot));
+        assert_eq!(
+            agent_fields(AgentKind::Copilot),
+            [SettingField::Agent, SettingField::Model, SettingField::Timeout]
+        );
+    }
+
     fn choice(id: &str, label: &str) -> ModelChoice {
         ModelChoice {
             id: id.into(),
@@ -1260,7 +1270,7 @@ mod tests {
         s.picker.as_mut().unwrap().query = "-x".into();
         assert!(s.pick_model().is_err());
         assert!(s.picker.is_some());
-        assert_eq!(s.settings.get_model(AiProvider::OpenAi), "gpt-4o");
+        assert_eq!(s.settings.get_model(AiProvider::OpenAi), "gpt-6-luna");
 
         s.picker.as_mut().unwrap().query = "gpt-x".into();
         assert_eq!(s.pick_model(), Ok(Some("gpt-x".to_string())));

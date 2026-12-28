@@ -128,7 +128,7 @@ export type Turn = {
   /**
    * Non-terminal `error` events from the stream — the backend emits some and
    * then carries on: "image attachments are only supported with the Codex
-   * agent" falls straight through (`assistant.rs:541-546`), and a failed
+   * and GitHub Copilot agents" falls straight through (`assistant.rs:541-546`), and a failed
    * image decode or write `continue`s the loop (`:555-580`). Recorded here
    * rather than being allowed to overwrite the turn, because the answer that
    * follows one of these is a real answer.
@@ -784,6 +784,10 @@ function contextPreface(about: AskContext | undefined): string {
   let text = `Current context: cluster ${cluster}`;
   if (about?.namespace) text += `, namespace ${about.namespace}`;
   if (about?.kind && about.name) text += `, ${about.kind} ${about.name}`;
+  // Without it, `Deployment api` reads as the built-in Deployment even when it
+  // is `acme.io`'s, and the agent has no group to call `k8s.getCustomResource`
+  // with (#1076).
+  if (about?.kind && about.name && about.group) text += ` (a custom resource in API group ${about.group})`;
   text += ".";
   // Said out loud, because it is the difference between answering the question
   // and going to look for its subject. "Summarise this stream" with only a

@@ -16,3 +16,8 @@ export async function pickKubeconfigFiles(): Promise<string[]> {
 export async function savePastedKubeconfig(content: string, name?: string): Promise<string> {
   return invokeCommand<string>("save_pasted_kubeconfig", { content, name });
 }
+
+/** {@link saveTextFile} for binary content, which a string cannot carry intact. */
+export async function saveBytesFile(filename: string, content: Uint8Array): Promise<string | null> {
+  return (await invokeCommand<string | null>("save_bytes_file", { filename, content: Array.from(content) })) ?? null;
+}

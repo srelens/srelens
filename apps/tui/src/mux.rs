@@ -47,6 +47,10 @@ pub struct ClusterPaneState {
         String,
         std::collections::VecDeque<srelens_kube::metrics::MetricSample>,
     >,
+    /// This pane's Helm fetch is still out (`App::helm_refreshing` while it
+    /// is focused). One at a time is per pane, so the other pane's answer
+    /// does not free it (#1097).
+    pub helm_refreshing: bool,
 }
 
 impl ClusterPaneState {
@@ -81,10 +85,13 @@ impl ClusterPaneState {
                 &mut app.assistant_state,
                 crate::views::assistant_view::AssistantViewState::new(),
             ),
-            ai_settings: std::mem::take(&mut app.ai_settings),
+            // Cloned, not taken: `apply_to_app` reads the shared fields from
+            // what `app` holds.
+            ai_settings: app.ai_settings.clone(),
             active_log_channel: app.active_log_channel.take(),
             node_metrics_history: std::mem::take(&mut app.node_metrics_history),
             pod_metrics_history: std::mem::take(&mut app.pod_metrics_history),
+            helm_refreshing: std::mem::take(&mut app.helm_refreshing),
         }
     }
 
@@ -112,10 +119,22 @@ impl ClusterPaneState {
         app.namespace_discovery_error = self.namespace_discovery_error;
         app.cluster_overview_data = self.cluster_overview_data;
         app.assistant_state = self.assistant_state;
-        app.ai_settings = self.ai_settings;
+        // Keys, endpoints, limits and the theme are shared; only the agent,
+        // provider and model choices are the pane's own. Each pane saves its
+        // whole copy to the one settings file, so a pane coming back with an
+        // older copy would erase what the other just saved (#1079).
+        // Settings views waiting in the history hold copies too, and saving
+        // on the way out of one would bring the old keys back.
+        app.ai_settings = self.ai_settings.with_shared_from(&app.ai_settings);
+        for view in std::iter::once(&mut app.active_view).chain(app.nav_stack.iter_mut()) {
+            if let ActiveView::Settings(view) = view {
+                view.settings = view.settings.with_shared_from(&app.ai_settings);
+            }
+        }
         app.active_log_channel = self.active_log_channel;
         app.node_metrics_history = self.node_metrics_history;
         app.pod_metrics_history = self.pod_metrics_history;
+        app.helm_refreshing = self.helm_refreshing;
     }
 
     /// Swap this pane snapshot with `app`'s active cluster state in place.
@@ -171,4 +190,9 @@ pub struct MuxState {
     pub picker: Option<ContextPickerState>,
     /// The inactive cluster pane (parked while the other pane is active in `App`)
     pub inactive_pane: Option<ClusterPaneState>,
+    /// Paces the parked pane's metric requests, as `App`'s counters pace the
+    /// focused pane's.
+    pub parked_metrics_tick_counter: usize,
+    /// The same for the parked pane's Helm list or release.
+    pub parked_helm_tick_counter: usize,
 }

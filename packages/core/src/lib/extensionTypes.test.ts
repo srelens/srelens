@@ -23,6 +23,7 @@ const tables: Record<string, Record<string, "required" | "optional">> = {
     schemaVersion: "required",
     nextRevision: "required",
     plugins: "required",
+    highestVersions: "optional",
     secretStore: "optional",
     policy: "optional",
   } satisfies Presence<ExtensionInventory>,
@@ -55,6 +56,7 @@ const tables: Record<string, Record<string, "required" | "optional">> = {
     allowLoopbackHttp: "optional",
     package: "optional",
     icon: "optional",
+    update: "optional",
   } satisfies Presence<InstalledExtension>,
   PreviousVersion: {
     signatureProof: "optional",
@@ -64,7 +66,9 @@ const tables: Record<string, Record<string, "required" | "optional">> = {
     source: "required",
     installedAt: "required",
     package: "optional",
+    downgradeFrom: "optional",
   } satisfies Presence<InstalledExtension["history"][number]>,
+  Update: { version: "required", sha256: "required", prerelease: "required" } satisfies Presence<NonNullable<InstalledExtension["update"]>>,
   SignatureProof: {
     manifest: "required",
     signature: "required",

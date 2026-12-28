@@ -89,7 +89,7 @@ pub fn parse_prompt_file(source: &str, text: &str) -> Result<PromptFile, String>
         .split_once("\n---\n")
         .ok_or("unterminated front matter: no closing `---` line")?;
     let fm: FrontMatter =
-        serde_yaml::from_str(yaml).map_err(|e| format!("invalid front matter: {e}"))?;
+        srelens_capability::yaml::from_str(yaml).map_err(|e| format!("invalid front matter: {e}"))?;
     if fm.name.trim().is_empty() {
         return Err("front matter `name` must not be empty".to_string());
     }

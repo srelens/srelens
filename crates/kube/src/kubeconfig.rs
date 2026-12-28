@@ -49,7 +49,7 @@ struct RawContextData {
 /// Parse the contexts out of a kubeconfig YAML document, resolving each
 /// context's cluster server. Unknown fields are ignored.
 pub fn list_contexts(yaml: &str) -> Result<Vec<ContextInfo>, KubeError> {
-    let raw: Raw = serde_yaml::from_str(yaml).map_err(|e| KubeError::Parse(e.to_string()))?;
+    let raw: Raw = srelens_capability::yaml::from_str(yaml).map_err(|e| KubeError::Parse(e.to_string()))?;
     let server_of = |cluster: &str| {
         raw.clusters
             .iter()
@@ -126,6 +126,6 @@ contexts:
 
     #[test]
     fn bad_yaml_is_parse_error() {
-        assert!(matches!(list_contexts(": not yaml ::"), Err(KubeError::Parse(_))));
+        assert!(matches!(list_contexts("contexts: [unclosed"), Err(KubeError::Parse(_))));
     }
 }

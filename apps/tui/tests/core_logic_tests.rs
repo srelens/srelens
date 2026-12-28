@@ -776,6 +776,7 @@ async fn a_cursor_turn_reports_a_missing_binary_and_finishes() {
         conversation_id: "conv-1".into(),
         resume: None,
         chat_root: root.path().to_path_buf(),
+        read_only: None,
     })
     .await;
 
@@ -1221,6 +1222,11 @@ fn every_agent_has_its_settings_key_and_install_page() {
             "cursor",
             "https://docs.cursor.com/en/cli/overview",
         ),
+        (
+            AgentKind::Copilot,
+            "copilot",
+            "https://docs.github.com/copilot/how-tos/copilot-cli",
+        ),
         (AgentKind::Srelens, "srelens", ""),
     ];
     for (kind, slug, url) in table {
@@ -1260,6 +1266,7 @@ fn settings_missing_optional_fields_deserialize_with_defaults() {
     assert_eq!(s.caveman_level, None);
     // Blank maps fall back to the provider defaults.
     assert_eq!(s.get_model(AiProvider::Gemini), "gemini-2.5-flash");
+    assert_eq!(s.get_model(AiProvider::OpenAi), "gpt-6-luna");
     assert_eq!(
         s.get_base_url(AiProvider::Anthropic),
         "https://api.anthropic.com"
@@ -1274,7 +1281,7 @@ fn blank_model_url_and_zero_timeout_fall_back_to_defaults() {
     s.base_urls.insert("openai".into(), "".into());
     s.timeouts.clear();
     s.timeout_seconds = 0;
-    assert_eq!(s.get_model(AiProvider::OpenAi), "gpt-4o");
+    assert_eq!(s.get_model(AiProvider::OpenAi), "gpt-6-luna");
     assert_eq!(
         s.get_base_url(AiProvider::OpenAi),
         "https://api.openai.com/v1"
@@ -2216,6 +2223,8 @@ fn tui_config_file_paths_clamping_and_round_trip() {
         argo_hub_kubeconfig: None,
         argo_ui_url: None,
         argo_timeout_secs: None,
+        cost_cpu_core_hour: None,
+        cost_mem_gib_hour: None,
         update_available: None,
     };
     cfg.save().expect("save succeeds");
@@ -2266,6 +2275,8 @@ fn tui_config_file_paths_clamping_and_round_trip() {
         argo_hub_kubeconfig: None,
         argo_ui_url: None,
         argo_timeout_secs: None,
+        cost_cpu_core_hour: None,
+        cost_mem_gib_hour: None,
         update_available: None,
     };
     clamped.clamp();
@@ -2286,6 +2297,8 @@ fn tui_config_file_paths_clamping_and_round_trip() {
         argo_hub_kubeconfig: None,
         argo_ui_url: None,
         argo_timeout_secs: None,
+        cost_cpu_core_hour: None,
+        cost_mem_gib_hour: None,
         update_available: None,
     };
     low.clamp();

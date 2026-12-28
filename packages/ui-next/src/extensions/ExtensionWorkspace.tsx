@@ -22,7 +22,7 @@ import {
 import { AppCards } from "./DashboardCards";
 import { plainText } from "./displayText";
 import { STATUS_WORD } from "./AppStatus";
-import { Button, ColumnPicker, FilterBar, StatusPill, Table, Tabs, filterMatcher, tableFilterError, type Column } from "@srelens/ui-kit";
+import { Button, ColumnPicker, EmptyState, FilterBar, LoadingState, StatusPill, Table, Tabs, Toolbar, filterMatcher, tableFilterError, type Column } from "@srelens/ui-kit";
 import { ExtensionResults } from "./ExtensionResults";
 import { useResource } from "../lib/useResource";
 import { LiveNotice, LiveReaders, LiveStatus, useLiveReaders } from "./liveReaders";
@@ -181,7 +181,7 @@ function Summary({
       {data.status === "error" ? (
         <FailureState error={data.error} onRetry={data.reload} />
       ) : data.status === "loading" ? (
-        <p role="status">Loading…</p>
+        <LoadingState compact label={`Counting ${plainText(page.title).toLowerCase()}`} />
       ) : !nameFilterAnswered(nameFilter) ? null : (
         <div className="extension-summary-body">
           <div
@@ -274,12 +274,7 @@ function Events({
   const columns = useMemo(() => EVENT_COLUMNS.filter((column) => column.key === EVENT_PINNED || !hidden.has(column.key)), [hidden]);
   if (result.status === "error")
     return <FailureState error={result.error} onRetry={result.reload} />;
-  if (result.status === "loading")
-    return (
-      <p className="extension-message" role="status">
-        Loading events…
-      </p>
-    );
+  if (result.status === "loading") return <LoadingState compact label="Loading events" />;
   const matches = filterMatcher(search, regex);
   const ours = (result.data?.events ?? []).filter((event) => config.apiGroups.includes(event.objectApiVersion?.split("/")[0] ?? ""));
   const events = ours.filter((event) =>
@@ -399,12 +394,7 @@ export function ExtensionWorkspace({
   const openCard = (opened: ExtensionDashboardCard) => {
     if (opened.target) onCard(opened.target.page, namespaces, opened.id);
   };
-  if (!context)
-    return (
-      <p className="extension-message">
-        Choose a cluster before opening an app page.
-      </p>
-    );
+  if (!context) return <EmptyState title="No cluster in focus" hint="Pick a cluster in the rail to open this app page." />;
   const noun = page.dashboard ? "events" : plainText(page.title).toLowerCase();
   const scopeControl = card
     ? <span className="extension-card-scope">{cardNamespace || cardNamespaces?.join(", ") || "All namespaces"}</span>
@@ -423,33 +413,32 @@ export function ExtensionWorkspace({
       actions,
     )}
     <div className="extension-workspace">
-      <nav
-        className="extension-toolbar extension-navigation"
-        aria-label={`${plugin.manifest.name} pages`}
-      >
-        <ExtensionLogo icon={plugin.icon} name={plugin.manifest.name} />
-        <Tabs
-          variant="underline"
-          activation="manual"
-          label={`${plugin.manifest.name} sections`}
-          tabs={groups.map((group) => ({ id: group, label: group }))}
-          active={page.group ?? page.title}
-          onChange={(group) => onPage(pages.find((p) => (p.group ?? p.title) === group)!.id)}
-        />
-      </nav>
-      {page.group && (
-        <nav
-          className="extension-toolbar extension-navigation extension-subnavigation"
-          aria-label={`${page.group} pages`}
-        >
+      {/* A page's tabs scroll sideways rather than wrapping, as the built-in tab strip does. */}
+      <nav aria-label={`${plugin.manifest.name} pages`}>
+        <Toolbar className="overflow-x-auto">
+          <ExtensionLogo icon={plugin.icon} name={plugin.manifest.name} />
           <Tabs
             variant="underline"
             activation="manual"
-            label={`${page.group} pages`}
-            tabs={pages.filter((p) => p.group === page.group).map((p) => ({ id: p.id, label: p.title }))}
-            active={page.id}
-            onChange={onPage}
+            label={`${plugin.manifest.name} sections`}
+            tabs={groups.map((group) => ({ id: group, label: group }))}
+            active={page.group ?? page.title}
+            onChange={(group) => onPage(pages.find((p) => (p.group ?? p.title) === group)!.id)}
           />
+        </Toolbar>
+      </nav>
+      {page.group && (
+        <nav aria-label={`${page.group} pages`}>
+          <Toolbar className="extension-subnavigation overflow-x-auto">
+            <Tabs
+              variant="underline"
+              activation="manual"
+              label={`${page.group} pages`}
+              tabs={pages.filter((p) => p.group === page.group).map((p) => ({ id: p.id, label: p.title }))}
+              active={page.id}
+              onChange={onPage}
+            />
+          </Toolbar>
         </nav>
       )}
       <ExtensionRequirements plugin={plugin} page={page} context={context} refresh={refresh}>
@@ -466,7 +455,7 @@ export function ExtensionWorkspace({
         >
           {scopeControl}
         </FilterBar>
-      ) : scopeControl && <div className="extension-toolbar extension-scope">{scopeControl}</div>}
+      ) : scopeControl && <Toolbar wrap>{scopeControl}</Toolbar>}
       {namespaceError && (
         <FailureAlert tone="sev" title="Could not list namespaces" error={namespaceError} onRetry={()=>setRefresh(v=>v+1)} />
       )}
@@ -476,7 +465,7 @@ export function ExtensionWorkspace({
           <StaleSelectionAlert selection={selection} namespaces={listed} onReset={() => setNamespaces(cluster.stableId, [])} />
         </>
       )}
-      {listed === null ? <p role="status" className="extension-message">Loading namespaces…</p> : page.dashboard ? (
+      {listed === null ? <LoadingState label="Loading namespaces" /> : page.dashboard ? (
         <>
           <div className={cards.length ? "extension-overview" : "extension-summaries"}>
             {page.dashboard.pages.map((id,index) => {

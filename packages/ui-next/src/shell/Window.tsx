@@ -114,6 +114,7 @@ import { Body } from "./Body";
 import { Chrome, zoom } from "./Chrome";
 import { ClusterTerminalConfirm } from "./ClusterTerminalConfirm";
 import { Console } from "./Console";
+import { useIdleLock } from "./useIdleLock";
 import { isWorkspaceSealed, LockGate, lockWorkspace, useWorkspaceSealed } from "./LockGate";
 import { Nav } from "./Nav";
 import { clusterContextForRoute, ProtectedStrip, protectedStripCluster } from "./ProtectedStrip";
@@ -729,24 +730,26 @@ export function Window({
    * in one direction and a sealed vault under a live window says it in the
    * other.
    *
-   * **A refusal goes to the console, and that is not a good answer.** The toast
-   * host lives in the classic tree — `NextApp` renders its own failure at the
-   * window root for exactly this reason — so `notify` from here reaches nobody.
-   * The Security pane's button has a `sev` alert of its own beside it and needs
-   * no such path; a chord does, and #367, which owns the rest of the locking
-   * story, is where a shell-level surface for it belongs.
+   * A refusal is a notice that stays until dismissed: a reader who asked for a
+   * lock and walked away believing they had one is the failure to prevent.
    */
+  function seal(): Promise<void> {
+    return vaultLock().then(() => lockWorkspace());
+  }
+
+  function reportUnlocked(error: unknown): void {
+    notify.error("The workspace could not be locked", describeError(error).detail);
+  }
+
   function lockNow(): void {
     // Already covered: the chord can be pressed again on the lock screen
     // itself, and `vault_lock` with no key to discard rejects — an error the
     // reader would have caused by pressing a key that had already worked.
     if (isWorkspaceSealed()) return;
-    void vaultLock()
-      .then(() => lockWorkspace())
-      .catch((error) => {
-        console.error("the workspace could not be locked:", describeError(error).title, error);
-      });
+    seal().catch(reportUnlocked);
   }
+
+  useIdleLock(seal, reportUnlocked);
 
   // Read at call time rather than closed over: an effect installed once must
   // act on whatever the strip shows now, not whatever it showed at mount.
@@ -793,8 +796,7 @@ export function Window({
     // chord's own action, so the sealed rule in `run` covers it too. Classic's
     // fallback comes with it: Close on the last tab closes the window, as
     // macOS does when nothing is left in one. Not under the cover, where the
-    // chord does nothing either. A refused close goes to the console, as
-    // `lockNow`'s refusal does, and for the reason it gives.
+    // chord does nothing either. A refused close goes to the console.
     const offMenuClose = desktop
       ? on("close-active-tab", () => {
           if (isWorkspaceSealed() || currentWorkspace().tabs.length !== 1) return runRef.current({ type: "close-tab" });
@@ -820,10 +822,8 @@ export function Window({
    * over a locked vault cannot read or mint one and nothing retries. Hence the
    * gate's `onReady` rather than an effect on mount.
    *
-   * The refusal is swallowed, as classic swallows it. There is no shell-level
-   * surface to report it on — `notify` reaches nobody in this tree, which is the
-   * same gap `lockNow` names — and the pane's own Start button is where a reader
-   * finds out and tries again. What must not happen is an unhandled rejection
+   * The refusal is swallowed, as classic swallows it: the pane's own Start
+   * button is where a reader finds out and tries again. What must not happen is an unhandled rejection
    * out of an effect on the way in.
    *
    * **No `isTauri()` check of its own**, unlike every other desktop-only path in

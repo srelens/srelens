@@ -144,6 +144,13 @@ pub struct PodOverviewOut {
     /// a pod the READY column singled out could not be read. The screen says
     /// the list is short rather than presenting it as complete.
     pub truncated: bool,
+    /// How often each pod that is running and fully ready has restarted, one
+    /// entry per pod that has restarted at all, and none for a pod already in
+    /// [`Self::unsettled`].
+    ///
+    /// Counts and no names: they come off the printed table, which costs nothing
+    /// extra. How many restarts are too many is the screen's to say.
+    pub ready_restarts: Vec<i64>,
 }
 
 /// One column of a server-printed table.
@@ -207,6 +214,15 @@ fn short_of_ready(cell: &str) -> bool {
     }
 }
 
+/// The count in a RESTARTS cell, which the printer writes as `12` or, once it
+/// knows when the last one was, `12 (3m ago)`.
+fn restart_count(cell: &str) -> i64 {
+    cell.split_whitespace()
+        .next()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Fetch every pod as a printed row: one request, no pod bodies.
 async fn pod_table(client: kube::Client) -> Result<PodTable, String> {
     let req = Request::get(PODS_TABLE_PATH)
@@ -243,10 +259,14 @@ async fn gather(client: kube::Client) -> Result<PodOverviewOut, String> {
     let name_at = table.column("Name")?;
     let ready_at = table.column("Ready")?;
     let node_at = table.column("Node")?;
+    let status_at = table.column("Status")?;
+    let restarts_at = table.column("Restarts")?;
 
     let total = table.rows.len() as i64;
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut short: Vec<String> = Vec::new();
+    // Every other running pod that has restarted, by name and how often.
+    let mut restarted: Vec<(String, i64)> = Vec::new();
     // How many pods in the whole cluster carry each name — every row, not just
     // the short ones. This is what makes the exclusion below sound; see there.
     let mut rows_by_name: HashMap<String, usize> = HashMap::new();
@@ -259,6 +279,11 @@ async fn gather(client: kube::Client) -> Result<PodOverviewOut, String> {
         *rows_by_name.entry(name.clone()).or_insert(0) += 1;
         if short_of_ready(&table.cell(row, ready_at)) {
             short.push(name);
+        } else if table.cell(row, status_at) == "Running" {
+            let restarts = restart_count(&table.cell(row, restarts_at));
+            if restarts > 0 {
+                restarted.push((name, restarts));
+            }
         }
     }
     let by_node = counts
@@ -321,6 +346,14 @@ async fn gather(client: kube::Client) -> Result<PodOverviewOut, String> {
         names.truncate(budget);
     }
 
+    // A by-name fetch brings back every pod of that name, ready ones included, and
+    // those carry their restarts in `unsettled`. `names` is sorted by now.
+    let ready_restarts = restarted
+        .into_iter()
+        .filter(|(name, _)| names.binary_search(name).is_err())
+        .map(|(_, restarts)| restarts)
+        .collect();
+
     // A name, not a namespace: `includeObject=None` keeps the rows free of
     // objects, so the printed row has no namespace on it. `metadata.name=`
     // across every namespace is what turns a name back into a pod, and it
@@ -369,6 +402,7 @@ async fn gather(client: kube::Client) -> Result<PodOverviewOut, String> {
         by_node,
         unsettled,
         truncated,
+        ready_restarts,
     })
 }
 
@@ -440,6 +474,11 @@ mod pod_overview_tests {
     /// One printed row: name, ready, status, restarts, age, ip, node.
     fn row(name: &str, ready: &str, status: &str, node: &str) -> serde_json::Value {
         serde_json::json!({ "cells": [name, ready, status, "0", "3d", "10.0.0.1", node, "<none>", "<none>"] })
+    }
+
+    /// A printed row with a RESTARTS cell, as the printer writes it.
+    fn restarted(name: &str, ready: &str, status: &str, restarts: &str) -> serde_json::Value {
+        serde_json::json!({ "cells": [name, ready, status, restarts, "3d", "10.0.0.1", "n1", "<none>", "<none>"] })
     }
 
     fn table(rows: Vec<serde_json::Value>) -> String {
@@ -625,6 +664,63 @@ mod pod_overview_tests {
                 "a pod list went out with nothing narrowing it: {line}"
             );
         }
+    }
+
+    /// A pod that is up and ready again after a dozen restarts is in no list this
+    /// returns, and it is still something the Problems screen names. The printed
+    /// table already says how often each pod restarted, so the counts come from
+    /// there and no extra request goes out for them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_the_restarts_of_ready_pods_without_fetching_them() {
+        let server = serve(
+            table(vec![
+                restarted("steady-0", "1/1", "Running", "12 (3m ago)"),
+                restarted("once-0", "2/2", "Running", "1"),
+                restarted("never-0", "1/1", "Running", "0"),
+                // On its way out: not a pod to call unwell for its history.
+                restarted("leaving-0", "1/1", "Terminating", "40"),
+            ]),
+            pod_list(vec![], None),
+            pod_list(vec![], None),
+        )
+        .await;
+
+        let out = overview(server.client.clone(), Duration::from_secs(5)).await.unwrap();
+
+        assert_eq!(out.ready_restarts, vec![12, 1]);
+        assert!(server.asked("metadata.name").is_empty());
+        assert_eq!(
+            serde_json::to_value(&out).unwrap()["readyRestarts"],
+            serde_json::json!([12, 1]),
+            "the name core's `PodOverview` reads"
+        );
+    }
+
+    /// A pod is reported once. A by-name fetch answers from every namespace, so a
+    /// ready pod sharing a crash-looper's name arrives in `unsettled` with its
+    /// restarts on it, and counting its row as well would make one pod two.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ready_pod_fetched_by_a_shared_name_is_not_reported_twice() {
+        let server = serve(
+            table(vec![
+                restarted("api-0", "0/1", "CrashLoopBackOff", "15 (1m ago)"),
+                restarted("api-0", "1/1", "Running", "12 (2h ago)"),
+            ]),
+            pod_list(vec![], None),
+            pod_list(
+                vec![
+                    pod("api-0", "checkout", "Running", Some("CrashLoopBackOff")),
+                    pod("api-0", "payments", "Running", None),
+                ],
+                None,
+            ),
+        )
+        .await;
+
+        let out = overview(server.client.clone(), Duration::from_secs(5)).await.unwrap();
+
+        assert_eq!(out.unsettled.len(), 2);
+        assert_eq!(out.ready_restarts, Vec::<i64>::new());
     }
 
     /// Every pod the PHASE condemns comes back with a body, so core can read

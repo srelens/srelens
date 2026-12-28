@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type PointerEvent } from "react";
 import { GripVertical } from "lucide-react";
 import { deleteContext, describeError, isTauri, listContexts, removeClusterNamespace, unprefixedName, type ClusterContext } from "@srelens/core";
-import { Button, ConfirmDialog, CustomizeMark, Field, FilterBar, Mark, Switch, TextInput, useListFilter } from "@srelens/ui-kit";
+import { Button, ConfirmDialog, CustomizeMark, EmptyState, Field, FilterBar, KV, LoadingState, Mark, PaneIntro, Switch, TextInput, useListFilter } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
 import { getAssistantSaveError, setClusterAssistant, useAssistant } from "../../lib/assistant";
 import { getContexts, getKubeconfigFiles, setContexts, useContexts, useContextsError, useContextsStatus } from "../../lib/clusters";
@@ -23,13 +23,13 @@ function ContextEditor({ context, onRemove }: { context: ClusterContext; onRemov
       <TextInput value={mark.imageSrc ?? ""} onValueChange={imageSrc => setMark(context.stableId, { ...mark, imageSrc })} />
     </Field></div>}
     <div className="pane-head border-t border-rule">Connection details</div>
-    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 p-3 text-[0.75rem]">
+    {/* Identifiers, so each stays whole on its line and scrolls (#1001). */}
+    <div className="p-3">
       {[["Context", context.name], ["Cluster", context.cluster], ["API server", context.server],
         ["Kubeconfig", context.sourceFile], ["Authentication", context.authKind],
-        ["Namespace", context.namespace || "default"]].map(([label, value]) => <div key={label} className="contents">
-        <dt className="text-muted">{label}</dt><dd className="overflow-x-auto whitespace-nowrap font-mono" title={value}>{value}</dd>
-      </div>)}
-    </dl>
+        ["Namespace", context.namespace || "default"]].map(([label, value]) =>
+        <KV key={label} k={label} v={value} mono wrap={false} />)}
+    </div>
     {/* #968: off-only. Global off wins, and this cluster's choice is kept for when it is back on. */}
     <div className="pane-head border-t border-rule">AI Assistant</div>
     <div className="p-3">
@@ -140,14 +140,12 @@ export function ClustersPane() {
     finally { setBusy(false); }
   }
   return <div className="context-management flex h-full min-h-0 flex-col">
-    <header className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-3 py-2">
-      <div><h2 className="text-[0.8125rem] font-semibold">Contexts</h2><p className="text-[0.75rem] text-muted">Names, appearance and order are shared with the classic design.</p></div>
-      <Button variant="secondary" onClick={() => openTab("/connections")}>Open Connections</Button>
-    </header>
+    <PaneIntro title="Contexts" description="Names, appearance and order are shared with the classic design."
+      actions={<Button variant="secondary" onClick={() => openTab("/connections")}>Open Connections</Button>} />
     {error && <FailureAlert tone="sev" className="m-3" title="Could not remove the context" error={error} domain="local" />}
     {status === "failed" && <FailureAlert tone="sev" className="m-3" title="Could not list contexts" error={listingError} domain="local" onRetry={() => void reload()} />}
-    {status === "loading" ? <p role="status" className="p-3 text-muted">Loading contexts…</p> : contexts.length === 0 ?
-      status !== "failed" && <p className="p-3 text-[0.75rem] text-muted">No contexts configured. Add a kubeconfig or cluster in Connections.</p> :
+    {status === "loading" ? <LoadingState label="Loading contexts" /> : contexts.length === 0 ?
+      status !== "failed" && <EmptyState title="No contexts configured" hint="Add a kubeconfig or cluster in Connections." /> :
       <div className="context-management-layout min-h-0 flex-1">
         <section aria-label="Context order" className="flex min-h-0 min-w-0 flex-col border-r border-rule">
           <FilterBar {...filter} label="Filter contexts" placeholder="Filter contexts…" />
@@ -183,7 +181,7 @@ export function ClustersPane() {
               </button>
             </li>;
           })}</ul>
-          {visible.length === 0 && <p className="p-3 text-[0.75rem] text-muted">No matching contexts.</p>}
+          {visible.length === 0 && <EmptyState compact title="No matching contexts" />}
         </section>
         {current && <ContextEditor key={current.stableId} context={current} onRemove={() => { setError(""); setPending(current); }} />}
       </div>}

@@ -871,3 +871,821 @@ async fn journey_mux_close_cancels_active_assistant_turn() {
     assert_eq!(app.active_context, "cluster-left");
     assert!(!app.assistant_state.is_busy);
 }
+
+/// Opens `command` in the left pane, then presses Ctrl+b while its fetch is
+/// still in flight, so the left pane is parked with a loading view.
+/// Open `:mux` on `cluster-right` and move focus back to `cluster-left`.
+async fn split_with_the_left_focused(app: &mut srectl::app::App) {
+    app.contexts = vec![
+        ctx("cluster-left", "c-left", "default"),
+        ctx("cluster-right", "c-right", "default"),
+    ];
+    press(app, ch(':')).await;
+    type_str(app, "mux").await;
+    press(app, key(KeyCode::Enter)).await;
+    press(app, key(KeyCode::Enter)).await;
+    press(app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-left");
+}
+
+async fn park_a_loading_view_on_the_left(app: &mut srectl::app::App, command: &str) {
+    split_with_the_left_focused(app).await;
+
+    press(app, ch(':')).await;
+    type_str(app, command).await;
+    press(app, key(KeyCode::Enter)).await;
+
+    press(app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-right");
+}
+
+fn parked_view(app: &srectl::app::App) -> &ActiveView {
+    &app.mux_state
+        .as_ref()
+        .and_then(|mux| mux.inactive_pane.as_ref())
+        .expect("the left pane should be parked")
+        .active_view
+}
+
+/// D5: a Topology fetch that finishes after Ctrl+b parked its pane lands in
+/// that pane, so switching back shows the result, not a spinner (#1079).
+#[tokio::test]
+async fn journey_mux_late_topology_result_reaches_the_parked_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    park_a_loading_view_on_the_left(&mut app, "topology").await;
+    assert!(matches!(parked_view(&app), ActiveView::Topology(t) if t.is_loading));
+
+    app.handle_topology_result("cluster-left", vec![], Err("topology refused".to_string()));
+
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-left");
+    let ActiveView::Topology(topo) = &app.active_view else {
+        panic!("the left pane should still show Topology");
+    };
+    assert!(
+        !topo.is_loading,
+        "the late result must end the loading state"
+    );
+    assert_eq!(topo.error.as_deref(), Some("topology refused"));
+}
+
+/// D5: the same for GPU info (#1079).
+#[tokio::test]
+async fn journey_mux_late_gpu_info_result_reaches_the_parked_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    park_a_loading_view_on_the_left(&mut app, "gpuinfo").await;
+    assert!(matches!(parked_view(&app), ActiveView::GpuInfo(g) if g.is_loading));
+
+    app.handle_gpu_info_result("cluster-left", Err("gpu refused".to_string()));
+
+    press(&mut app, ctrl('b')).await;
+    let ActiveView::GpuInfo(gpu) = &app.active_view else {
+        panic!("the left pane should still show GPU info");
+    };
+    assert!(
+        !gpu.is_loading,
+        "the late result must end the loading state"
+    );
+    assert_eq!(gpu.error.as_deref(), Some("gpu refused"));
+}
+
+/// D5: the same for BGP (#1079).
+#[tokio::test]
+async fn journey_mux_late_bgp_result_reaches_the_parked_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    park_a_loading_view_on_the_left(&mut app, "bgp").await;
+    assert!(matches!(parked_view(&app), ActiveView::Bgp(b) if b.is_loading));
+
+    app.handle_bgp_result("cluster-left", Err("bgp refused".to_string()));
+
+    press(&mut app, ctrl('b')).await;
+    let ActiveView::Bgp(bgp) = &app.active_view else {
+        panic!("the left pane should still show BGP");
+    };
+    assert!(
+        !bgp.is_loading,
+        "the late result must end the loading state"
+    );
+    assert_eq!(bgp.error.as_deref(), Some("bgp refused"));
+}
+
+/// D5: a Node Inspector fetch that finishes after Ctrl+b parked its pane
+/// lands in that pane, so switching back shows the result (#1083).
+#[tokio::test]
+async fn journey_mux_late_node_inspector_result_reaches_the_parked_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    split_with_the_left_focused(&mut app).await;
+    app.open_node_inspector("node-1".to_string());
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-right");
+    assert!(matches!(parked_view(&app), ActiveView::NodeInspector(n) if n.is_loading));
+
+    app.handle_node_inspector_result_for("cluster-left", "node-1", Err("inspect refused".into()));
+
+    press(&mut app, ctrl('b')).await;
+    let ActiveView::NodeInspector(inspector) = &app.active_view else {
+        panic!("the left pane should still show the Node Inspector");
+    };
+    assert!(
+        !inspector.is_loading,
+        "the late result must end the loading state"
+    );
+    assert_eq!(inspector.error.as_deref(), Some("inspect refused"));
+}
+
+/// D5: a Resource Tree fetch that finishes after Ctrl+b parked its pane
+/// lands in that pane, so switching back shows the result (#1083).
+#[tokio::test]
+async fn journey_mux_late_lineage_result_reaches_the_parked_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    split_with_the_left_focused(&mut app).await;
+    app.open_resource_tree(
+        "Deployment".to_string(),
+        "web".to_string(),
+        Some("default".to_string()),
+        None,
+    );
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-right");
+    assert!(matches!(parked_view(&app), ActiveView::Tree(t) if t.is_loading));
+
+    app.handle_lineage_result_for(
+        "cluster-left",
+        "Deployment",
+        "web",
+        Err("tree refused".into()),
+    );
+
+    press(&mut app, ctrl('b')).await;
+    let ActiveView::Tree(tree) = &app.active_view else {
+        panic!("the left pane should still show the Resource Tree");
+    };
+    assert!(
+        !tree.is_loading,
+        "the late result must end the loading state"
+    );
+    assert_eq!(tree.error.as_deref(), Some("tree refused"));
+}
+
+/// D5: an API key one pane saved survives the other pane opening and leaving
+/// Settings. Each pane saves its whole copy of the settings to the one file,
+/// so the other pane's older copy used to erase the key (#1079).
+#[tokio::test]
+async fn journey_mux_a_key_saved_in_one_pane_survives_the_other_panes_settings() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    app.contexts = vec![
+        ctx("cluster-left", "c-left", "default"),
+        ctx("cluster-right", "c-right", "default"),
+    ];
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "mux").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert_eq!(app.active_context, "cluster-right");
+
+    // The right pane picks its own agent and saves a key, as Settings does.
+    app.ai_settings.agent = srelens_agent::adapter::AgentKind::Cursor;
+    app.ai_settings
+        .api_keys
+        .insert("openai".to_string(), "sk-right-pane".to_string());
+    app.ai_settings.save().expect("the right pane saves");
+
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-left");
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "settings").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(matches!(app.active_view, ActiveView::Settings(_)));
+    press(&mut app, key(KeyCode::Esc)).await;
+
+    let saved = srectl::ai_config::AiSettings::load();
+    assert_eq!(
+        saved.api_keys.get("openai").map(String::as_str),
+        Some("sk-right-pane"),
+        "leaving Settings in the left pane must not erase the right pane's key"
+    );
+    assert_eq!(
+        app.ai_settings.agent,
+        srelens_agent::adapter::AgentKind::Srelens,
+        "the left pane keeps its own agent"
+    );
+}
+
+/// D4: a Settings view left under another view keeps its stale copy, so
+/// coming back to it with Esc and leaving again saved the old keys (#1079).
+#[tokio::test]
+async fn journey_mux_a_key_saved_in_one_pane_survives_a_settings_view_in_the_others_history() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    app.contexts = vec![
+        ctx("cluster-left", "c-left", "default"),
+        ctx("cluster-right", "c-right", "default"),
+    ];
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "mux").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-left");
+
+    // The left pane opens Settings, then moves on to Pods, so Settings
+    // waits in its navigation history.
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "settings").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(matches!(app.active_view, ActiveView::Settings(_)));
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "pods").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(matches!(
+        app.nav_stack.last(),
+        Some(ActiveView::Settings(_))
+    ));
+
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-right");
+    app.ai_settings
+        .api_keys
+        .insert("openai".to_string(), "sk-right-pane".to_string());
+    app.ai_settings.save().expect("the right pane saves");
+
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-left");
+    press(&mut app, key(KeyCode::Esc)).await;
+    assert!(
+        matches!(app.active_view, ActiveView::Settings(_)),
+        "Esc from Pods returns to the Settings view in the history"
+    );
+    press(&mut app, key(KeyCode::Esc)).await;
+
+    let saved = srectl::ai_config::AiSettings::load();
+    assert_eq!(
+        saved.api_keys.get("openai").map(String::as_str),
+        Some("sk-right-pane"),
+        "leaving the restored Settings view must not erase the right pane's key"
+    );
+}
+
+/// D5: opening a cluster in the right pane brings back the conversation it
+/// already had, as switching context does (#1079).
+#[tokio::test]
+async fn journey_mux_right_pane_restores_the_clusters_conversation() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-a", "default").await;
+    app.contexts = vec![
+        ctx("cluster-a", "c-a", "default"),
+        ctx("cluster-b", "c-b", "default"),
+    ];
+    let mut earlier = srectl::views::assistant_view::AssistantViewState::for_context("cluster-b");
+    earlier.add_assistant_message("checkout is slow because of the cart service".to_string());
+    earlier.input = "and the cart?".to_string();
+    app.assistant_states
+        .insert("cluster-b".to_string(), earlier);
+
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "mux").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert_eq!(app.active_context, "cluster-b");
+
+    assert_eq!(
+        app.assistant_state.input, "and the cart?",
+        "the draft is kept"
+    );
+    assert!(
+        app.assistant_state
+            .messages
+            .iter()
+            .any(|m| m.content.contains("cart service")),
+        "the history is kept"
+    );
+    assert!(
+        !app.assistant_states.contains_key("cluster-b"),
+        "the conversation moves into the pane, so a late reply finds it there"
+    );
+}
+
+/// D5: closing a pane keeps its cluster's conversation for the next visit.
+/// `:mux` takes it out of `assistant_states`, so closing the pane has to put
+/// it back (#1079).
+#[tokio::test]
+async fn journey_mux_closing_a_pane_keeps_its_clusters_conversation() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-a", "default").await;
+    app.contexts = vec![
+        ctx("cluster-a", "c-a", "default"),
+        ctx("cluster-b", "c-b", "default"),
+    ];
+    let mut earlier = srectl::views::assistant_view::AssistantViewState::for_context("cluster-b");
+    earlier.add_assistant_message("checkout is slow because of the cart service".to_string());
+    earlier.input = "and the cart?".to_string();
+    app.assistant_states
+        .insert("cluster-b".to_string(), earlier);
+
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "mux").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert_eq!(app.active_context, "cluster-b");
+
+    press(&mut app, shift(KeyCode::Char('D'))).await;
+    press(&mut app, ch('y')).await;
+    assert!(app.mux_state.is_none(), "the split is closed");
+    assert_eq!(app.active_context, "cluster-a");
+
+    let kept = app
+        .assistant_states
+        .get("cluster-b")
+        .expect("closing cluster-b's pane must keep its conversation");
+    assert_eq!(kept.input, "and the cart?", "the draft is kept");
+    assert!(
+        kept.messages
+            .iter()
+            .any(|m| m.content.contains("cart service")),
+        "the history is kept"
+    );
+}
+
+fn widget_crd() -> srectl::commands::CrdMeta {
+    srectl::commands::CrdMeta {
+        crd_name: "widgets.example.com".to_string(),
+        group: "example.com".to_string(),
+        version: "v1".to_string(),
+        kind: "Widget".to_string(),
+        plural: "widgets".to_string(),
+        singular: "widget".to_string(),
+        namespaced: true,
+        short_names: vec![],
+        printer_columns: vec![],
+        created_at: None,
+    }
+}
+
+/// D3: a custom-resource list that comes back after `:mux` parked the pane
+/// that asked for it goes to that pane, not to the focused pane showing the
+/// same kind on another cluster (#1079).
+#[tokio::test]
+async fn journey_mux_late_custom_resource_list_reaches_the_pane_that_asked() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    app.contexts = vec![
+        ctx("cluster-left", "c-left", "default"),
+        ctx("cluster-right", "c-right", "default"),
+    ];
+    app.crds = vec![widget_crd()];
+    app.switch_view_to_crd(widget_crd()).await;
+
+    // The right pane opens on the same kind while the left list is in flight.
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "mux").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert_eq!(app.active_context, "cluster-right");
+
+    let rows = serde_json::json!([{ "name": "w-left", "namespace": "default" }]).to_string();
+    app.handle_crd_instances_update_for("cluster-left", "default", "widgets.example.com", &rows);
+
+    let ActiveView::Table(right) = &app.active_view else {
+        panic!("the right pane should show the Widget table");
+    };
+    assert!(
+        right.raw_items.is_empty(),
+        "the left cluster's rows must not land in the right pane"
+    );
+    assert!(
+        !app.resource_cache
+            .keys()
+            .any(|(c, _, _)| c == "cluster-right"),
+        "nor in the right cluster's cache"
+    );
+    let ActiveView::Table(left) = parked_view(&app) else {
+        panic!("the left pane should still show the Widget table");
+    };
+    assert_eq!(left.raw_items.len(), 1, "the left pane gets its rows");
+    assert!(!left.is_loading);
+}
+
+/// A custom-resource list that fails after `:mux` parked its pane leaves the
+/// error on that pane's table, so going back shows the failure, not an
+/// ordinary table that looks like the cluster's answer (#1081).
+#[tokio::test]
+async fn journey_mux_failed_custom_resource_list_stays_on_the_parked_table() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    app.contexts = vec![
+        ctx("cluster-left", "c-left", "default"),
+        ctx("cluster-right", "c-right", "default"),
+    ];
+    app.crds = vec![widget_crd()];
+    app.switch_view_to_crd(widget_crd()).await;
+    let rows = serde_json::json!([{ "name": "w-left", "namespace": "default" }]).to_string();
+    app.handle_crd_instances_update_for("cluster-left", "default", "widgets.example.com", &rows);
+
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "mux").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert_eq!(app.active_context, "cluster-right");
+
+    app.handle_crd_instances_failed_for(
+        "cluster-left",
+        "default",
+        "widgets.example.com",
+        "connection refused",
+    );
+
+    let ActiveView::Table(right) = &app.active_view else {
+        panic!("the right pane should show the Widget table");
+    };
+    assert_eq!(
+        right.error, None,
+        "the left cluster's failure is not the right pane's"
+    );
+
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-left");
+    let ActiveView::Table(left) = &app.active_view else {
+        panic!("the left pane should still show the Widget table");
+    };
+    assert_eq!(
+        left.error.as_deref(),
+        Some("connection refused"),
+        "the left table must say its list failed"
+    );
+    assert!(
+        left.raw_items.is_empty(),
+        "rows from before the failure are not shown as current"
+    );
+    assert!(!left.is_loading);
+}
+
+fn parked_chat(app: &srectl::app::App) -> &srectl::views::assistant_view::AssistantViewState {
+    &app.mux_state
+        .as_ref()
+        .and_then(|mux| mux.inactive_pane.as_ref())
+        .expect("the left pane should be parked")
+        .assistant_state
+}
+
+/// An agent in the parked pane can still ask for approval. Ctrl+C on its
+/// prompt declines it and must stop the parked pane's turn, as it stops the
+/// focused pane's (#1087).
+#[tokio::test]
+async fn journey_mux_ctrl_c_on_a_prompt_stops_the_parked_panes_turn() {
+    use srectl::consent::PendingConsent;
+    use srelens_mcp::policy::{ConsentKind, ConsentRequest, Decision};
+
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    split_with_the_left_focused(&mut app).await;
+    app.assistant_state.is_busy = true;
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-right");
+
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.consents.push(PendingConsent {
+        request: ConsentRequest {
+            tool: "k8s.deletePod".into(),
+            args: serde_json::json!({ "name": "api-0", "namespace": "prod" }),
+            kind: ConsentKind::Destructive,
+            impact: srelens_capability::Impact::High,
+            confirm_text: Some("Delete pod prod/api-0?".into()),
+            caller: None,
+        },
+        agent: "claude".into(),
+        context: "cluster-left".into(),
+        reply,
+    });
+    press(&mut app, ctrl('c')).await;
+
+    assert_eq!(
+        answer.try_recv(),
+        Ok(Decision::Denied("declined in srectl".into()))
+    );
+    assert!(
+        !parked_chat(&app).is_busy,
+        "the parked pane's turn must stop"
+    );
+    assert!(app.is_running, "Ctrl+C on a prompt does not quit");
+}
+
+/// Dragging a selection past the edge of the left pane's chat scrolls it.
+/// Ctrl+b before the button comes up must end that drag: the release goes to
+/// the other pane, so the parked chat would keep scrolling out of sight and
+/// still be selecting on the way back (#1087).
+#[tokio::test]
+async fn journey_mux_a_chat_drag_ends_when_its_pane_loses_focus() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use srectl::views::assistant_view::ChatMessage;
+
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    split_with_the_left_focused(&mut app).await;
+    app.active_view = ActiveView::Assistant;
+    for i in 0..40 {
+        app.assistant_state.messages.push(ChatMessage {
+            role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+            content: format!("Message line {i:03}: incident response diagnostics for pod-{i}"),
+            timestamp: "12:00:00".to_string(),
+            tool_calls: Vec::new(),
+            token_usage: None,
+        });
+    }
+    app.assistant_state.is_busy = true;
+    render_app(&mut app, 140, 40);
+    let vp = app.assistant_state.last_viewport_rect.get();
+    app.handle_mouse(click(vp.x + 5, vp.y + vp.height - 2))
+        .await;
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), vp.x + 5, 0))
+        .await;
+    assert!(
+        app.assistant_state.drag_scroll.is_some(),
+        "dragging past the top scrolls the chat"
+    );
+
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-right");
+    let scroll = parked_chat(&app).effective_scroll();
+    let spinner = parked_chat(&app).spinner_frame;
+    for _ in 0..7 {
+        app.handle_tick();
+    }
+    let parked = parked_chat(&app);
+    assert_eq!(
+        parked.effective_scroll(),
+        scroll,
+        "the parked chat must stay where it was"
+    );
+    assert!(!parked.is_selecting);
+    assert_eq!(parked.drag_scroll, None);
+    assert_ne!(
+        parked.spinner_frame, spinner,
+        "the parked turn's spinner keeps moving"
+    );
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), vp.x + 5, 0))
+        .await;
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-left");
+    assert!(
+        !app.assistant_state.is_selecting,
+        "back on the left, the chat is not still selecting"
+    );
+}
+
+fn helm_release(name: &str, revision: i64) -> srelens_kube::helm::HelmReleaseSummary {
+    srelens_kube::helm::HelmReleaseSummary {
+        name: name.into(),
+        namespace: "default".into(),
+        revision,
+        status: "deployed".into(),
+        chart: name.into(),
+        chart_version: "1.0.0".into(),
+        app_version: "1.0".into(),
+        updated: "2026-11-16".into(),
+    }
+}
+
+/// A Helm list that comes back for the parked pane's cluster is that pane's.
+/// It starts no fetch for the focused pane, which is on Helm too and already
+/// has its list (#1097).
+#[tokio::test]
+async fn journey_mux_late_helm_releases_reach_the_parked_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    park_a_loading_view_on_the_left(&mut app, "helm").await;
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "helm").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    app.handle_helm_releases_result("cluster-right", "default", Ok(vec![helm_release("api", 3)]));
+    assert!(!app.helm_refreshing);
+
+    app.handle_helm_releases_result("cluster-left", "default", Ok(vec![helm_release("web", 2)]));
+
+    let ActiveView::Helm(left) = parked_view(&app) else {
+        panic!("the left pane should still show Helm");
+    };
+    assert_eq!(
+        left.releases
+            .iter()
+            .map(|r| (r.name.as_str(), r.revision))
+            .collect::<Vec<_>>(),
+        [("web", 2)],
+        "the left list must take its own cluster's answer"
+    );
+    let ActiveView::Helm(right) = &app.active_view else {
+        panic!("the right pane should still show Helm");
+    };
+    assert_eq!(right.releases.len(), 1);
+    assert_eq!(right.releases[0].name, "api");
+    assert!(
+        !app.helm_refreshing,
+        "the left pane's answer must not start a fetch for the right pane"
+    );
+}
+
+/// Waits for the next Helm list answer for `context`, up to `secs`.
+async fn next_helm_answer(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<srectl::event::AppEvent>,
+    context: &str,
+    secs: u64,
+) -> Option<(
+    String,
+    Result<Vec<srelens_kube::helm::HelmReleaseSummary>, String>,
+)> {
+    tokio::time::timeout(std::time::Duration::from_secs(secs), async {
+        loop {
+            if let Some(srectl::event::AppEvent::HelmReleasesResult {
+                context: from,
+                namespace,
+                result,
+            }) = rx.recv().await
+            {
+                if from == context {
+                    break (namespace, result);
+                }
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+/// One Helm fetch at a time is per pane. The left pane's list is still out
+/// when Ctrl+b moves to the right, and the right pane's `:helm` asks at once
+/// all the same (#1097).
+#[tokio::test]
+async fn journey_mux_a_helm_fetch_moves_with_its_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, mut rx) = common::app_with("cluster-left", "default").await;
+    park_a_loading_view_on_the_left(&mut app, "helm").await;
+
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "helm").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+
+    assert!(
+        next_helm_answer(&mut rx, "cluster-right", 10)
+            .await
+            .is_some(),
+        "the right pane must ask its own cluster at once"
+    );
+}
+
+/// The right pane is refreshing its Helm list when the parked left pane's
+/// answer lands. That answer frees only the left pane's guard: the right
+/// pane is still refreshing, so a rollback there still waits (#1097).
+#[tokio::test]
+async fn journey_mux_a_parked_helm_answer_leaves_the_focused_guard() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, _rx) = common::app_with("cluster-left", "default").await;
+    park_a_loading_view_on_the_left(&mut app, "helm").await;
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "helm").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    app.handle_helm_releases_result("cluster-right", "default", Ok(vec![helm_release("api", 3)]));
+    press(&mut app, ch('R')).await;
+    assert!(app.helm_refreshing, "the right pane is refreshing");
+
+    app.handle_helm_releases_result("cluster-left", "default", Ok(vec![helm_release("web", 2)]));
+
+    assert!(
+        app.helm_refreshing,
+        "the left pane's answer must not end the right pane's refresh"
+    );
+    press(&mut app, ch('r')).await;
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|(msg, _, _)| msg.contains("before rollback")),
+        "a rollback must still wait for the refresh, got {:?}",
+        app.toast.as_ref().map(|(msg, _, _)| msg)
+    );
+}
+
+/// A parked Helm list asks again only once its last fetch has answered: a
+/// slow cluster gets one fetch at a time, not one every 35 ticks (#1097).
+#[tokio::test]
+async fn journey_mux_a_parked_helm_fetch_waits_for_its_answer() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, mut rx) = common::app_with("cluster-left", "default").await;
+    park_a_loading_view_on_the_left(&mut app, "helm").await;
+    let (namespace, result) = next_helm_answer(&mut rx, "cluster-left", 10)
+        .await
+        .expect("the left pane's own fetch answers");
+    app.handle_helm_releases_result("cluster-left", &namespace, result);
+
+    // Ticks 1 and 36 are both due; nothing answers in between.
+    for _ in 0..36 {
+        app.handle_tick();
+    }
+
+    assert!(next_helm_answer(&mut rx, "cluster-left", 10)
+        .await
+        .is_some());
+    assert!(
+        next_helm_answer(&mut rx, "cluster-left", 2).await.is_none(),
+        "the parked pane must not ask again before its fetch answers"
+    );
+}
+
+/// A Helm release that comes back for the parked pane's cluster is that
+/// pane's, and its previous revision is asked of the same cluster (#1097).
+#[tokio::test]
+async fn journey_mux_late_helm_release_reaches_the_parked_pane() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, mut rx) = common::app_with("cluster-left", "default").await;
+    split_with_the_left_focused(&mut app).await;
+    app.open_helm_detail(
+        "web".into(),
+        "default".into(),
+        srectl::views::HelmDetailTab::Overview,
+    );
+    press(&mut app, ctrl('b')).await;
+    assert_eq!(app.active_context, "cluster-right");
+    common::drain(&mut rx);
+
+    let release = helm_release("web", 2);
+    app.handle_helm_detail_result(
+        "cluster-left",
+        "default",
+        "web",
+        None,
+        Ok(srelens_kube::helm::HelmReleaseDetail {
+            name: release.name,
+            namespace: release.namespace,
+            revision: release.revision,
+            status: release.status,
+            chart: release.chart,
+            chart_version: release.chart_version,
+            app_version: release.app_version,
+            updated: release.updated,
+            values_yaml: String::new(),
+            chart_values_yaml: String::new(),
+            computed_values_yaml: String::new(),
+            manifest: String::new(),
+            notes: String::new(),
+            history: vec![],
+        }),
+    );
+
+    let ActiveView::HelmDetail(left) = parked_view(&app) else {
+        panic!("the left pane should still show the release");
+    };
+    assert_eq!(
+        left.detail.as_ref().map(|d| d.revision),
+        Some(2),
+        "the left release must take its own cluster's answer"
+    );
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(srectl::event::AppEvent::HelmDetailResult {
+                context,
+                revision: Some(1),
+                ..
+            }) = rx.recv().await
+            {
+                break context;
+            }
+        }
+    })
+    .await
+    .expect("revision 1 was never asked for");
+    assert_eq!(
+        asked, "cluster-left",
+        "revision 1 comes from the same cluster"
+    );
+}
+
+/// A Helm fetch still out when `:ctx` leaves its cluster must not block the
+/// next cluster's `:helm`. Its answer names a cluster no pane shows and frees
+/// nothing (one fetch at a time is per pane), so the switch frees the guard
+/// (#1097).
+#[tokio::test]
+async fn journey_a_helm_fetch_for_a_cluster_left_behind_does_not_block_the_next() {
+    let _settings = common::env::isolate_settings();
+    let (mut app, mut rx) = common::app_with("cluster-left", "default").await;
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "helm").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(app.helm_refreshing);
+
+    app.switch_context_forced("cluster-right".into()).await;
+    press(&mut app, ch(':')).await;
+    type_str(&mut app, "helm").await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    app.handle_helm_releases_result("cluster-left", "default", Ok(vec![]));
+
+    assert!(
+        next_helm_answer(&mut rx, "cluster-right", 10)
+            .await
+            .is_some(),
+        "the new cluster's Helm list must be asked for"
+    );
+}

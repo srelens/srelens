@@ -67,12 +67,15 @@ function start() {
   let updates: InventoryUpdates | undefined = isTauri() ? undefined : { mode: "none" };
   let latest: Omit<Snapshot, "updates"> = loading;
   const show = () => publish({ ...latest, ...(latest.status === "loading" || !updates ? {} : { updates }) });
-  async function refresh(force = false) {
-    if (pending) {
-      // A lifecycle change must not be lost behind an older in-flight read.
-      if (force) { queued = true; generation++; }
-      return;
-    }
+  let current = Promise.resolve();
+  /** Settles once the list is as fresh as was asked for: after the queued read, if one is. */
+  function refresh(force = false): Promise<void> {
+    if (!pending) current = read();
+    // A lifecycle change must not be lost behind an older in-flight read.
+    else if (force) { queued = true; generation++; }
+    return current;
+  }
+  async function read() {
     pending = true;
     const mine = generation;
     try {
@@ -87,7 +90,7 @@ function start() {
       pending = false;
       if (active && queued) {
         queued = false;
-        void refresh();
+        await refresh();
       }
     }
   }
@@ -140,7 +143,8 @@ function subscribe(listener: () => void) {
   };
 }
 const getSnapshot = () => snapshot;
-const reload = () => { void feed?.refresh(true); };
+/** Reads the list again, and settles once that read has. */
+const reload = async () => { await feed?.refresh(true); };
 export function useExtensions() {
   return { ...useSyncExternalStore(subscribe, getSnapshot, getSnapshot), reload };
 }

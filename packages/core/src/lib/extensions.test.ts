@@ -241,12 +241,13 @@ it("sends native package bytes for review and preserves existing base64 installs
   } finally {
     vi.mocked(isTauri).mockReturnValue(true);
   }
-  await configureExtensions({ action: "installPackage", package: "H4sIAP8=", grants: ["k8s.listCustomResource"], reviewedRevision: 2 });
+  await configureExtensions({ action: "installPackage", package: "H4sIAP8=", grants: ["k8s.listCustomResource"], reviewedRevision: 2, downgradeFrom: "1.1.0" });
   expect(invokeCapability).toHaveBeenLastCalledWith("extensions.configure", {
     action: "installPackage",
     package: "H4sIAP8=",
     grants: ["k8s.listCustomResource"],
     reviewedRevision: 2,
+    downgradeFrom: "1.1.0",
   });
   await configureExtensions({ action: "installCatalogPackage", id: "org.srelens.flux", sha256: "a", packageSha256: "b", grants: [] });
   expect(invokeCapability).toHaveBeenLastCalledWith("extensions.configure", {
