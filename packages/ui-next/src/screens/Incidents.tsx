@@ -32,6 +32,7 @@ import { getKubeconfigFiles, useActiveContext } from "../lib/clusters";
 import { ContextLabel } from "../lib/contextLabel";
 import { detailRoute } from "../lib/detailRoute";
 import { FailureAlert, FailureState } from "../lib/errorCopy";
+import { isContextPaused } from "../lib/pausedContext";
 import { describe } from "../lib/routes";
 import { openTab, useTabs } from "../lib/tabsStore";
 import { useFallbackNamespace, useNamespaces } from "../lib/workspace";
@@ -197,6 +198,9 @@ async function checkNamespaces(context: string, since: string, selection: readon
   const checks: PromiseSettledResult<ChangesReport>[] = [];
   // A few at a time: each check is a dozen lists and the failing pods' logs.
   await eachLimited([...selection.entries()], 3, async ([i, namespace]) => {
+    // A cluster disconnected meanwhile is not read again. Thrown, so a partial
+    // answer is never cached as a whole one.
+    if (isContextPaused(context)) throw new Error(`${context} was disconnected`);
     [checks[i]] = await Promise.allSettled([listChanges(context, { since, namespace })]);
   });
   const reports = checks.flatMap((check) => check.status === "fulfilled" ? [check.value] : []);

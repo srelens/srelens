@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SELECTS_NOTHING, describeError, type ClusterContext, type WorkloadChange } from "@srelens/core";
@@ -17,6 +17,7 @@ const context: ClusterContext = {
 const mocks = vi.hoisted(() => ({
   activeContext: vi.fn(),
   listChanges: vi.fn(),
+  isContextPaused: vi.fn(),
   openTab: vi.fn(),
   useTabs: vi.fn(),
   namespaces: vi.fn(),
@@ -31,6 +32,10 @@ vi.mock("../lib/clusters", async (original) => ({
 vi.mock("@srelens/core", async (original) => ({
   ...(await original<typeof import("@srelens/core")>()),
   listChanges: mocks.listChanges,
+}));
+vi.mock("../lib/pausedContext", async (original) => ({
+  ...(await original<typeof import("../lib/pausedContext")>()),
+  isContextPaused: mocks.isContextPaused,
 }));
 vi.mock("../lib/tabsStore", async (original) => ({
   ...(await original<typeof import("../lib/tabsStore")>()),
@@ -94,6 +99,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   clearResourceCache();
   mocks.activeContext.mockReturnValue(context);
+  mocks.isContextPaused.mockReturnValue(false);
   mocks.useTabs.mockReturnValue({ workspace: { pausedClusters: [] } });
   mocks.namespaces.mockReturnValue([]);
   mocks.namespaceOptions.mockReturnValue({ namespaces: ["payments"], items: [], complete: true, scope: "all", error: "" });
@@ -203,6 +209,22 @@ describe("Incidents", () => {
     expect(await screen.findByText("ns-11-app")).toBeTruthy();
     expect(screen.getAllByText(/^ns-\d+-app$/)).toHaveLength(12);
     expect(most).toBe(3);
+  });
+
+  it("starts no more checks once the cluster is disconnected", async () => {
+    mocks.namespaces.mockReturnValue(Array.from({ length: 12 }, (_, i) => `ns-${i}`));
+    const settle: (() => void)[] = [];
+    mocks.listChanges.mockImplementation(() => new Promise((done) => {
+      settle.push(() => done({ deployments: [], omitted: [], argo: { state: "none", error: null } }));
+    }));
+    render(<Incidents route="/incidents" />);
+    await waitFor(() => expect(settle).toHaveLength(3));
+    mocks.isContextPaused.mockReturnValue(true);
+    await act(async () => {
+      settle.forEach((done) => done());
+      await new Promise((done) => setTimeout(done, 5));
+    });
+    expect(mocks.listChanges).toHaveBeenCalledTimes(3);
   });
 
   it("keeps the namespaces it could check when another is refused, and says which was not", async () => {
