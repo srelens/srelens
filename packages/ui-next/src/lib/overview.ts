@@ -253,7 +253,7 @@ export function useOverviewPods(context: string): OverviewPods {
 
 export interface OverviewProblems {
   /**
-   * How many rows the Problems screen has for the whole cluster, or `null` while
+   * How many current problems the Problems screen has for the whole cluster, or `null` while
    * that is not known: a source has yet to answer, or one was refused and the
    * others found nothing. Never `0` for either.
    */
@@ -312,7 +312,9 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
       nodes: nodeRows.map((row) => row.node),
       events: warnings?.rows ?? [],
       now,
-    });
+      podsKnown: unsettled !== undefined && !truncated,
+      nodesKnown: nodesAnswered,
+    }).filter((row) => row.severity !== "past");
     const count = rows.length + (readyRestarts ?? []).filter((n) => n >= HIGH_RESTART_COUNT).length;
     return {
       count: count === 0 && (short || unchecked.length > 0) ? null : count,

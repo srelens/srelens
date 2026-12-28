@@ -16,12 +16,13 @@ export const RECENT_WARNING_MS = 60 * 60 * 1000;
 export const HIGH_RESTART_COUNT = 10;
 
 export type ProblemSource = "pod" | "node" | "event";
-export type ProblemSeverity = "critical" | "warning" | "unknown";
+/** `past` is a recent warning about something that is healthy, finished or gone
+ *  now: worth seeing, and not a current problem. */
+export type ProblemSeverity = "critical" | "warning" | "unknown" | "past";
 
 /** One actionable row on the cluster Problems screen. */
 export interface ProblemRow {
-  /** Stable within a cluster snapshot, including the source so an event and
-   *  the resource it describes remain two explicitly different facts. */
+  /** Stable within a cluster snapshot. */
   key: string;
   source: ProblemSource;
   severity: ProblemSeverity;
@@ -38,14 +39,17 @@ export interface ProblemRow {
   detail?: string;
   created?: string | null;
   age?: string;
-  /** Sum of repeated warning-event counts; absent for resource health rows. */
+  /** Sum of repeated warning-event counts; absent where nothing warned. */
   count?: number;
+  /** The recent warnings about a pod or node that has a row of its own. */
+  warning?: string;
 }
 
 const SEVERITY: Record<ProblemSeverity, number> = {
   critical: 0,
   warning: 1,
   unknown: 2,
+  past: 3,
 };
 
 function severity(health: HealthKind): ProblemSeverity {
@@ -78,6 +82,12 @@ interface ProblemInput {
   nodes: readonly NodeSummary[];
   events: readonly EventRow[];
   now?: number;
+  /**
+   * Whether a pod or node missing from the lists above is known to be fine or
+   * gone, rather than not read. Without that, a warning about it stays current.
+   */
+  podsKnown?: boolean;
+  nodesKnown?: boolean;
 }
 
 interface EventGroup {
@@ -148,9 +158,15 @@ const FAILED_WAITING_REASONS = new Set([
  * Health is never guessed from colour or copied predicates: pods and nodes use
  * the same core verdicts as their lists and detail headers. Warning events are
  * grouped by involved object, so a noisy object remains one row while its API
- * count is preserved.
+ * count is preserved — on the object's own row when it has one.
+ *
+ * An event says what happened, not how things are. A warning about a pod or
+ * node that is fine now is therefore listed below every current problem: after
+ * a cluster restart, dozens of those stood above the few pods that were broken.
  */
-export function deriveProblems({ pods, nodes, events, now = Date.now() }: ProblemInput): ProblemRow[] {
+export function deriveProblems({
+  pods, nodes, events, now = Date.now(), podsKnown = true, nodesKnown = true,
+}: ProblemInput): ProblemRow[] {
   const rows: ProblemRow[] = [];
   const warnings = recentWarnings(events, now);
   const failedScheduling = new Set(
@@ -161,9 +177,20 @@ export function deriveProblems({ pods, nodes, events, now = Date.now() }: Proble
     ),
   );
 
+  // The pods that are neither running and ready nor finished. A warning about one
+  // of these is current even where the pod's own state is ordinary progress.
+  const unsettled = new Set<string>();
+
   for (const pod of pods) {
     const verdict = podStatus(pod);
     const word = String(verdict.status);
+
+    const counts = readyCounts(pod.ready);
+    const ordinarilyRunning = pod.phase === "Running" && word === "Running";
+    const unready = ordinarilyRunning && counts !== null && counts.total > 0 && counts.ready < counts.total;
+    if (pod.phase !== "Succeeded" && word !== "Completed" && (!ordinarilyRunning || unready)) {
+      unsettled.add(podIdentity(pod.namespace, pod.name));
+    }
 
     // A finished pod is historical, even if it accumulated many restarts.
     // The other words are kubectl's ordinary progress/termination states, not
@@ -173,9 +200,6 @@ export function deriveProblems({ pods, nodes, events, now = Date.now() }: Proble
     const unschedulable = word === "Pending" && failedScheduling.has(podIdentity(pod.namespace, pod.name));
     if (word === "Pending" && !unschedulable) continue;
 
-    const counts = readyCounts(pod.ready);
-    const ordinarilyRunning = pod.phase === "Running" && word === "Running";
-    const unready = ordinarilyRunning && counts !== null && counts.total > 0 && counts.ready < counts.total;
     const highRestart = ordinarilyRunning && pod.restarts >= HIGH_RESTART_COUNT;
     const waitingReason = pod.waitingReason ?? "";
     const failedWaiting = FAILED_WAITING_REASONS.has(waitingReason);
@@ -183,7 +207,10 @@ export function deriveProblems({ pods, nodes, events, now = Date.now() }: Proble
     const unreadable = verdict.health === "neutral" && verdict.flagged;
     if (!unschedulable && !unready && !highRestart && !failedWaiting && !explicitlyBroken && !unreadable) continue;
 
-    const health: HealthKind = explicitlyBroken ? "danger" : unreadable ? "neutral" : "warning";
+    // A pod that cannot be placed or cannot start its container is down, as a
+    // crash-looping one is, and none of these clears by waiting.
+    const down = explicitlyBroken || failedWaiting || unschedulable;
+    const health: HealthKind = down ? "danger" : unreadable ? "neutral" : "warning";
     const reasons: string[] = [];
     if (explicitlyBroken || unreadable) reasons.push(word);
     if (failedWaiting) reasons.push(waitingReason);
@@ -232,7 +259,9 @@ export function deriveProblems({ pods, nodes, events, now = Date.now() }: Proble
 
   const grouped = new Map<string, EventGroup>();
   for (const { event, at, object, group } of warnings) {
-    const groupKey = [group ?? "", object.kind, event.namespace, object.name].join("\u0000");
+    // An event about a Node is recorded in some namespace; the Node has none.
+    const namespace = group === undefined && object.kind === "Node" ? "" : event.namespace;
+    const groupKey = [group ?? "", object.kind, namespace, object.name].join("\u0000");
     const held = grouped.get(groupKey);
     if (!held) {
       grouped.set(groupKey, {
@@ -242,7 +271,7 @@ export function deriveProblems({ pods, nodes, events, now = Date.now() }: Proble
         count: Math.max(1, event.count),
         kind: object.kind,
         ...(group ? { group } : {}),
-        namespace: event.namespace,
+        namespace,
         name: object.name,
       });
       continue;
@@ -255,17 +284,28 @@ export function deriveProblems({ pods, nodes, events, now = Date.now() }: Proble
     }
   }
 
+  const own = new Map(rows.map((row) => [row.key, row]));
   for (const event of grouped.values()) {
     const otherReasons = event.reasons.size - 1;
     const reason = otherReasons > 0
       ? `${event.latest.reason} + ${otherReasons} other ${otherReasons === 1 ? "warning" : "warnings"}`
       : event.latest.reason;
-    const health = eventVerdict(event.latest.type).health;
+    const source = event.group ? "event" : event.kind === "Pod" ? "pod" : event.kind === "Node" ? "node" : "event";
+    const ownRow = own.get(key({ ...event, source }));
+    if (ownRow) {
+      ownRow.warning = reason;
+      ownRow.count = event.count;
+      ownRow.detail = [ownRow.detail, event.latest.message].filter(Boolean).join(" · ");
+      continue;
+    }
+    const past =
+      (source === "pod" && podsKnown && !unsettled.has(podIdentity(event.namespace, event.name))) ||
+      (source === "node" && nodesKnown);
     const row: ProblemRow = {
       key: "",
       source: "event",
-      severity: severity(health),
-      health,
+      severity: past ? "past" : "warning",
+      health: past ? "neutral" : "warning",
       kind: event.kind,
       ...(event.group ? { group: event.group } : {}),
       namespace: event.namespace,

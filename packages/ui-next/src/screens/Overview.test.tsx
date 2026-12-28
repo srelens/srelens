@@ -299,9 +299,10 @@ describe("Overview — the problem count", () => {
     open();
 
     // The crash-looping pod, the cordoned node, and the one warning from the last
-    // hour. Core grades a Warning event as danger, so only the node is not critical.
+    // hour. That warning says nothing about how the Deployment is now, so only the
+    // pod is critical.
     await waitFor(() => expect(value("Problems")).toBe("3"));
-    expect(caption("Problems")).toBe("2 critical");
+    expect(caption("Problems")).toBe("1 critical");
     expect(tone("Problems")).toBe("sev");
     expect(core.listEvents).toHaveBeenCalledWith("prod-eu", null);
   });
@@ -322,8 +323,17 @@ describe("Overview — the problem count", () => {
     open();
 
     const listed = deriveProblems({ pods, nodes: NODES, events: events as unknown as EventRow[] });
-    expect(listed.map((row) => row.name).sort()).toEqual(["restarty", "stuck", "stuck", "unready", "worker-1"]);
+    expect(listed.map((row) => row.name).sort()).toEqual(["restarty", "stuck", "unready", "worker-1"]);
     await waitFor(() => expect(value("Problems")).toBe(String(listed.length)));
+  });
+
+  it("does not count a warning about a pod that is fine now", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")]) });
+    core.listEvents.mockResolvedValue({ events: [aWarning("Pod/api-1", "Unhealthy")] });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("0"));
+    expect(caption("Problems")).toBe("none detected");
   });
 
   it("says none are critical when they are all warnings", async () => {
@@ -380,7 +390,7 @@ describe("Overview — the problem count", () => {
     open();
 
     await waitFor(() => expect(value("Problems")).toBe("1+"));
-    expect(caption("Problems")).toBe("1 critical · not everything checked");
+    expect(caption("Problems")).toBe("none critical · not everything checked");
   });
 
   it("drops a warning once it is an hour old, without being reopened", async () => {

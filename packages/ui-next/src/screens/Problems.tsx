@@ -50,6 +50,13 @@ const SEGMENTS: TabItem[] = [
   { id: "event", label: "Warnings" },
 ];
 
+const SEVERITY_LABEL: Record<ProblemRow["severity"], string> = {
+  critical: "Critical",
+  warning: "Warning",
+  unknown: "Unknown state",
+  past: "Earlier warnings, healthy or gone now",
+};
+
 /** `/problems` — live triage for one cluster. */
 export function Problems({ route }: { route: string }) {
   const context = useActiveContext();
@@ -78,6 +85,9 @@ function ClusterProblems({ title, context }: { title: string; context: ClusterCo
   const now = useNow();
   const emptyScope = selectsNothing(selection);
 
+  const podsKnown = readWhole(pods);
+  const nodesKnown = readWhole(nodes);
+
   const rows = useMemo(() => deriveProblems({
     // The descriptors guarantee these shapes; each cast is at the same seam
     // Workloads uses before applying its per-kind verdict.
@@ -88,12 +98,17 @@ function ClusterProblems({ title, context }: { title: string; context: ClusterCo
     nodes: emptyScope ? [] : nodes.rows as NodeSummary[],
     events: events.rows.filter((row) => rowInSelection(row.namespace, selection)),
     now,
-  }), [pods.rows, nodes.rows, events.rows, selection, emptyScope, now]);
+    podsKnown,
+    nodesKnown,
+  }), [pods.rows, nodes.rows, events.rows, selection, emptyScope, now, podsKnown, nodesKnown]);
+  const currentRows = rows.filter((row) => row.severity !== "past").length;
 
   const [segment, setSegment] = useState(ALL);
   const [filter, setFilter] = useState("");
   const segmented = useMemo(
-    () => segment === ALL ? rows : rows.filter((row) => row.source === segment),
+    () => segment === ALL ? rows : rows.filter((row) =>
+      // A broken pod's warnings are on its own row, which is a warning too.
+      row.source === segment || (segment === "event" && row.warning !== undefined)),
     [rows, segment],
   );
   const columns = useMemo(() => problemColumns(name), [name]);
@@ -112,9 +127,9 @@ function ClusterProblems({ title, context }: { title: string; context: ClusterCo
   const countLabel = emptyScope
     ? "No namespaces in scope"
     : current
-      ? plural(rows.length, "current problem")
+      ? plural(currentRows, "current problem")
       : rows.length > 0
-        ? plural(rows.length, "last-known problem")
+        ? plural(currentRows, "last-known problem")
         : pending > 0
           ? `Checking ${plural(pending, "source")}`
           : "Problem status unavailable";
@@ -184,7 +199,7 @@ function ClusterProblems({ title, context }: { title: string; context: ClusterCo
             onRowActivate={(row) => openProblem(row, name)}
             rowGroup={(row) => ({
               key: row.severity,
-              label: row.severity === "critical" ? "Critical" : row.severity === "warning" ? "Warning" : "Unknown state",
+              label: SEVERITY_LABEL[row.severity],
             })}
             emptyText="No matching problems"
             emptyHint="Change the source, namespace, or text filter."
@@ -213,6 +228,11 @@ function ProblemFailure<Row>({ noun, list }: { noun: string; list: ResourceList<
       </div>
     </Alert>
   );
+}
+
+/** Whether a row missing from this list means the object is not there. */
+function readWhole<Row>(list: ResourceList<Row>): boolean {
+  return !list.error && !list.stale && list.namespaceFailures.length === 0 && (list.fresh || list.rows.length > 0);
 }
 
 function capital(text: string): string {
@@ -255,7 +275,7 @@ function problemColumns(context: string): Column<ProblemRow>[] {
       // A reader searches "cordoned" even though kubectl's exact status word
       // is SchedulingDisabled. Keep the status exact on screen and the common
       // operational word discoverable in search.
-      getValue: (row) => `${row.reason}${row.reason.includes("SchedulingDisabled") ? " cordoned" : ""}`,
+      getValue: (row) => `${row.reason}${row.reason.includes("SchedulingDisabled") ? " cordoned" : ""}${row.warning ? ` ${row.warning}` : ""}`,
     },
     {
       key: "name",
