@@ -511,11 +511,19 @@ describe("useRowMenu", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  /** A pod whose `app` container runs and whose `job` container has stopped. */
+  /** `app` runs, `job` has stopped, `proxy` is a native sidecar, and `debugger-0` an earlier debug container. */
   const RUNNING_POD = {
     object: {
-      spec: { containers: [{ name: "job" }, { name: "app" }] },
-      status: { containerStatuses: [{ name: "app", state: { running: {} } }, { name: "job", state: { terminated: {} } }] },
+      spec: {
+        containers: [{ name: "job" }, { name: "app" }],
+        initContainers: [{ name: "proxy", restartPolicy: "Always" }],
+        ephemeralContainers: [{ name: "debugger-0" }],
+      },
+      status: {
+        containerStatuses: [{ name: "app", state: { running: {} } }, { name: "job", state: { terminated: {} } }],
+        initContainerStatuses: [{ name: "proxy", state: { running: {} } }],
+        ephemeralContainerStatuses: [{ name: "debugger-0", state: { running: {} } }],
+      },
     },
   };
 
@@ -527,10 +535,13 @@ describe("useRowMenu", () => {
     const dialog = within(await screen.findByRole("dialog"));
     expect(debugPod).not.toHaveBeenCalled();
     expect(dialog.getByText(/stays until the pod is replaced/)).toBeTruthy();
-    // Only a running container's processes can be shared, and it is the one offered.
-    const target = dialog.getByLabelText("See the processes of") as HTMLSelectElement;
-    expect([...target.options].map((o) => o.text)).toEqual(["No container", "app"]);
-    expect(target.value).toBe("app");
+    // Only what is running has processes to share, a sidecar included. Not a
+    // debug container: the API server refuses one as a target.
+    const target = dialog.getByRole("combobox", { name: "See the processes of" });
+    expect(target.textContent).toBe("app");
+    await userEvent.click(target);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["No container", "app", "proxy"]);
+    await userEvent.keyboard("{Escape}");
     expect(
       dialog.getByText("kubectl debug -it web-0 --image=busybox --target=app -n kube-system --context prod -- /bin/sh"),
     ).toBeTruthy();
@@ -557,7 +568,8 @@ describe("useRowMenu", () => {
     render(<Harness args={POD_ARGS} row={POD_ROW} />);
     await userEvent.click(screen.getByRole("button", { name: "Debug container" }));
     const dialog = within(await screen.findByRole("dialog"));
-    await userEvent.selectOptions(dialog.getByLabelText("See the processes of"), "No container");
+    await userEvent.click(dialog.getByRole("combobox", { name: "See the processes of" }));
+    await userEvent.click(screen.getByRole("option", { name: "No container" }));
     await userEvent.clear(dialog.getByLabelText("Image"));
     await userEvent.click(dialog.getByRole("button", { name: "Attach and open shell" }));
     expect(dialog.getByText("Enter an image.")).toBeTruthy();

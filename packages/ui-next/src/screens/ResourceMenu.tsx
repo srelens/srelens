@@ -22,7 +22,7 @@ import {
   type ContainerChoice,
   type KubectlInput,
 } from "@srelens/core";
-import { ConfirmDialog, Field, KubectlPreview, Select, TextInput, type ContextMenuItem } from "@srelens/ui-kit";
+import { Combobox, ConfirmDialog, Field, KubectlPreview, Select, TextInput, type ContextMenuItem } from "@srelens/ui-kit";
 import { ClusterMovedAlert, useClusterGate } from "../lib/clusterMoved";
 import { deleteTarget } from "../lib/crdGvk";
 import { detailRoute, editRoute } from "../lib/detailRoute";
@@ -404,7 +404,8 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
   /**
    * `Debug container` was picked. The pod is read first, for the containers
    * that are running: one that has stopped has no processes to share, and
-   * naming it would leave the new container unable to start.
+   * naming it would leave the new container unable to start. An earlier debug
+   * container is left out: Kubernetes takes none as a target.
    */
   async function startDebug(row: ListRow) {
     // Pinned before the read, as in `startShell`.
@@ -416,7 +417,7 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
       notify.error(`Couldn't debug ${row.name}`, describeError(result.error ?? "Pod not found").detail);
       return;
     }
-    const running = podContainerChoices(result.object).filter((c) => c.kind === "app" && c.running);
+    const running = podContainerChoices(result.object).filter((c) => c.kind !== "ephemeral" && c.running);
     setDebugImage(DEBUG_IMAGE);
     setDebugTarget(running.length ? defaultContainer(result.object, running) ?? "" : "");
     open({ type: "debug", row, targets: running.map((c) => c.name) }, target);
@@ -1083,11 +1084,11 @@ function PendingDialog({
                 <TextInput value={debugImage} onValueChange={onDebugImageChange} aria-label="Image" autoFocus />
               </Field>
               <Field label="See the processes of" className="mt-2">
-                <Select
+                <Combobox
                   value={debugTarget}
                   onValueChange={onDebugTargetChange}
                   options={[{ value: "", label: "No container" }, ...pending.targets.map((name) => ({ value: name, label: name }))]}
-                  aria-label="See the processes of"
+                  ariaLabel="See the processes of"
                 />
               </Field>
             </>
