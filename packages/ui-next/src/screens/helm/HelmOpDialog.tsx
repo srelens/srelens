@@ -15,6 +15,7 @@ import {
   TextInput,
 } from "@srelens/ui-kit";
 import { type HelmOpKind, startHelmOperation } from "../../lib/helmOps";
+import { ChartFields } from "./ChartFields";
 import { useProtectedConfirm } from "../../lib/protectedConfirm";
 import { useLockState } from "../../lib/tabState";
 
@@ -620,18 +621,13 @@ export function HelmOpDialog({
         )}
 
         {takesChart && (
-          <div className="grid min-w-0 grid-cols-2 gap-x-3">
-            <Field label="Chart" className="min-w-0">
-              <TextInput value={chart} onValueChange={setChart} placeholder="bitnami/nginx" />
-            </Field>
-            <Field
-              label="Chart version"
-              hint="Leave empty to use the latest chart version."
-              className="min-w-0"
-            >
-              <TextInput value={chartVersion} onValueChange={setChartVersion} placeholder="18.3.0" />
-            </Field>
-          </div>
+          <ChartFields
+            context={context}
+            chart={chart}
+            onChartChange={setChart}
+            version={chartVersion}
+            onVersionChange={setChartVersion}
+          />
         )}
 
         {takesChart && (

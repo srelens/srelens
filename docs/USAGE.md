@@ -412,7 +412,11 @@ it isn't on your PATH, srelens tells you and points you at the
 
 - **List** — Name, Namespace, Chart, App version, Revision, Status, and Updated
   time, with namespace scoping, search, and a column picker.
-- **Install** a chart, **Add repo**, or **Update repos** from the toolbar.
+- **Install** a chart, **Add repo**, or **Update repos** from the toolbar. In the new
+  design, adding and updating repositories are in the install and upgrade dialogs,
+  next to **Find a chart**, which searches every chart in the repositories `helm`
+  knows. You can still type an `oci://` reference or a path. In the browser there
+  are no repositories, so only an `oci://` reference works.
 - Open a release to see its **Values**, rendered **Manifest**, **History**, and
   **Notes**, and to **Upgrade**, **Rollback** (to a chosen revision), or
   **Uninstall** it. Install and upgrade let you edit values as YAML and

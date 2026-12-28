@@ -115,15 +115,17 @@ pub fn version_args() -> Vec<String> {
     vec!["version".into(), "--short".into()]
 }
 
+/// Every version of `chart`, or, for an empty `chart`, the newest version of
+/// every chart there is.
 pub fn search_repo_args(chart: &str) -> Vec<String> {
-    vec![
-        "search".into(),
-        "repo".into(),
-        chart.into(),
-        "--versions".into(),
-        "--output".into(),
-        "json".into(),
-    ]
+    let mut a = vec!["search".to_string(), "repo".into()];
+    if !chart.is_empty() {
+        a.push(chart.into());
+        a.push("--versions".into());
+    }
+    a.push("--output".into());
+    a.push("json".into());
+    a
 }
 
 use crate::client_cache::ClientCache;
@@ -620,6 +622,8 @@ pub fn helm_repo_update_capability(_cache: Arc<ClientCache>) -> Capability {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct HelmSearchRepoIn {
     pub context: String,
+    /// The chart's exact short name, e.g. "nginx", for all its versions. Empty
+    /// lists the newest version of every chart in the configured repos.
     pub chart: String,
 }
 
@@ -689,6 +693,9 @@ fn parse_search_repo_result(
     };
     let raw: Vec<RawChartSearchEntry> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let entries: Vec<HelmChartRef> = raw.into_iter().map(HelmChartRef::from).collect();
+    if chart.is_empty() {
+        return Ok(entries);
+    }
     Ok(matching_chart_refs(entries, chart))
 }
 
@@ -981,6 +988,20 @@ mod tests {
             search_repo_args("nginx"),
             vec!["search", "repo", "nginx", "--versions", "--output", "json"]
         );
+    }
+
+    #[test]
+    fn searching_for_no_chart_lists_every_chart_once() {
+        // No keyword is helm's "all of them", and without `--versions` it
+        // answers with the newest of each rather than every release ever made.
+        assert_eq!(search_repo_args(""), vec!["search", "repo", "--output", "json"]);
+        let json = r#"[
+            {"name":"bitnami/nginx","version":"18.1.0","app_version":"1.27.0","description":"d"},
+            {"name":"jetstack/cert-manager","version":"1.18.0","app_version":"1.18.0","description":"d"}
+        ]"#;
+        let entries = parse_search_repo_result(Ok(json.to_string()), "").unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["bitnami/nginx", "jetstack/cert-manager"]);
     }
 
     fn chart_ref(name: &str, version: &str) -> HelmChartRef {
