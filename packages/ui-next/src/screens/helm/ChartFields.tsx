@@ -76,9 +76,9 @@ export function ChartFields({ context, chart, onChartChange, version, onVersionC
   const meant = typed && !typed.includes("/") ? (charts ?? []).filter((c) => shortName(c.name) === typed) : [];
 
   function pick(ref: string) {
-    // A version belongs to its chart. The same name from a repository is the
-    // chart already in the field, so there the version stays.
-    if (shortName(ref) !== shortName(typed)) onVersionChange("");
+    // A version belongs to its chart. A bare name is given its repository here,
+    // so there the version stays.
+    if (ref !== typed && shortName(ref) !== typed) onVersionChange("");
     onChartChange(ref);
   }
 

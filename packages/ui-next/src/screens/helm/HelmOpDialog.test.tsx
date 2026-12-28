@@ -1051,8 +1051,11 @@ describe("HelmOpDialog — finding a chart (#305)", () => {
     await userEvent.click(screen.getByRole("option", { name: "18.2.0" }));
     expect(shown()).toContain("--version 18.2.0");
 
-    // A version belongs to its chart: another chart does not have it.
-    await choose("Find a chart", "jetstack/cert-manager");
+    // A version belongs to its chart: another chart does not have it, not even
+    // one of the same name from another repository.
+    await choose("Find a chart", "bitnami/nginx");
+    expect(value("Chart version")).toBe("18.2.0");
+    await choose("Find a chart", "other/nginx");
     expect(value("Chart version")).toBe("");
   });
 
