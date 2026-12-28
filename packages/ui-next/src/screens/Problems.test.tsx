@@ -175,15 +175,16 @@ describe("Problems", () => {
   });
 
   it("does not call a pod recovered while the pods could not be read", () => {
-    lists.pods = listed([], { status: "error", error: "pods forbidden" }) as ResourceList<never>;
+    lists.pods = listed([], { status: "error", error: "pods forbidden", fresh: false }) as ResourceList<never>;
     lists.events = listed([event("Pod/web-7d4b", { reason: "BackOff" })]) as ResourceList<never>;
     draw();
     expect(screen.queryByText("Earlier warnings, healthy or gone now")).toBeNull();
     expect(screen.getByText("web-7d4b")).toBeTruthy();
   });
 
-  it("does not call a pod gone while the pods are only last-known", () => {
-    lists.pods = listed([pod("healthy", "Running", { ready: "1/1" })], { watch: "reconnecting", fresh: false, refreshing: true }) as ResourceList<never>;
+  // "live" as well: a watch says so again before its replacement list arrives.
+  it.each(["reconnecting", "live"] as const)("does not call a pod gone while the pods are only last-known, watch %s", (watch) => {
+    lists.pods = listed([pod("healthy", "Running", { ready: "1/1" })], { watch, fresh: false, refreshing: true }) as ResourceList<never>;
     lists.events = listed([event("Pod/started-since", { reason: "BackOff" })]) as ResourceList<never>;
     draw();
     expect(screen.queryByText("Earlier warnings, healthy or gone now")).toBeNull();

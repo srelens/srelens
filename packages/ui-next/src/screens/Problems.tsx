@@ -85,8 +85,10 @@ function ClusterProblems({ title, context }: { title: string; context: ClusterCo
   const now = useNow();
   const emptyScope = selectsNothing(selection);
 
-  const podsKnown = readWhole(pods);
-  const nodesKnown = readWhole(nodes);
+  // `fresh` is a whole list from now, not cached rows or ones from before a
+  // disconnect: only there does a missing row mean the object is gone.
+  const podsKnown = pods.fresh;
+  const nodesKnown = nodes.fresh;
 
   const rows = useMemo(() => deriveProblems({
     // The descriptors guarantee these shapes; each cast is at the same seam
@@ -228,11 +230,6 @@ function ProblemFailure<Row>({ noun, list }: { noun: string; list: ResourceList<
       </div>
     </Alert>
   );
-}
-
-/** Whether a row missing from this list means the object is not there. */
-function readWhole<Row>(list: ResourceList<Row>): boolean {
-  return !list.error && !list.stale && list.watch === "live" && list.namespaceFailures.length === 0 && (list.fresh || list.rows.length > 0);
 }
 
 function capital(text: string): string {
