@@ -29,7 +29,8 @@ Not in the store yet: see [Setting it up](#setting-it-up).
   the Wayland client libraries.
 - **`launch.sh` replaces the AppImage's `AppRun`.** `AppRun` exports
   `LD_LIBRARY_PATH` and `PYTHONPATH`, which every tool srelens starts would
-  inherit. srelens finds its libraries without them.
+  inherit. srelens finds its libraries without them. WebKitGTK's helpers and
+  GTK's modules did not, so `build.sh` corrects the library path inside them.
 - **`snap pack`, not `snapcraft`.** There is nothing to compile, so the metadata
   is written by hand. `snapcraft` is only used to upload.
 - **amd64 only**, as the desktop release is.

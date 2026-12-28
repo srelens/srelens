@@ -28,9 +28,9 @@ fi
 
 /snap/bin/srelens > "$log" 2>&1 < /dev/null &
 
-# WebKitGTK starts a process for the page. Seeing one, run from inside the
-# snap, says that srelens started, found the snap's own WebKit and opened its
-# window. A copy from the host would not say so.
+# WebKitGTK starts a process for the page. Seeing one says that srelens
+# started and opened its window. It must have loaded the snap's own WebKit: on
+# a machine that has WebKitGTK, a broken snap would quietly borrow that one.
 web=""
 i=0
 while [ "$i" -lt 60 ] && [ -z "$web" ]; do
@@ -39,10 +39,11 @@ while [ "$i" -lt 60 ] && [ -z "$web" ]; do
     web="$(pgrep -x WebKitWebProces || true)"
 done
 [ -n "$web" ] || fail "srelens opened no page within 60 s"
-exe="$(readlink "/proc/$(echo "$web" | head -n 1)/exe")"
-case "$exe" in
+sleep 5
+webkit="$(grep -o '/.*libwebkit2gtk.*' "/proc/$(echo "$web" | head -n 1)/maps" | sort -u)"
+case "$webkit" in
     /snap/srelens/*) ;;
-    *) fail "the page runs in $exe, not in the snap's WebKit" ;;
+    *) fail "the page loaded '$webkit', not the snap's WebKit" ;;
 esac
 
 main="$(pgrep -x srelens | head -n 1)"
@@ -51,7 +52,6 @@ if tr '\0' '\n' < "/proc/$main/environ" | grep -E '^(LD_LIBRARY_PATH|PYTHONPATH|
     fail "srelens, and so every tool it starts, inherits the variables above"
 fi
 
-sleep 5
 kill -0 "$main" || fail "srelens stopped after opening its window"
 [ -z "$shot" ] || import -window root "$shot"
 kill "$main"

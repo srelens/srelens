@@ -3,7 +3,7 @@
 #
 #   sh packaging/snap/build.sh 1.2.3 srelens_1.2.3_amd64.AppImage OUT_DIR
 #
-# Writes OUT_DIR/srelens_1.2.3_amd64.snap. Needs snap (snapd).
+# Writes OUT_DIR/srelens_1.2.3_amd64.snap. Needs snap (snapd) and patchelf.
 set -eu
 
 usage="usage: build.sh VERSION APPIMAGE OUT_DIR"
@@ -37,6 +37,16 @@ cp "$root/usr/share/icons/hicolor/128x128/apps/srelens.png" "$root/meta/gui/srel
 # shellcheck disable=SC2016
 sed 's|^Icon=.*|Icon=${SNAP}/meta/gui/srelens.png|' \
     "$root/usr/share/applications/srelens.desktop" > "$root/meta/gui/srelens.desktop"
+
+# The bundled libraries are all in usr/lib. WebKitGTK's helper processes and
+# GTK's modules sit deeper and look only beside themselves, because AppRun
+# would have set LD_LIBRARY_PATH (see launch.sh). Point each of them there.
+lib="$root/usr/lib"
+find "$lib" -mindepth 2 -type f > "$work/nested"
+while IFS= read -r file; do
+    [ "$(head -c 4 "$file" | tr -d '\177')" = ELF ] || continue
+    patchelf --set-rpath "\$ORIGIN/$(realpath --relative-to="$(dirname "$file")" "$lib")" "$file"
+done < "$work/nested"
 
 # An AppImage unpacks readable by its owner alone, which snapd refuses.
 chmod -R a+rX,u+w "$root"

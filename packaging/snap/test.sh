@@ -3,7 +3,7 @@
 #
 #   sh packaging/snap/test.sh
 #
-# Needs snap and unsquashfs. Installing the result for real is smoke.sh's job.
+# Needs snap, unsquashfs and patchelf. Installing the result for real is smoke.sh's job.
 set -eu
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -40,6 +40,11 @@ cat > $r/usr/bin/srelens <<'EOP'
 #!/bin/sh
 echo "args=$* cwd=$PWD gtk=$GTK_PATH appdir=$APPDIR appimage=${APPIMAGE-unset} ld=${LD_LIBRARY_PATH-unset}"
 EOP
+mkdir -p $r/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/injected-bundle
+printf 'data\n' > $r/usr/lib/x86_64-linux-gnu/not-a-binary
+for helper in WebKitWebProcess WebKitNetworkProcess injected-bundle/bundle.so; do
+    cp /bin/true $r/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/$helper
+done
 printf 'launcher\n' > $r/usr/bin/srelens-sandbox-launch
 chmod 755 $r/AppRun $r/usr/bin/*
 printf '[Desktop Entry]\nExec=srelens %%u\nIcon=srelens\nName=srelens\nType=Application\nMimeType=x-scheme-handler/srelens\n' > $r/usr/share/applications/srelens.desktop
@@ -59,6 +64,16 @@ check "is classic" grep -qx "confinement: classic" "$root/meta/snap.yaml"
 check "keeps the sandbox launcher beside srelens" test -x "$root/usr/bin/srelens-sandbox-launch"
 check "has the desktop entry" grep -qx 'Exec=srelens %u' "$root/meta/gui/srelens.desktop"
 check "handles srelens:// links" grep -qx 'MimeType=x-scheme-handler/srelens' "$root/meta/gui/srelens.desktop"
+# shellcheck disable=SC2016
+# Without this they load the host's WebKitGTK, or none.
+for helper in WebKitWebProcess WebKitNetworkProcess injected-bundle/bundle.so; do
+    case "$helper" in
+        */*) up='$ORIGIN/../../..' ;;
+        *) up='$ORIGIN/../..' ;;
+    esac
+    patchelf --print-rpath "$root/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/$helper" > "$work/rpath" 2>&1 || true
+    check "$helper finds the snap's libraries" grep -qxF "$up" "$work/rpath"
+done
 # snapd fills in ${SNAP}; it is written literally.
 # shellcheck disable=SC2016
 check "has an icon snapd can find" grep -qxF 'Icon=${SNAP}/meta/gui/srelens.png' "$root/meta/gui/srelens.desktop"

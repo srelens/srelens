@@ -46,6 +46,8 @@ jobs:
 
       - name: Test the packaging scripts
         run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf squashfs-tools
           shellcheck -s sh packaging/snap/build.sh packaging/snap/smoke.sh packaging/snap/test.sh
           shellcheck packaging/snap/launch.sh
           sh packaging/snap/test.sh
@@ -119,18 +121,17 @@ jobs:
           VERSION: ${{ steps.resolve.outputs.version }}
         run: sh packaging/snap/build.sh "$VERSION" "srelens_${VERSION}_amd64.AppImage" out
 
-      # A package that does not start must never reach users.
-      # The runner has no desktop. These are the libraries any desktop that runs
-      # GTK apps has, which the AppImage leaves to the host (docs/INSTALL.md).
+      # A package that does not start must never reach users. The runner has no
+      # desktop, so it gets the libraries any desktop that runs GTK apps has,
+      # which the AppImage leaves to the host (docs/INSTALL.md).
       - name: Install it and start it
         if: steps.gate.outputs.build == 'true'
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
         run: |
-          sudo apt-get update
           sudo apt-get install -y xvfb dbus imagemagick \
             libwayland-client0 libwayland-cursor0 libwayland-egl1 libwayland-server0 \
-            libegl1 libgl1-mesa-dri libgbm1
+            libegl1 libgles2 libgl1-mesa-dri libgbm1
           sh packaging/snap/smoke.sh "out/srelens_${VERSION}_amd64.snap" out/window.png
 
       - name: Keep the snap and its screenshot
