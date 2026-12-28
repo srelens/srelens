@@ -1,8 +1,7 @@
 # srectl — the terminal UI, installed from the prebuilt release archive.
 #
 # A formula rather than a cask: this is a command-line binary. The desktop app
-# is a `.dmg` and wants `brew install --cask` (see #225), which is a separate
-# piece of work published a different way.
+# is a `.dmg` and has a cask of its own, srelens.rb beside this file.
 #
 # It installs the archive the release already publishes instead of compiling
 # from source. Building srectl pulls in the whole workspace — kube-rs,

@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { renderBadge, renderCask } from "./render-cask.mjs";
+import { renderCask, sumsFromRelease } from "./render-cask.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const template = readFileSync(join(HERE, "srelens.rb"), "utf8");
@@ -35,14 +35,40 @@ test("renders the two release DMGs onto the matching Homebrew architectures", ()
   assert.doesNotMatch(cask, new RegExp("1".repeat(64)));
 });
 
-test("renders a Shields endpoint whose version is the cask version", () => {
-  assert.deepEqual(JSON.parse(renderBadge("1.2.3")), {
-    schemaVersion: 1,
-    label: "homebrew cask",
-    message: "1.2.3",
-    color: "14b8a6",
-    namedLogo: "homebrew",
-  });
+function release(overrides = {}) {
+  return {
+    draft: false,
+    prerelease: false,
+    assets: [
+      { name: "srelens_1.2.3_aarch64.dmg", digest: `sha256:${armHash}` },
+      { name: "srelens_1.2.3_aarch64.dmg.asc", digest: `sha256:${"c".repeat(64)}` },
+      { name: "srelens_1.2.3_x64.dmg", digest: `sha256:${intelHash}` },
+    ],
+    ...overrides,
+  };
+}
+
+test("takes both DMG checksums from the digests the release publishes", () => {
+  assert.equal(sumsFromRelease("1.2.3", release()), sums());
+});
+
+test("refuses a draft or a pre-release", () => {
+  assert.throws(() => sumsFromRelease("1.2.3", release({ draft: true })), /not a public stable release/);
+  assert.throws(() => sumsFromRelease("1.2.3", release({ prerelease: true })), /not a public stable release/);
+});
+
+test("refuses a release that is missing a DMG or its digest", () => {
+  const [arm, , intel] = release().assets;
+  assert.throws(
+    () => sumsFromRelease("1.2.3", release({ assets: [arm] })),
+    /carries no srelens_1\.2\.3_x64\.dmg/,
+  );
+  for (const digest of [null, `sha512:${intelHash}`]) {
+    assert.throws(
+      () => sumsFromRelease("1.2.3", release({ assets: [arm, { ...intel, digest }] })),
+      /no sha256 digest for srelens_1\.2\.3_x64\.dmg/,
+    );
+  }
 });
 
 test("accepts stable semantic versions only", () => {

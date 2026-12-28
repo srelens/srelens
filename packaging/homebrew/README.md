@@ -17,7 +17,7 @@ a repository of its own.
 | `srectl.rb` | The formula, as a template. Version `0.0.0` and zeroed checksums. |
 | `render.mjs` | Fills those in from a published release's `SHA256SUMS`. |
 | `srelens.rb` | The desktop cask template, with one URL mapping for both macOS architectures. |
-| `render-cask.mjs` | Fills the cask from locally computed hashes of the two release DMGs and emits its badge endpoint. |
+| `render-cask.mjs` | The same for the cask, from the digests GitHub records for the release's two DMGs. |
 | `render-cask.test.mjs` | Offline renderer regressions for versions, checksums, placeholders, and architecture mapping. |
 
 Linux installs take the **static musl** archives, not the glibc ones. The
@@ -32,11 +32,9 @@ the prebuilt release artifacts rather than rebuilding the workspace.
 ## How a release updates it
 
 `.github/workflows/homebrew-publish.yml` runs after a **stable** release is
-public, renders the formula, downloads and hashes the exact Apple Silicon and
-Intel DMGs, renders the cask, and pushes all of them to the tap in one commit.
-It also publishes `badges/srelens.json` in that commit; the README's Shields
-endpoint therefore reports the cask version rather than the unrelated version
-from Homebrew's central cask repository.
+published, renders the formula and the cask for that version, and pushes both to
+the tap in one commit. The README's Homebrew badge reads its version straight
+from the published cask.
 
 The workflow is also `workflow_dispatch`-able for any already-published stable
 version, which is the point of it being separate — welded to the release
@@ -78,16 +76,14 @@ personal tap before pointing it at the real one.
 node packaging/homebrew/render.mjs 1.2.3            # prints the formula
 node packaging/homebrew/render.mjs 1.2.3 --out Formula/srectl.rb
 
-node packaging/homebrew/render-cask.mjs 1.2.3 \
-  --sums /path/to/desktop-SHA256SUMS \
-  --out Casks/srelens.rb \
-  --badge-out badges/srelens.json
+node packaging/homebrew/render-cask.mjs 1.2.3       # prints the cask
+node packaging/homebrew/render-cask.mjs 1.2.3 --out Casks/srelens.rb
 ```
 
-It reads the checksums the release published rather than downloading the
+Both read the checksums the release published rather than downloading the
 archives and hashing them: re-hashing here would only prove that whatever this
-machine received hashes to itself. It refuses a version that is not `X.Y.Z`, a
-release that carries no TUI archives, a checksum file that does not list one,
+machine received hashes to itself. They refuse a version that is not `X.Y.Z`, a
+release that is missing an archive or a DMG, a checksum file that does not list one,
 and any placeholder that survives the substitution — each of which would
 otherwise surface as an install failure on someone else's machine with nothing
 pointing back here.
@@ -95,12 +91,9 @@ pointing back here.
 `--sums <file>` reads the checksums from a local file instead, for an offline
 render or to try one before the release is public.
 
-The cask renderer is deliberately offline-only. Its checksum file must contain
-exactly one record for `srelens_<version>_aarch64.dmg` and one for
-`srelens_<version>_x64.dmg`; missing, duplicate, malformed, or unexpected
-records fail closed. The workflow creates that file only after downloading the
-two exact public release assets and hashing them itself. It never uses
-Homebrew's `:no_check` escape hatch.
+The desktop build publishes no `SHA256SUMS` file, so the cask takes the sha256
+digest GitHub records for each DMG. It makes one API call for that; set
+`GH_TOKEN` if the anonymous rate limit is spent.
 
 ## The formula and self-update
 
@@ -108,3 +101,7 @@ Homebrew's `:no_check` escape hatch.
 back at `brew upgrade` — writing over a file Homebrew tracks would leave its
 database describing a version that is no longer there. The formula's caveats
 say the same thing from the other side.
+
+The cask is the other way round. The desktop app has its own updater, so the
+cask says `auto_updates true` and a plain `brew upgrade` leaves it alone;
+`brew upgrade --cask srelens` updates it through Homebrew.

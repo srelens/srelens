@@ -111,21 +111,13 @@ jobs:
             echo "::error::'${VERSION}' is not a stable X.Y.Z version. A dev pre-release is not what someone typing 'brew install' is asking for."
             exit 1
           fi
-          PUBLIC_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/srelens-v${VERSION}" \
-            --jq 'select(.draft == false and .prerelease == false) | .tag_name')
-          if [ "$PUBLIC_TAG" != "srelens-v${VERSION}" ]; then
-            echo "::error::srelens-v${VERSION} is not a public stable release. The tap must never point at draft or pre-release assets."
-            exit 1
-          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Publishing srelens and srectl ${VERSION}"
 
-      # The formula reads the release's signed TUI checksum manifest. The cask
-      # hashes the exact two public DMGs it will install: Tauri does not publish
-      # a desktop checksum manifest, and :no_check would discard useful
-      # integrity protection. Exact asset patterns make a missing architecture
-      # fail here instead of producing a cask that fails on a user's machine.
-      - name: Render the formula, cask, and badge
+      # Both renders read the checksums the release published, so a release that
+      # is missing the TUI archives or a DMG fails here with that said plainly,
+      # rather than producing a package that 404s on a user's machine.
+      - name: Render the formula and the cask
         id: render
         if: steps.gate.outputs.publish == 'true'
         shell: bash
@@ -134,25 +126,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p _tap/Formula _tap/Casks _tap/badges _release
+          mkdir -p _tap/Formula _tap/Casks
           node packaging/homebrew/render.mjs "$VERSION" --out _tap/Formula/srectl.rb
-
-          gh release download "srelens-v$VERSION" --repo "$GITHUB_REPOSITORY" --dir _release \
-            --pattern "srelens_${VERSION}_aarch64.dmg" \
-            --pattern "srelens_${VERSION}_x64.dmg"
-          (
-            cd _release
-            sha256sum "srelens_${VERSION}_aarch64.dmg" "srelens_${VERSION}_x64.dmg" > SHA256SUMS
-          )
-          node packaging/homebrew/render-cask.mjs "$VERSION" \
-            --sums _release/SHA256SUMS \
-            --out _tap/Casks/srelens.rb \
-            --badge-out _tap/badges/srelens.json
-
-          echo "--- rendered Homebrew packages ---"
+          node packaging/homebrew/render-cask.mjs "$VERSION" --out _tap/Casks/srelens.rb
+          echo "--- rendered formula ---"
           cat _tap/Formula/srectl.rb
+          echo "--- rendered cask ---"
           cat _tap/Casks/srelens.rb
-          cat _tap/badges/srelens.json
 
       - name: Push to the tap
         if: steps.gate.outputs.publish == 'true'
@@ -175,10 +155,9 @@ jobs:
           git config --global user.email "noreply@github.com"
 
           git clone --depth 1 "https://github.com/${TAP_REPO}.git" tap
-          mkdir -p tap/Formula tap/Casks tap/badges
+          mkdir -p tap/Formula tap/Casks
           cp _tap/Formula/srectl.rb tap/Formula/srectl.rb
           cp _tap/Casks/srelens.rb tap/Casks/srelens.rb
-          cp _tap/badges/srelens.json tap/badges/srelens.json
           cd tap
 
           # The formula used to be Formula/srelens-tui.rb. Drop it in the same
@@ -207,9 +186,7 @@ jobs:
           # "already carries" and exit without publishing anything. That is the
           # one run where being wrong matters most: the install command has just
           # been advertised and nothing is behind it.
-          git add Formula/srectl.rb
-          git add Casks/srelens.rb
-          git add badges/srelens.json
+          git add Formula/srectl.rb Casks/srelens.rb
 
           # Nothing to do is a success, not a failure: re-running the publish
           # for a version already on the tap should be a no-op rather than an

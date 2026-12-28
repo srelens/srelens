@@ -1,13 +1,21 @@
 #!/usr/bin/env node
-// Render the desktop Homebrew Cask from checksums of the two public release
-// DMGs. The caller downloads and hashes the exact assets; this script stays
-// network-free so the same inputs are reproducible in tests and by maintainers.
+// Render the desktop Homebrew cask for a published release.
+//
+//   node packaging/homebrew/render-cask.mjs 1.2.3 [--out Casks/srelens.rb]
+//                                                [--sums path/to/SHA256SUMS.txt]
+//
+// The counterpart of render.mjs, and the same rule: the checksums are the ones
+// the release publishes, not a hash of whatever this machine downloaded. The
+// desktop build ships no SHA256SUMS file, so they come from the digest GitHub
+// records for each release asset. `--sums` reads them from a file instead, for
+// an offline render.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = process.env.GITHUB_REPOSITORY || "srelens/srelens";
 const VERSION_PLACEHOLDER = "0.0.0";
 const ARM_SHA_PLACEHOLDER = "0".repeat(64);
 const INTEL_SHA_PLACEHOLDER = "1".repeat(64);
@@ -29,11 +37,38 @@ function replaceExactlyOnce(source, before, after, label) {
   return source.slice(0, first) + after + source.slice(first + before.length);
 }
 
+const dmgsFor = (version) => [`srelens_${version}_aarch64.dmg`, `srelens_${version}_x64.dmg`];
+
+/** The two DMG checksums, in `sha256sum` format, from a GitHub release object. */
+export function sumsFromRelease(version, release) {
+  if (release.draft || release.prerelease) {
+    throw new Error(`srelens-v${version} is not a public stable release`);
+  }
+  return dmgsFor(version)
+    .map((name) => {
+      const asset = release.assets.find((candidate) => candidate.name === name);
+      if (!asset) throw new Error(`srelens-v${version} carries no ${name}`);
+      const hash = asset.digest?.match(/^sha256:([0-9a-f]{64})$/)?.[1];
+      if (!hash) throw new Error(`GitHub reports no sha256 digest for ${name}`);
+      return `${hash}  ${name}\n`;
+    })
+    .join("");
+}
+
+async function publishedSums(version) {
+  stableVersion(version);
+  const url = `https://api.github.com/repos/${REPO}/releases/tags/srelens-v${version}`;
+  // Hosted runners share addresses, so the anonymous API limit is often spent.
+  const token = process.env.GH_TOKEN;
+  const response = await fetch(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+  if (!response.ok) {
+    throw new Error(`${response.status} fetching ${url} — is srelens-v${version} published?`);
+  }
+  return sumsFromRelease(version, await response.json());
+}
+
 function checksumsFor(version, sums) {
-  const expected = new Set([
-    `srelens_${version}_aarch64.dmg`,
-    `srelens_${version}_x64.dmg`,
-  ]);
+  const expected = new Set(dmgsFor(version));
   const found = new Map();
 
   for (const [index, raw] of String(sums).split("\n").entries()) {
@@ -94,7 +129,7 @@ export function renderCask({ version, sums, template }) {
   cask = cask.replace(
     /^# The version and checksums below are placeholders\.[\s\S]*?# and publishes the result to srelens\/homebrew-tap\. See README\.md\.\n/m,
     `# GENERATED for srelens-v${version} — do not edit by hand.\n` +
-      "# Rendered from packaging/homebrew/srelens.rb after hashing both public DMGs.\n",
+      "# Rendered from packaging/homebrew/srelens.rb using that release's published checksums.\n",
   );
 
   if (
@@ -107,36 +142,19 @@ export function renderCask({ version, sums, template }) {
   return cask;
 }
 
-export function renderBadge(version) {
-  stableVersion(version);
-  return `${JSON.stringify(
-    {
-      schemaVersion: 1,
-      label: "homebrew cask",
-      message: version,
-      color: "14b8a6",
-      namedLogo: "homebrew",
-    },
-    null,
-    2,
-  )}\n`;
-}
-
 function parseArgs(argv) {
   const version = argv[0];
+  if (!version) throw new Error("usage: render-cask.mjs <version> [--out <path>] [--sums <file>]");
   const values = new Map();
   for (let index = 1; index < argv.length; index += 2) {
     const name = argv[index];
     const value = argv[index + 1];
-    if (!new Set(["--sums", "--out", "--badge-out"]).has(name)) {
+    if (!new Set(["--sums", "--out"]).has(name)) {
       throw new Error(`unknown option ${name ?? "<missing>"}`);
     }
     if (!value || value.startsWith("--")) throw new Error(`${name} needs a path`);
     if (values.has(name)) throw new Error(`${name} was provided more than once`);
     values.set(name, value);
-  }
-  if (!values.has("--sums")) {
-    throw new Error("usage: render-cask.mjs <version> --sums <file> [--out <path>] [--badge-out <path>]");
   }
   return { version, values };
 }
@@ -145,7 +163,7 @@ async function main() {
   const { version, values } = parseArgs(process.argv.slice(2));
   const cask = renderCask({
     version,
-    sums: readFileSync(values.get("--sums"), "utf8"),
+    sums: values.has("--sums") ? readFileSync(values.get("--sums"), "utf8") : await publishedSums(version),
     template: readFileSync(join(HERE, "srelens.rb"), "utf8"),
   });
 
@@ -154,10 +172,6 @@ async function main() {
     console.error(`wrote ${values.get("--out")} for ${version}`);
   } else {
     process.stdout.write(cask);
-  }
-  if (values.has("--badge-out")) {
-    writeFileSync(values.get("--badge-out"), renderBadge(version));
-    console.error(`wrote ${values.get("--badge-out")} for ${version}`);
   }
 }
 

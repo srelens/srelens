@@ -1461,7 +1461,7 @@ jobs:
   # BY HAND for an already-released version. Welded to this pipeline, a failed
   # AUR push could only be retried by cutting another release — which is how AUR
   # sat at 0.2.0 while four stable releases came and went.
-  # Homebrew formula for the TUI (#451). Stable only, for the same reason AUR
+  # Homebrew formula for the TUI (#451) and cask for the desktop app (#225). Stable only, for the same reason AUR
   # is: a tap carries one version per formula, and a dev pre-release version
   # is not what someone typing `brew install` is asking for.
   #

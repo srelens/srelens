@@ -1,7 +1,7 @@
 # srelens — the signed and notarized macOS desktop application.
 #
 # The version and checksums below are placeholders. Every stable release
-# downloads both public DMGs, hashes those exact files, renders this template,
+# renders them from the checksums that release published for its two DMGs,
 # and publishes the result to srelens/homebrew-tap. See README.md.
 cask "srelens" do
   arch arm: "aarch64", intel: "x64"
