@@ -4,6 +4,7 @@ import {
   cordonNode,
   cronjobSetSuspend,
   cronjobTriggerNow,
+  debugPod,
   defaultContainer,
   deleteResource,
   describeError,
@@ -21,7 +22,7 @@ import {
   type ContainerChoice,
   type KubectlInput,
 } from "@srelens/core";
-import { ConfirmDialog, KubectlPreview, Select, TextInput, type ContextMenuItem } from "@srelens/ui-kit";
+import { ConfirmDialog, Field, KubectlPreview, Select, TextInput, type ContextMenuItem } from "@srelens/ui-kit";
 import { ClusterMovedAlert, useClusterGate } from "../lib/clusterMoved";
 import { deleteTarget } from "../lib/crdGvk";
 import { detailRoute, editRoute } from "../lib/detailRoute";
@@ -64,6 +65,9 @@ export interface UseRowMenuArgs {
   onChanged?: () => void;
 }
 
+/** Small, and has a shell — the image classic and `k8s.createNodeDebugPod` start from. */
+const DEBUG_IMAGE = "busybox";
+
 /** What a picked entry is waiting to do, once the confirm is taken. */
 type Ask =
   | { type: "delete"; row: ListRow }
@@ -72,6 +76,8 @@ type Ask =
   /** A Deployment, back to a revision chosen in the dialog (#389). */
   | { type: "rollback"; row: ListRow }
   | { type: "evict"; row: ListRow }
+  /** `targets`: the running containers whose processes the new one could share. */
+  | { type: "debug"; row: ListRow; targets: string[] }
   /** `suspend: true` sets the CronJob suspended; `false` resumes it. */
   | { type: "suspend"; row: ListRow; suspend: boolean }
   /** `unschedulable: true` cordons the node; `false` uncordons it (#820). */
@@ -109,6 +115,7 @@ function verbOf(pending: Pending | null): string {
   if (pending.type === "cordon") return pending.unschedulable ? "cordon" : "uncordon";
   if (pending.type === "rollback") return "roll back";
   if (pending.type === "trigger") return "run";
+  if (pending.type === "debug") return "attach";
   return pending.type;
 }
 
@@ -282,6 +289,9 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
   /** The revision a rollback goes back to — `RevisionPicker` starts it on the
    *  one before current once the revisions are read; empty until then. */
   const [revision, setRevision] = useState("");
+  /** The debug container's image, and the container it shares processes with ("" for none). */
+  const [debugImage, setDebugImage] = useState(DEBUG_IMAGE);
+  const [debugTarget, setDebugTarget] = useState("");
 
   /**
    * The divergence banner, its acknowledgement and the refusal behind it.
@@ -312,14 +322,15 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
   /** The same, for the container picker — see {@link ShellPick.context}. */
   const shellMoved = shellPick !== null && shellPick.context !== context;
 
-  function open(next: Ask) {
+  /** `on` is for an entry that read the cluster first — see {@link startDebug}. */
+  function open(next: Ask, on: string = context) {
     setError("");
     gate.reset();
     if (next.type === "scale") setReplicas("");
     if (next.type === "rollback") setRevision("");
     // The cluster the reader picked this ON, read once, here. Everything the
     // confirm does below belongs to it.
-    setPending({ ...next, context });
+    setPending({ ...next, context: on });
   }
 
   function close() {
@@ -390,6 +401,27 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
     await launchShell(row, namespace, choices[0].name, target);
   }
 
+  /**
+   * `Debug container` was picked. The pod is read first, for the containers
+   * that are running: one that has stopped has no processes to share, and
+   * naming it would leave the new container unable to start.
+   */
+  async function startDebug(row: ListRow) {
+    // Pinned before the read, as in `startShell`.
+    const target = context;
+    if (isContextPaused(target)) return;
+    const result = await getObject(target, kind, row.namespace || null, row.name);
+    if (isContextPaused(target)) return;
+    if (result.error || !result.object) {
+      notify.error(`Couldn't debug ${row.name}`, describeError(result.error ?? "Pod not found").detail);
+      return;
+    }
+    const running = podContainerChoices(result.object).filter((c) => c.kind === "app" && c.running);
+    setDebugImage(DEBUG_IMAGE);
+    setDebugTarget(running.length ? defaultContainer(result.object, running) ?? "" : "");
+    open({ type: "debug", row, targets: running.map((c) => c.name) }, target);
+  }
+
   /** Starts the session and opens the screen that shows it. Two separate
    *  effects — a session that failed to open is still a `closed` row on
    *  `/terminals`, worth showing rather than hiding behind a tab that never
@@ -440,6 +472,11 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
       return;
     }
 
+    if (pending.type === "debug" && debugImage.trim() === "") {
+      setError("Enter an image.");
+      return;
+    }
+
     setBusy(true);
     setError("");
 
@@ -482,6 +519,8 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
           return rolloutUndo(target, ns, row.name, Number(revision));
         case "evict":
           return evictPod(target, ns, row.name);
+        case "debug":
+          return debugPod(target, ns, row.name, debugImage.trim(), debugTarget || null);
         case "suspend":
           return cronjobSetSuspend(target, ns, row.name, pending.suspend);
         case "cordon":
@@ -498,6 +537,14 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
     // message in it, rather than closing as if the write had happened.
     if (result.error) {
       setError(result.error);
+      return;
+    }
+    if (pending.type === "debug") {
+      const { container } = result as { container?: string };
+      close();
+      onChanged?.();
+      // The session waits for the image to be pulled, and says so if it is not.
+      if (container) await launchShell(row, ns, container, target);
       return;
     }
     // Said, for the two node actions only: nothing on the Nodes list moves
@@ -580,6 +627,10 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
           clusterName: context,
         }),
     });
+    // After Edit, so the detail pane's four header buttons stay the four they were.
+    if (actions.shell) {
+      list.push({ label: ROW_ACTION_LABEL.debug, icon: Icons.debug, onPick: () => void startDebug(row) });
+    }
     list.push({
       label: ROW_ACTION_LABEL.copy,
       icon: Icons.copy,
@@ -670,6 +721,10 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
       onReplicasChange={setReplicas}
       revision={revision}
       onRevisionChange={setRevision}
+      debugImage={debugImage}
+      onDebugImageChange={setDebugImage}
+      debugTarget={debugTarget}
+      onDebugTargetChange={setDebugTarget}
       onConfirm={() => void confirm()}
       onCancel={close}
     />
@@ -744,6 +799,7 @@ const TITLES: Record<Exclude<Pending["type"], "suspend" | "cordon">, (kind: stri
   restart: (kind) => `Restart ${kind}`,
   rollback: (kind) => `Roll back ${kind}`,
   evict: () => "Evict pod?",
+  debug: () => "Attach a debug container?",
   drain: () => "Drain node?",
   trigger: (kind) => `Run ${kind} now?`,
 };
@@ -792,6 +848,14 @@ function messageFor(pending: Pending): ReactNode {
           {where} (respects disruption budgets)?
         </>
       );
+    case "debug":
+      return (
+        <>
+          Add a container with your own tools to <code>{row.name}</code>
+          {where} and open a shell in it. The pod keeps running. The container cannot be removed: it
+          stays until the pod is replaced.
+        </>
+      );
     case "suspend":
       return (
         <>
@@ -838,6 +902,8 @@ function kubectlFor(
   context: string,
   replicas: string,
   revision: string,
+  debugImage: string,
+  debugTarget: string,
 ): { command?: string; note?: string } {
   const { row } = pending;
   const namespace = row.namespace ?? null;
@@ -856,6 +922,19 @@ function kubectlFor(
     case "evict":
       return {
         note: "No single-line kubectl equivalent — eviction uses the pod's /eviction subresource, which respects PodDisruptionBudgets (a plain delete does not).",
+      };
+    case "debug":
+      if (debugImage.trim() === "") return {};
+      return {
+        command: toKubectl({
+          action: "debug",
+          kind,
+          name: row.name,
+          namespace,
+          context,
+          image: debugImage.trim(),
+          target: debugTarget || undefined,
+        }),
       };
     case "suspend":
       return {
@@ -896,6 +975,10 @@ function PendingDialog({
   onReplicasChange,
   revision,
   onRevisionChange,
+  debugImage,
+  onDebugImageChange,
+  debugTarget,
+  onDebugTargetChange,
   onConfirm,
   onCancel,
 }: {
@@ -915,6 +998,10 @@ function PendingDialog({
   onReplicasChange: (value: string) => void;
   revision: string;
   onRevisionChange: (value: string) => void;
+  debugImage: string;
+  onDebugImageChange: (value: string) => void;
+  debugTarget: string;
+  onDebugTargetChange: (value: string) => void;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -939,14 +1026,16 @@ function PendingDialog({
             ? "Roll back"
             : pending.type === "evict"
               ? "Evict"
-              : pending.type === "trigger"
-                ? "Run now"
-                : pending.suspend
+              : pending.type === "debug"
+                ? "Attach and open shell"
+                : pending.type === "trigger"
+                  ? "Run now"
+                  : pending.suspend
                   ? "Suspend"
                   : "Resume";
   // A custom kind qualified by its group: the only spelling kubectl cannot
   // resolve to a built-in of the same name.
-  const { command, note } = kubectlFor(pending, group ? `${kind}.${group}` : kind, context, replicas, revision);
+  const { command, note } = kubectlFor(pending, group ? `${kind}.${group}` : kind, context, replicas, revision, debugImage, debugTarget);
 
   return (
     <ConfirmDialog
@@ -955,8 +1044,9 @@ function PendingDialog({
       // ruling), and so is cordon/uncordon: it moves no pod, and the entry
       // beside it undoes it. Every other entry that reaches this dialog is
       // destructive.
-      // Nor is Run now (#101): it starts one Job and stops nothing.
-      danger={pending.type !== "suspend" && pending.type !== "cordon" && pending.type !== "trigger"}
+      // Nor is Run now (#101): it starts one Job and stops nothing. Nor a debug
+      // container: it stops nothing either, and the message says it stays.
+      danger={pending.type !== "suspend" && pending.type !== "cordon" && pending.type !== "trigger" && pending.type !== "debug"}
       busy={busy}
       confirmLabel={confirmLabel}
       onConfirm={onConfirm}
@@ -986,6 +1076,21 @@ function PendingDialog({
               value={revision}
               onChange={onRevisionChange}
             />
+          )}
+          {pending.type === "debug" && (
+            <>
+              <Field label="Image">
+                <TextInput value={debugImage} onValueChange={onDebugImageChange} aria-label="Image" autoFocus />
+              </Field>
+              <Field label="See the processes of" className="mt-2">
+                <Select
+                  value={debugTarget}
+                  onValueChange={onDebugTargetChange}
+                  options={[{ value: "", label: "No container" }, ...pending.targets.map((name) => ({ value: name, label: name }))]}
+                  aria-label="See the processes of"
+                />
+              </Field>
+            </>
           )}
           <KubectlPreview command={command} note={note} onCopy={command ? () => copyKubectlCommand(command) : undefined} />
           {/* Said before the click rather than discovered after it: the

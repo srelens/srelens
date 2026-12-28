@@ -103,6 +103,16 @@ describe("kubectlMapper", () => {
       ).toBe("kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data --force --context prod");
     });
 
+    it("attach a debug container to a pod, with and without a target container", () => {
+      const pod = { action: "debug", kind: "Pod", namespace: "shop", name: "web-0", context: "prod", image: "busybox" } as const;
+      expect(toKubectl(pod)).toBe("kubectl debug -it web-0 --image=busybox -n shop --context prod -- /bin/sh");
+      expect(toKubectl({ ...pod, target: "app" })).toBe(
+        "kubectl debug -it web-0 --image=busybox --target=app -n shop --context prod -- /bin/sh",
+      );
+      // The image is typed by hand, so it is quoted like any other free text.
+      expect(toKubectl({ ...pod, image: "a; rm -rf /" }, false)).toContain('--image="a; rm -rf /"');
+    });
+
     it("leaves --context off a command run in a terminal already scoped to the cluster", () => {
       // The app's name for a duplicate-named context is not the name that
       // shell's kubeconfig holds it under, so naming it there would fail.

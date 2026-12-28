@@ -20,7 +20,8 @@ export interface KubectlInput {
     | "cronjob-suspend"
     | "cronjob-resume"
     | "cronjob-trigger"
-    | "port-forward";
+    | "port-forward"
+    | "debug";
   kind: string;
   name: string;
   context: string;
@@ -31,6 +32,10 @@ export interface KubectlInput {
   replicas?: number;
   /** For rollout-undo: the revision to roll back to (#389). */
   revision?: number;
+  /** For debug: the image of the container to attach. */
+  image?: string;
+  /** For debug: the container whose processes it shares; none when absent. */
+  target?: string;
   /** For port-forward: the local machine's port. */
   localPort?: number;
   /** For port-forward: the port on the target pod/service. */
@@ -135,7 +140,7 @@ function shellQuote(value: string, what: string, windows: boolean): string {
  * `KubectlPreview`'s `note` prop).
  */
 export function toKubectl(input: KubectlInput, windows: boolean = IS_WINDOWS): string {
-  const { action, kind, name, context, namespace, output, replicas, revision, localPort, remotePort, scoped } = input;
+  const { action, kind, name, context, namespace, output, replicas, revision, localPort, remotePort, image, target, scoped } = input;
   // Prefer the authoritative kind→resource table (mirrors the backend's own
   // GVR mapping) over a bare lowercase, which drifts for kinds whose plural
   // isn't just "+s" (Ingress → ingresses). Falls back to lowercasing for
@@ -206,6 +211,11 @@ export function toKubectl(input: KubectlInput, windows: boolean = IS_WINDOWS): s
       parts.push("drain", qName, "--ignore-daemonsets", "--delete-emptydir-data", "--force");
       break;
 
+    case "debug":
+      parts.push("debug", "-it", qName, `--image=${shellQuote(image ?? "", "image", windows)}`);
+      if (target) parts.push(`--target=${shellQuote(target, "container", windows)}`);
+      break;
+
     case "cronjob-suspend":
       // Double-quoted with escaped inner quotes, not single-quote wrapped:
       // this form is valid in bash/zsh/PowerShell *and* cmd.exe.
@@ -232,6 +242,8 @@ export function toKubectl(input: KubectlInput, windows: boolean = IS_WINDOWS): s
   }
 
   if (!scoped) parts.push("--context", shellQuote(context, "context", windows));
+  // Last: everything after `--` is the container's own command.
+  if (action === "debug") parts.push("--", "/bin/sh");
 
   if (output) {
     parts.push("-o", output);
