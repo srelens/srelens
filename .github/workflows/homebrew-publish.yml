@@ -1,6 +1,6 @@
 name: Publish Homebrew
 
-# Pushes the srectl formula to the tap. Called by the release workflow
+# Pushes the srectl formula and desktop cask to the tap. Called by the release workflow
 # after a stable release goes public, and runnable BY HAND for any already
 # published version.
 #
@@ -8,9 +8,9 @@ name: Publish Homebrew
 # pipeline, a failed push could only be retried by cutting another release,
 # which is how AUR sat four versions behind before it was separated.
 #
-# A tap carries exactly ONE version of a formula — `brew install` gets whatever
-# it currently points at — so this takes a single version rather than a list.
-# There is no back-catalogue to fill in.
+# A tap carries exactly ONE current version of each package — `brew install`
+# gets whatever it points at — so this takes a single version rather than a
+# list. There is no back-catalogue to fill in.
 on:
   workflow_call:
     inputs:
@@ -35,7 +35,7 @@ concurrency:
 
 jobs:
   publish:
-    name: publish Homebrew (srectl)
+    name: publish Homebrew (desktop + srectl)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,23 +112,27 @@ jobs:
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Publishing srectl ${VERSION}"
+          echo "Publishing srelens and srectl ${VERSION}"
 
-      # Rendering reads the release's own SHA256SUMS, so a release that is
-      # missing the TUI archives fails here with that said plainly, rather than
-      # producing a formula that 404s on a user's machine.
-      - name: Render the formula
+      # Both renders read the checksums the release published, so a release that
+      # is missing the TUI archives or a DMG fails here with that said plainly,
+      # rather than producing a package that 404s on a user's machine.
+      - name: Render the formula and the cask
         id: render
         if: steps.gate.outputs.publish == 'true'
         shell: bash
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p _tap/Formula
+          mkdir -p _tap/Formula _tap/Casks
           node packaging/homebrew/render.mjs "$VERSION" --out _tap/Formula/srectl.rb
+          node packaging/homebrew/render-cask.mjs "$VERSION" --out _tap/Casks/srelens.rb
           echo "--- rendered formula ---"
           cat _tap/Formula/srectl.rb
+          echo "--- rendered cask ---"
+          cat _tap/Casks/srelens.rb
 
       - name: Push to the tap
         if: steps.gate.outputs.publish == 'true'
@@ -151,8 +155,9 @@ jobs:
           git config --global user.email "noreply@github.com"
 
           git clone --depth 1 "https://github.com/${TAP_REPO}.git" tap
-          mkdir -p tap/Formula
+          mkdir -p tap/Formula tap/Casks
           cp _tap/Formula/srectl.rb tap/Formula/srectl.rb
+          cp _tap/Casks/srelens.rb tap/Casks/srelens.rb
           cd tap
 
           # The formula used to be Formula/srelens-tui.rb. Drop it in the same
@@ -181,19 +186,19 @@ jobs:
           # "already carries" and exit without publishing anything. That is the
           # one run where being wrong matters most: the install command has just
           # been advertised and nothing is behind it.
-          git add Formula/srectl.rb
+          git add Formula/srectl.rb Casks/srelens.rb
 
           # Nothing to do is a success, not a failure: re-running the publish
           # for a version already on the tap should be a no-op rather than an
           # empty commit or a red run.
           if git diff --cached --quiet; then
-            echo "The tap already carries srectl ${VERSION} — nothing to push."
+            echo "The tap already carries srelens and srectl ${VERSION} — nothing to push."
             exit 0
           fi
 
-          git commit -m "srectl ${VERSION}"
+          git commit -m "srelens and srectl ${VERSION}"
           git push
-          echo "Pushed srectl ${VERSION} to ${TAP_REPO}."
+          echo "Pushed srelens and srectl ${VERSION} to ${TAP_REPO}."
 
       - name: Clean up credentials
         if: always()

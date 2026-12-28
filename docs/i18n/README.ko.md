@@ -47,6 +47,7 @@
 <p align="center">
   <a href="https://github.com/srelens/srelens/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/srelens/srelens?display_name=release&label=release&color=22c55e"></a>
   <a href="https://github.com/srelens/srelens/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/srelens/srelens/total?label=downloads&color=3b82f6"></a>
+  <a href="https://github.com/srelens/homebrew-tap"><img alt="Homebrew cask version" src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsrelens%2Fhomebrew-tap%2Fmain%2FCasks%2Fsrelens.rb&search=version%20%22%28%5B%5E%22%5D%2B%29%22&replace=%241&label=homebrew&logo=homebrew&logoColor=white&color=14b8a6"></a>
   <a href="https://aur.archlinux.org/packages/srelens-bin"><img alt="AUR version" src="https://img.shields.io/aur/version/srelens-bin?label=aur&logo=archlinux&logoColor=white&color=1793d1"></a>
   <a href="../../LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/srelens/srelens?color=675e80"></a>
   <a href="https://github.com/srelens/srelens/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/srelens/srelens/actions/workflows/ci.yml/badge.svg?branch=dev"></a>
@@ -226,6 +227,12 @@ srectl --help               # 전체 플래그 보기
 | macOS | Apple Silicon 및 Intel용 `.dmg` | Developer ID 서명 및 공증(notarization) 완료 |
 | Linux | `.AppImage`, `.deb`, `.rpm`, 그리고 AUR의 [`srelens-bin`](https://aur.archlinux.org/packages/srelens-bin) | AppImage는 앱 내 업데이터를 지원합니다 |
 | Windows | `.exe`, `.msi` | 코드 서명이 아직 로드맵 단계이므로 Windows에서 SmartScreen 경고가 표시될 수 있습니다 |
+
+macOS(Homebrew):
+
+```bash
+brew install --cask srelens/tap/srelens
+```
 
 ### 터미널 UI
 
