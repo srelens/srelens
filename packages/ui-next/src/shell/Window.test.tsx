@@ -2584,7 +2584,7 @@ it("shows saved display names on tabs while retaining the real context for opera
   expect(store.currentWorkspace().tabs.find(tab => tab.route === "/k/pods")?.sub).toBe("prod");
   act(() => { screen.getByRole("tab", { name: "Pods · Production Europe, context prod" }).focus(); });
   expect((await screen.findByRole("tooltip")).textContent).toContain("prod");
-  expect(await screen.findByPlaceholderText("Ask about PE / pods")).toBeDefined();
+  expect(await screen.findByPlaceholderText("Ask about PE / pods, or type / to search")).toBeDefined();
   act(() => setMark("prod", { ...defaultMark("prod"), name: "Production East" }));
   expect(screen.getByRole("tab", { name: "Pods · Production East, context prod" })).toBeDefined();
 });

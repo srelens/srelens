@@ -449,6 +449,12 @@ Press **Cmd/Ctrl-K** to open the command palette. It offers your **recent** pick
 (pods, deployments, services, config, and more, indexed when you open the
 palette). Selecting a view opens its tab; selecting a resource opens its detail.
 
+In the new design, **Cmd/Ctrl-K** puts the cursor in the bar along the bottom of
+the window. Start with **/** to search: `/deployments` opens a list or a screen,
+`/checkout-api` finds an object by name, and `/po checkout` or `/svc checkout`
+narrows it to one kind. The arrow keys choose a row and **Enter** opens it. Without
+the **/** it is a question for the agent, which needs the desktop app.
+
 ## Keyboard shortcuts
 
 Press **?** anywhere outside a text field for the full list, grouped by where
