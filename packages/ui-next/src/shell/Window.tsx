@@ -66,6 +66,8 @@ import { isClusterScopedRoute, keepsManagementWhenPaused, tabDetail } from "../l
 import { flushSave, installFlushOnUnload, loadTabsState, scheduleSave } from "../lib/tabsPersist";
 import {
   activateTab,
+  goBack,
+  goForward,
   closeAll,
   closeOthers,
   closeTab,
@@ -706,6 +708,10 @@ export function Window({
         return cycleTab(-1);
       case "next-tab":
         return cycleTab(1);
+      case "back":
+        return goBack();
+      case "forward":
+        return goForward();
       case "select-tab":
         return selectIndex(action.index);
       case "console":

@@ -52,8 +52,73 @@ function cur(): TabsState {
 
 function emit(next: TabsState) {
   if (next === cur()) return;
+  // The tab the session started on, which no change of tab ever arrived at.
+  if (history().at < 0) recordVisit();
   _state = next;
+  recordVisit();
   for (const l of listeners) l();
+}
+
+/**
+ * The tabs that have been on screen, oldest first, and where in that list the
+ * reader is: what Back and Forward walk. Recorded here because every way of
+ * changing the active tab ends in {@link emit}. Ids only, and for this session
+ * only: a tab closed since is not in the strip and is stepped over.
+ *
+ * One list per strip, which is a workspace on one cluster. With one for the
+ * window, a look at another workspace dropped the way forward in this one.
+ */
+const histories = new Map<string, { visited: string[]; at: number }>();
+const VISITED_CAP = 100;
+
+function history() {
+  const w = currentWorkspace();
+  const strip = JSON.stringify([w?.id, w?.activeCluster]);
+  let held = histories.get(strip);
+  if (!held) histories.set(strip, (held = { visited: [], at: -1 }));
+  return held;
+}
+
+function recordVisit() {
+  const h = history();
+  const id = currentWorkspace()?.activeId;
+  // Already there: nothing moved, or Back and Forward moved here themselves.
+  if (id === undefined || id === h.visited[h.at]) return;
+  h.visited = [...h.visited.slice(0, h.at + 1), id].slice(-VISITED_CAP);
+  h.at = h.visited.length - 1;
+}
+
+/** The nearest place in the strip's history to go to in one direction, or -1. */
+function nextVisit(delta: 1 | -1): number {
+  const w = currentWorkspace();
+  const { visited, at } = history();
+  for (let i = at + delta; i >= 0 && i < visited.length; i += delta) {
+    if (visited[i] !== w.activeId && w.tabs.some((t) => t.id === visited[i])) return i;
+  }
+  return -1;
+}
+
+function visit(delta: 1 | -1): void {
+  const at = nextVisit(delta);
+  if (at < 0) return;
+  const h = history();
+  // Moved first, so that activating the tab does not count as a new visit.
+  h.at = at;
+  activateTab(h.visited[at]);
+}
+
+export const goBack = (): void => visit(-1);
+export const goForward = (): void => visit(1);
+
+const canGoBack = () => nextVisit(-1) >= 0;
+const canGoForward = () => nextVisit(1) >= 0;
+
+/** Whether there is anywhere to go, each way. */
+export function useTabHistory(): { back: boolean; forward: boolean } {
+  return {
+    back: useSyncExternalStore(subscribe, canGoBack, canGoBack),
+    forward: useSyncExternalStore(subscribe, canGoForward, canGoForward),
+  };
 }
 
 export function getState(): TabsState {

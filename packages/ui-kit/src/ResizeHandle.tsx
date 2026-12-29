@@ -113,6 +113,8 @@ export function ResizeHandle({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    // Alt with an arrow is the window going back or forward.
+    if (event.altKey) return;
     // Inverted with the edge, for the same reason the drag is: the key that
     // moves the edge outward is the one that widens the pane.
     const wider = edge === "top" ? "ArrowUp" : edge === "left" ? "ArrowLeft" : "ArrowRight";

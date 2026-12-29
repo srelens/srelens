@@ -236,6 +236,10 @@ export function TabStrip({
   const moved = useRef<{ id: string; to: number; focus: boolean } | null>(null);
   const titleCounts = counts(tabs.map(tab => tab.title));
   const spokenNames = distinctTabNames(tabs);
+  // The cluster is written on the tabs only while they are on different ones.
+  // On a strip that is all one cluster it is the same word on every tab, and
+  // it took the room the titles needed. The name and the tooltip keep it.
+  const mixed = new Set(tabs.filter((t) => filled(t.sub)).map((t) => t.context ?? t.sub)).size > 1;
   const controlName = (tab: StripTab, index: number) =>
     (titleCounts.get(tab.title) ?? 0) > 1 ? spokenNames[index] : tab.title;
   useEffect(() => {
@@ -357,6 +361,8 @@ export function TabStrip({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    // Alt with an arrow is the window's, for going back.
+    if (event.altKey) return;
     // From the tab the focus is on, not from `activeId`: with manual activation
     // those differ by design, and the close button inside a tab can be the
     // focus too — its keys are not the strip's.
@@ -495,7 +501,7 @@ export function TabStrip({
                 </span>
               )}
               <span className="tab-title truncate">{tab.title}</span>
-              {filled(tab.sub) && (
+              {mixed && filled(tab.sub) && (
                 <span data-slot="tab-cluster-identity" className="tab-cluster-identity">
                   <span className="tab-sub">{tab.sub}</span>
                   <ClusterColor tab={tab} />

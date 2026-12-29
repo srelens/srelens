@@ -30,6 +30,8 @@ const WINDOW_ACTIONS: ReadonlyArray<{ type: WindowAction["type"]; label: string 
   { type: "reopen-tab", label: "Reopen the last closed tab" },
   { type: "prev-tab", label: "Previous tab" },
   { type: "next-tab", label: "Next tab" },
+  { type: "back", label: "Back to the tab before" },
+  { type: "forward", label: "Forward again" },
   { type: "select-tab", label: "Jump to a tab" },
   { type: "zoom-in", label: "Zoom in" },
   { type: "zoom-out", label: "Zoom out" },

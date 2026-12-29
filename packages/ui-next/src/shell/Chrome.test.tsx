@@ -353,6 +353,33 @@ describe("Chrome", () => {
    * which is how every workspace starts. `Window`'s suite proves it end to
    * end; this pins the bar itself, so editing `Chrome` alone cannot undo it.
    */
+  describe("back and forward", () => {
+    const button = (name: string) => screen.queryByRole<HTMLButtonElement>("button", { name });
+
+    it("moves through the tabs that were on screen", async () => {
+      openTab("/k/pods");
+      chrome();
+      expect(button("Forward")!.disabled).toBe(true);
+      await userEvent.click(button("Back")!);
+      expect(activeRoute()).toBe("/");
+      expect(button("Back")!.disabled).toBe(true);
+      await userEvent.click(button("Forward")!);
+      expect(activeRoute()).toBe("/k/pods");
+    });
+
+    it("shows the shortcut it is bound to", () => {
+      chrome();
+      expect(button("Back")!.title).toBe("Back  ⌥←");
+    });
+
+    it("is not drawn over a locked window", () => {
+      lockWorkspace();
+      chrome();
+      expect(button("Back")).toBeNull();
+      expect(button("Forward")).toBeNull();
+    });
+  });
+
   describe("while the vault is sealed", () => {
     it("keeps the workspace name as a readout, with nothing to press", () => {
       const id = createWorkspace("Team", ["prod"]);
