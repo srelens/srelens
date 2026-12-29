@@ -202,6 +202,10 @@ export function useUsagePast(subject: UsageSubject, range: PastRange | null): Us
     past: own?.past,
     error: own?.error,
     reading: range !== null && own?.range !== range,
-    retry: () => setAttempt((n) => n + 1),
+    retry: () => {
+      // Looked for again too: it may have moved to another Service or port.
+      known.current = null;
+      setAttempt((n) => n + 1);
+    },
   };
 }

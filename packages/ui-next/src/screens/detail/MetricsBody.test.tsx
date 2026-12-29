@@ -98,6 +98,16 @@ describe("history from Prometheus", () => {
     expect(screen.queryByText("Could not read Prometheus")).toBeNull();
   });
 
+  it("looks for Prometheus again on Retry, since it may have moved", async () => {
+    core.prometheusQueryRange.mockResolvedValue({ error: 'ApiError: services "prometheus" not found: NotFound' });
+    show(pod());
+    await screen.findByText("Could not read Prometheus");
+    core.prometheusDiscover.mockResolvedValue({ candidates: [{ namespace: "monitoring", service: "moved", port: 9090, flavour: "prometheus" }] });
+    core.prometheusQueryRange.mockImplementation(full);
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/from Prometheus \(monitoring\/moved\)/)).toBeDefined();
+  });
+
   it("tells a Prometheus with nothing for this pod from one that failed", async () => {
     core.prometheusQueryRange.mockResolvedValue({ series: [] });
     show(pod());
@@ -129,6 +139,17 @@ describe("history from Prometheus", () => {
     expect(screen.queryByText(/Looking for older readings/)).toBeNull();
     expect(screen.queryByRole("radio")).toBeNull();
     expect(core.prometheusQueryRange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["is still looking", () => core.prometheusQueryRange.mockReturnValue(new Promise(() => {})), /Looking for older readings in Prometheus…/],
+    ["found none", () => core.prometheusDiscover.mockResolvedValue({ candidates: [] }), /No Prometheus was found in this cluster/],
+  ])("says it %s when there are no live readings either", async (_, prometheus, words) => {
+    core.podMetrics.mockResolvedValue({ metrics: [] });
+    prometheus();
+    show(pod());
+    expect(await screen.findByText("No usage reported")).toBeDefined();
+    expect(await screen.findByText(words)).toBeDefined();
   });
 
   it("says when it could not look for a Prometheus, which is not the same as there being none", async () => {
@@ -214,6 +235,11 @@ describe("a pod's Metrics tab", () => {
     recordUsage("dev", [{ key: "shop/web-0", cpu: 200, memory: 90 }]);
     answer({ metrics: [reading("web-0", 400, 100)] });
     await waitFor(() => expect(stats()[0]).toContain(localized("latest 0.2 cores")));
+  });
+
+  it("says there is no usage when the only reading is of the pod of the same name before it", async () => {
+    show(pod({ creationTimestamp: new Date(Date.now() + MIN).toISOString() }));
+    expect(await screen.findByText("No usage reported")).toBeDefined();
   });
 
   it("tells a pod with no reading yet from a read that failed", async () => {

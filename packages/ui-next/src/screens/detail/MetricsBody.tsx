@@ -188,20 +188,31 @@ function Live({ kind, object, usage, older }: { kind: string; object: K8sObject;
   const failure = usage.status === "error" && (
     <FailureAlert title="Could not read usage" error={usage.error} onRetry={usage.retry} className="m-3" />
   );
+  const olderNote =
+    older === "looking"
+      ? "Looking for older readings in Prometheus…"
+      : older === "none"
+        ? "No Prometheus was found in this cluster, so there is nothing older."
+        : undefined;
   if (samples.length === 0) {
-    if (failure) return failure;
-    if (usage.status === "loading") return <LoadingState label="Reading usage" />;
     return (
-      <EmptyState
-        title="No usage reported"
-        hint={
-          usage.pods?.total === 0
-            ? "It has no pods right now."
-            : workload
-              ? "metrics-server has no reading for any of its pods. A new pod takes about a minute to get one."
-              : `metrics-server has no reading for this ${kind.toLowerCase()}. A new one takes about a minute to appear.`
-        }
-      />
+      <>
+        {failure}
+        {usage.status === "loading" && <LoadingState label="Reading usage" />}
+        {!failure && usage.status !== "loading" && (
+          <EmptyState
+            title="No usage reported"
+            hint={
+              usage.pods?.total === 0
+                ? "It has no pods right now."
+                : workload
+                  ? "metrics-server has no reading for any of its pods. A new pod takes about a minute to get one."
+                  : `metrics-server has no reading for this ${kind.toLowerCase()}. A new one takes about a minute to appear.`
+            }
+          />
+        )}
+        {olderNote && <p className={NOTE}>{olderNote}</p>}
+      </>
     );
   }
 
@@ -215,8 +226,7 @@ function Live({ kind, object, usage, older }: { kind: string; object: K8sObject;
       )}
       <p className={NOTE}>
         {coverage(samples, usage)}
-        {older === "looking" && " Looking for older readings in Prometheus…"}
-        {older === "none" && " No Prometheus was found in this cluster, so there is nothing older."}
+        {olderNote && ` ${olderNote}`}
       </p>
       <Charts
         kind={kind}
