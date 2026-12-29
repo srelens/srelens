@@ -74,6 +74,16 @@ describe("recordUsage", () => {
     expect(slow.get("shop/web-0")?.map((s) => s.cpu)).toEqual([120, 150, 80]);
   });
 
+  it("keeps both of two overlapping reads that come back in the order they were asked for", () => {
+    recordUsage("dev", one(120), T0 + 8 * S, T0);
+    const out = recordUsage("dev", one(150), T0 + 9 * S, T0 + 6 * S);
+    // Each at the time it was asked for, so how long an answer took moves no point.
+    expect(out.get("shop/web-0")).toEqual([
+      { at: T0, cpu: 120, memory: 100 },
+      { at: T0 + 6 * S, cpu: 150, memory: 100 },
+    ]);
+  });
+
   it("keeps an hour, as one reading a minute once they are ten minutes old", () => {
     const MIN = 60 * S;
     for (let t = 0; t <= 90 * MIN; t += 10 * S) recordUsage("dev", one(t / S), T0 + t);
