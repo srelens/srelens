@@ -1353,6 +1353,9 @@
     gap: 0.4rem;
     min-width: 108px;
     max-width: 220px;
+    /* As wide as its title: a full strip scrolls instead of squeezing every
+       tab to the minimum, where eleven of them could not show their names. */
+    flex-shrink: 0;
     padding: 0 0.5rem 0 0.65rem;
     border-right: 1px solid var(--rule);
     font-size: 0.75rem;
@@ -1367,7 +1370,7 @@
      resource peek runs 260-640 with a 352 default, so the strip scrolled
      sideways at every ordinary width. Scoped by the attribute only `Tabs`
      emits, so `TabStrip` keeps the minimum it was written for. (#331) */
-  .tabstrip[data-variant] .tab { min-width: 0; }
+  .tabstrip[data-variant] .tab { min-width: 0; flex-shrink: 1; }
 
   /* The third tab skin. The window chrome fills its active tab and the peek
      raises a pill; a page does neither — the words sit on the surface and the

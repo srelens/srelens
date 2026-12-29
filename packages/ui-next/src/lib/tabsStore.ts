@@ -52,8 +52,61 @@ function cur(): TabsState {
 
 function emit(next: TabsState) {
   if (next === cur()) return;
+  // The tab the session started on, which no change of tab ever arrived at.
+  if (visitAt < 0) recordVisit();
   _state = next;
+  recordVisit();
   for (const l of listeners) l();
+}
+
+/**
+ * The tabs that have been on screen, oldest first, and where in that list the
+ * reader is: what Back and Forward walk. Recorded here because every way of
+ * changing the active tab ends in {@link emit}. Ids only, and for this session
+ * only: a tab closed since, or one on another cluster's strip or in another
+ * workspace, is not in the current strip and is stepped over.
+ */
+let visited: string[] = [];
+let visitAt = -1;
+const VISITED_CAP = 100;
+
+function recordVisit() {
+  const id = currentWorkspace()?.activeId;
+  // Already there: nothing moved, or Back and Forward moved here themselves.
+  if (id === undefined || id === visited[visitAt]) return;
+  visited = [...visited.slice(0, visitAt + 1), id].slice(-VISITED_CAP);
+  visitAt = visited.length - 1;
+}
+
+/** The nearest place in {@link visited} to go to in one direction, or -1. */
+function nextVisit(delta: 1 | -1): number {
+  const w = currentWorkspace();
+  for (let i = visitAt + delta; i >= 0 && i < visited.length; i += delta) {
+    if (visited[i] !== w.activeId && w.tabs.some((t) => t.id === visited[i])) return i;
+  }
+  return -1;
+}
+
+function visit(delta: 1 | -1): void {
+  const at = nextVisit(delta);
+  if (at < 0) return;
+  // Moved first, so that activating the tab does not count as a new visit.
+  visitAt = at;
+  activateTab(visited[at]);
+}
+
+export const goBack = (): void => visit(-1);
+export const goForward = (): void => visit(1);
+
+const canGoBack = () => nextVisit(-1) >= 0;
+const canGoForward = () => nextVisit(1) >= 0;
+
+/** Whether there is anywhere to go, each way. */
+export function useTabHistory(): { back: boolean; forward: boolean } {
+  return {
+    back: useSyncExternalStore(subscribe, canGoBack, canGoBack),
+    forward: useSyncExternalStore(subscribe, canGoForward, canGoForward),
+  };
 }
 
 export function getState(): TabsState {
