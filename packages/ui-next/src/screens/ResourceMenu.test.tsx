@@ -48,6 +48,7 @@ const {
   rolloutUndo,
   listReplicaSets,
   evictPod,
+  debugPod,
   cronjobSetSuspend,
   cronjobTriggerNow,
   getObject,
@@ -66,6 +67,7 @@ const {
     rolloutUndo: vi.fn(async (): Promise<ActionResult> => ({ ok: true })),
     listReplicaSets: vi.fn(async (): Promise<{ replicasets?: Revision[]; error?: string }> => ({ replicasets: [] })),
     evictPod: vi.fn(async (): Promise<ActionResult> => ({ ok: true })),
+    debugPod: vi.fn(async (): Promise<{ container?: string; error?: string }> => ({ container: "debugger-1" })),
     cronjobSetSuspend: vi.fn(async (): Promise<ActionResult> => ({ ok: true })),
     cronjobTriggerNow: vi.fn(async (): Promise<{ jobName?: string; error?: string }> => ({
       jobName: "nightly-manual-1",
@@ -140,6 +142,7 @@ vi.mock("@srelens/core", async (importOriginal) => {
   rolloutUndo,
   listReplicaSets,
   evictPod,
+  debugPod,
   cronjobSetSuspend,
   cronjobTriggerNow,
   getObject,
@@ -218,12 +221,13 @@ describe("useRowMenu", () => {
   it("offers logs, a shell and a forward on a pod, and none of them on a ConfigMap", () => {
     const podLabels = menuItems(POD_ARGS, POD_ROW).map((i) => (i.kind === "sep" ? "—" : i.label));
     expect(podLabels).toEqual(
-      expect.arrayContaining(["Open in new tab", "Follow logs", "Open shell", "Port forward", "Edit", "Copy as kubectl", "Evict", "Delete"]),
+      expect.arrayContaining(["Open in new tab", "Follow logs", "Open shell", "Debug container", "Port forward", "Edit", "Copy as kubectl", "Evict", "Delete"]),
     );
 
     const cmLabels = menuItems(CM_ARGS, CM_ROW).map((i) => (i.kind === "sep" ? "—" : i.label));
     expect(cmLabels).not.toContain("Follow logs");
     expect(cmLabels).not.toContain("Open shell");
+    expect(cmLabels).not.toContain("Debug container");
     expect(cmLabels).not.toContain("Port forward");
     expect(cmLabels).not.toContain("Evict");
     // Edit, Open in new tab and Delete are not gated by KindActions at all —
@@ -504,6 +508,93 @@ describe("useRowMenu", () => {
     await waitFor(() => expect(getObject).toHaveBeenCalled());
     expect(startPodSession).not.toHaveBeenCalled();
     expect(store.currentWorkspace().tabs.some((t) => t.route === "/terminals")).toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  /** `app` runs, `job` has stopped, `proxy` is a native sidecar, and `debugger-0` an earlier debug container. */
+  const RUNNING_POD = {
+    object: {
+      spec: {
+        containers: [{ name: "job" }, { name: "app" }],
+        initContainers: [{ name: "proxy", restartPolicy: "Always" }],
+        ephemeralContainers: [{ name: "debugger-0" }],
+      },
+      status: {
+        containerStatuses: [{ name: "app", state: { running: {} } }, { name: "job", state: { terminated: {} } }],
+        initContainerStatuses: [{ name: "proxy", state: { running: {} } }],
+        ephemeralContainerStatuses: [{ name: "debugger-0", state: { running: {} } }],
+      },
+    },
+  };
+
+  it("attaches a debug container to a pod once confirmed, and opens a shell in it", async () => {
+    getObject.mockResolvedValueOnce(RUNNING_POD);
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Debug container" }));
+
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(debugPod).not.toHaveBeenCalled();
+    expect(dialog.getByText(/stays until the pod is replaced/)).toBeTruthy();
+    // Only what is running has processes to share, a sidecar included. Not a
+    // debug container: the API server refuses one as a target.
+    const target = dialog.getByRole("combobox", { name: "See the processes of" });
+    expect(target.textContent).toBe("app");
+    await userEvent.click(target);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["No container", "app", "proxy"]);
+    await userEvent.keyboard("{Escape}");
+    expect(
+      dialog.getByText("kubectl debug -it web-0 --image=busybox --target=app -n kube-system --context prod -- /bin/sh"),
+    ).toBeTruthy();
+
+    await userEvent.clear(dialog.getByLabelText("Image"));
+    await userEvent.type(dialog.getByLabelText("Image"), "nicolaka/netshoot");
+    await userEvent.click(dialog.getByRole("button", { name: "Attach and open shell" }));
+
+    await waitFor(() => expect(debugPod).toHaveBeenCalledWith("prod", "kube-system", "web-0", "nicolaka/netshoot", "app"));
+    await waitFor(() =>
+      expect(startPodSession).toHaveBeenCalledWith({
+        context: "prod",
+        namespace: "kube-system",
+        pod: "web-0",
+        container: "debugger-1",
+      }),
+    );
+    expect(store.currentWorkspace().tabs.some((t) => t.route === "/terminals")).toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("shares no container's processes when none is chosen, and attaches nothing without an image", async () => {
+    getObject.mockResolvedValueOnce(RUNNING_POD);
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Debug container" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(dialog.getByRole("combobox", { name: "See the processes of" }));
+    await userEvent.click(screen.getByRole("option", { name: "No container" }));
+    await userEvent.clear(dialog.getByLabelText("Image"));
+    await userEvent.click(dialog.getByRole("button", { name: "Attach and open shell" }));
+    expect(dialog.getByText("Enter an image.")).toBeTruthy();
+    expect(debugPod).not.toHaveBeenCalled();
+
+    await userEvent.type(dialog.getByLabelText("Image"), "busybox");
+    await userEvent.click(dialog.getByRole("button", { name: "Attach and open shell" }));
+    await waitFor(() => expect(debugPod).toHaveBeenCalledWith("prod", "kube-system", "web-0", "busybox", null));
+  });
+
+  it("keeps the debug dialog up with the reason when the container is refused, and opens no shell", async () => {
+    debugPod.mockResolvedValueOnce({ error: "admission webhook denied the request" });
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Debug container" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(dialog.getByRole("button", { name: "Attach and open shell" }));
+    expect(await dialog.findByText(/admission webhook denied/)).toBeTruthy();
+    expect(startPodSession).not.toHaveBeenCalled();
+  });
+
+  it("asks nothing about a debug container on a pod it could not read", async () => {
+    getObject.mockResolvedValueOnce({ error: "pods \"web-0\" is forbidden" });
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Debug container" }));
+    await waitFor(() => expect(getObject).toHaveBeenCalled());
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -1222,6 +1313,16 @@ describe("useRowMenu — the cluster the row was picked on", () => {
     expect(evictPod).toHaveBeenCalledWith(PINNED, "default", "checkout");
   });
 
+  it("debugs the pod on the cluster it was picked on", async () => {
+    const podArgs = (context: string): UseRowMenuArgs => ({ context, kind: "Pod", actions: { shell: true } });
+    await pickThenMove("Debug container", podArgs);
+    await userEvent.click(tickFor("attach"));
+    await userEvent.click(box().getByRole("button", { name: "Attach and open shell" }));
+    await waitFor(() => expect(debugPod).toHaveBeenCalledTimes(1));
+    expect(debugPod).toHaveBeenCalledWith(PINNED, "default", "checkout", "busybox", null);
+    await waitFor(() => expect(startPodSession).toHaveBeenCalledWith(expect.objectContaining({ context: PINNED })));
+  });
+
   it("suspends on the cluster the CronJob was picked on, and says which way in the tick", async () => {
     const cronArgs = (context: string): UseRowMenuArgs => ({ context, kind: "CronJob", actions: { suspend: true } });
     await pickThenMove("Suspend", cronArgs);
@@ -1443,6 +1544,15 @@ describe("useRowMenu — on a protected cluster (#101)", () => {
     await userEvent.click(box().getByRole("button", { name: "Uncordon" }));
     await waitFor(() => expect(cordonNode).toHaveBeenLastCalledWith("prod", "worker-1", false));
     expect(startLocalSession).not.toHaveBeenCalled();
+  });
+
+  it("asks for the cluster's name before attaching a debug container", async () => {
+    render(<Harness args={POD_ARGS} row={POD_ROW} />);
+    await userEvent.click(screen.getByRole("button", { name: "Debug container" }));
+    await screen.findByRole("dialog");
+    await userEvent.click(box().getByRole("button", { name: "Attach and open shell" }));
+    expect(box().getByText("Type prod to confirm.")).toBeTruthy();
+    expect(debugPod).not.toHaveBeenCalled();
   });
 
   it("asks for the cluster's name before opening a shell, even in a one-container pod", async () => {

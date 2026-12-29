@@ -1928,7 +1928,7 @@ data:
       );
       await waitFor(() => expect(getByRole("tab", { name: "Overview" })).toBeDefined());
 
-      expect(toolNames()).toEqual(["Logs", "Shell", "Forward", "Edit", "Copy as kubectl", "Evict", "Delete", "Ask"]);
+      expect(toolNames()).toEqual(["Logs", "Shell", "Forward", "Edit", "Debug container", "Copy as kubectl", "Evict", "Delete", "Ask"]);
     });
 
     it("sizes Ask like the tools beside it rather than across the row", async () => {
@@ -2054,7 +2054,7 @@ data:
 
       const asPeek = render(<ResourceDetailView {...props} peek={{ onClose: vi.fn(), onOpenTab: vi.fn() }} />);
       await waitFor(() => expect(asPeek.getByRole("tab", { name: "Overview" })).toBeDefined());
-      expect(toolNames()).toEqual(["Logs", "Shell", "Forward", "Edit", "Copy as kubectl", "Evict", "Delete", "Ask"]);
+      expect(toolNames()).toEqual(["Logs", "Shell", "Forward", "Edit", "Debug container", "Copy as kubectl", "Evict", "Delete", "Ask"]);
       asPeek.unmount();
 
       // The peek draws every action as an icon under the name; the tab keeps

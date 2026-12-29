@@ -23,6 +23,7 @@ export const ROW_ACTION_LABEL = {
   openTab: "Open in new tab",
   logs: "Follow logs",
   shell: "Open shell",
+  debug: "Debug container",
   forward: "Port forward",
   access: "Show access",
   edit: "Edit",
