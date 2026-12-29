@@ -114,10 +114,19 @@ describe("history from Prometheus", () => {
     expect(drawn).toBeGreaterThan(15);
   });
 
+  it("says it is still looking while a slow Prometheus keeps it waiting", async () => {
+    core.prometheusQueryRange.mockReturnValue(new Promise(() => {}));
+    show(pod());
+    expect(await screen.findByText(/Looking for older readings in Prometheus…/)).toBeDefined();
+    expect(charts()).toHaveLength(2);
+    expect(screen.queryByText(/No Prometheus was found/)).toBeNull();
+  });
+
   it("offers no ranges without a Prometheus, and says there is none", async () => {
     core.prometheusDiscover.mockResolvedValue({ candidates: [] });
     show(pod());
     expect(await screen.findByText(/No Prometheus was found in this cluster/)).toBeDefined();
+    expect(screen.queryByText(/Looking for older readings/)).toBeNull();
     expect(screen.queryByRole("radio")).toBeNull();
     expect(core.prometheusQueryRange).not.toHaveBeenCalled();
   });

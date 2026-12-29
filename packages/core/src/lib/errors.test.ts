@@ -96,6 +96,17 @@ describe("cleanErrorMessage", () => {
 });
 
 describe("describeError", () => {
+  it.each([
+    // The API server gave up on the Service first, and srelens on the API server.
+    'ServiceUnavailable: error trying to reach service: dial tcp 10.244.2.6:80: i/o timeout',
+    "handler error: prometheus query timed out",
+  ])("blames the service, not the API server, when a proxied one does not answer: %s", (raw) => {
+    const { title, detail } = describeError(raw);
+    expect(title).toBe("Service did not answer");
+    expect(detail).toMatch(/its pods are running/);
+    expect(detail).not.toMatch(/VPN/);
+  });
+
   it("classifies a connection timeout and never leaks the handler prefix", () => {
     const result = describeError("handler error: list namespaces timed out");
     expect(result.title).toBe("Request timed out");

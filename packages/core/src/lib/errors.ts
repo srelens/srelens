@@ -190,6 +190,17 @@ export function describeError(
     };
   }
 
+  // A Service read through the API server's proxy. The API server answered, or
+  // was still waiting on the Service, so its own health is not the question.
+  if (/error trying to reach service|prometheus query timed out/.test(lower)) {
+    return {
+      title: "Service did not answer",
+      detail:
+        "The cluster's API server could not reach the service, or got no answer from it in time. Check that its pods are running and that no network policy keeps the API server out.",
+      raw,
+    };
+  }
+
   if (/timed out|timeout|deadline exceeded/.test(lower)) {
     if (domain === "http") {
       return {

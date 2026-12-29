@@ -174,13 +174,13 @@ export function MetricsBody({ kind, object, context }: { kind: string; object: K
   return (
     <div>
       {header}
-      <Live kind={kind} object={object} usage={usage} noPrometheus={history.found === false} />
+      <Live kind={kind} object={object} usage={usage} older={history.reading && history.found === undefined ? "looking" : history.found === false ? "none" : undefined} />
     </div>
   );
 }
 
 /** What this window has read itself, up to an hour. */
-function Live({ kind, object, usage, noPrometheus }: { kind: string; object: K8sObject; usage: Usage; noPrometheus: boolean }) {
+function Live({ kind, object, usage, older }: { kind: string; object: K8sObject; usage: Usage; older?: "looking" | "none" }) {
   const workload = kind !== "Pod" && kind !== "Node";
   const created = str(asRecord(object.metadata).creationTimestamp) || undefined;
   const samples = ownHistory({ created, usageHistory: usage.samples });
@@ -215,7 +215,8 @@ function Live({ kind, object, usage, noPrometheus }: { kind: string; object: K8s
       )}
       <p className={NOTE}>
         {coverage(samples, usage)}
-        {noPrometheus && " No Prometheus was found in this cluster, so there is nothing older."}
+        {older === "looking" && " Looking for older readings in Prometheus…"}
+        {older === "none" && " No Prometheus was found in this cluster, so there is nothing older."}
       </p>
       <Charts
         kind={kind}
