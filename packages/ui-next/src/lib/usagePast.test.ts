@@ -63,6 +63,11 @@ describe("usageQueries", () => {
       expect(query).toContain('nodename="n1.lan"');
     }
   });
+
+  it("counts a node-exporter that two jobs scrape once", () => {
+    const { cpu } = usageQueries(at("Node", "n1"), hour);
+    expect(cpu).toContain("sum by (instance) (max by (instance, cpu, mode) (rate(node_cpu_seconds_total{");
+  });
 });
 
 describe("readPast", () => {

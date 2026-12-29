@@ -73,7 +73,7 @@ export function usageQueries({ kind, namespace, name }: UsageSubject, { step }: 
         `max(${rate(root("container_cpu_usage_seconds_total", "node"))})`,
         `max(${rate(root("container_cpu_usage_seconds_total", "kubernetes_io_hostname"))})`,
         `max(${rate(`node_cpu_usage_seconds_total{node="${name}"}`)})`,
-        `max(sum by (instance) (${rate('node_cpu_seconds_total{mode!~"idle|iowait|steal"}')}) ${named})`,
+        `max(sum by (instance) (max by (instance, cpu, mode) (${rate('node_cpu_seconds_total{mode!~"idle|iowait|steal"}')})) ${named})`,
       ].join(" or "),
       memory: [
         `max(${root("container_memory_working_set_bytes", "node")})`,
