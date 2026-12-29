@@ -299,9 +299,10 @@ describe("Overview — the problem count", () => {
     open();
 
     // The crash-looping pod, the cordoned node, and the one warning from the last
-    // hour. Core grades a Warning event as danger, so only the node is not critical.
+    // hour. That warning says nothing about how the Deployment is now, so only the
+    // pod is critical.
     await waitFor(() => expect(value("Problems")).toBe("3"));
-    expect(caption("Problems")).toBe("2 critical");
+    expect(caption("Problems")).toBe("1 critical");
     expect(tone("Problems")).toBe("sev");
     expect(core.listEvents).toHaveBeenCalledWith("prod-eu", null);
   });
@@ -322,8 +323,48 @@ describe("Overview — the problem count", () => {
     open();
 
     const listed = deriveProblems({ pods, nodes: NODES, events: events as unknown as EventRow[] });
-    expect(listed.map((row) => row.name).sort()).toEqual(["restarty", "stuck", "stuck", "unready", "worker-1"]);
+    expect(listed.map((row) => row.name).sort()).toEqual(["restarty", "stuck", "unready", "worker-1"]);
     await waitFor(() => expect(value("Problems")).toBe(String(listed.length)));
+  });
+
+  it("does not count a warning about a pod that is fine now", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")]) });
+    core.listEvents.mockResolvedValue({ events: [aWarning("Pod/api-1", "Unhealthy")] });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("0"));
+    expect(caption("Problems")).toBe("none detected");
+  });
+
+  it("still counts a warning about a pod or node it could not look for", async () => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")], { truncated: true }) });
+    core.listNodes.mockResolvedValue({ error: "nodes is forbidden" });
+    core.listEvents.mockResolvedValue({ events: [aWarning("Pod/beyond-the-cut", "BackOff"), aWarning("Node/n9", "NodeNotReady")] });
+    open();
+
+    await waitFor(() => expect(value("Problems")).toBe("2+"));
+  });
+
+  it.each([
+    ["pods", "Pod/new", () => core.podOverview.mockResolvedValue({ error: "pods timed out" })],
+    ["nodes", "Node/new", () => core.listNodes.mockResolvedValue({ error: "nodes timed out" })],
+  ])("counts a new warning while the %s it might clear are from an earlier read", async (_, object, refuse) => {
+    core.podOverview.mockResolvedValue({ pods: anOverview([aPod("api-1", "n1")]) });
+    const first = open();
+    await waitFor(() => expect(value("Problems")).toBe("0"));
+    first.unmount();
+
+    // Later, the list cannot be read again, so the old one is still on screen.
+    // It was taken before this object existed.
+    refuse();
+    core.listEvents.mockResolvedValue({ events: [aWarning(object, "Failed")] });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + CACHE_TTL_MS + 1);
+    try {
+      open();
+      await waitFor(() => expect(value("Problems")).toBe("1"));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("says none are critical when they are all warnings", async () => {
@@ -380,7 +421,7 @@ describe("Overview — the problem count", () => {
     open();
 
     await waitFor(() => expect(value("Problems")).toBe("1+"));
-    expect(caption("Problems")).toBe("1 critical · not everything checked");
+    expect(caption("Problems")).toBe("none critical · not everything checked");
   });
 
   it("drops a warning once it is an hour old, without being reopened", async () => {

@@ -166,6 +166,42 @@ describe("Problems", () => {
     expect(screen.queryByText("web-7d4b")).toBeNull();
   });
 
+  it("lists a recovered pod's warning apart, and does not count it as current", () => {
+    lists.events = listed([event("Pod/healthy", { reason: "Unhealthy" })]) as ResourceList<never>;
+    draw();
+    expect(screen.getByText("2 current problems")).toBeTruthy();
+    expect(screen.getByText("Earlier warnings, healthy or gone now")).toBeTruthy();
+    expect(screen.getByText("healthy")).toBeTruthy();
+  });
+
+  it("does not call a pod recovered while the pods could not be read", () => {
+    lists.pods = listed([], { status: "error", error: "pods forbidden", fresh: false }) as ResourceList<never>;
+    lists.events = listed([event("Pod/web-7d4b", { reason: "BackOff" })]) as ResourceList<never>;
+    draw();
+    expect(screen.queryByText("Earlier warnings, healthy or gone now")).toBeNull();
+    expect(screen.getByText("web-7d4b")).toBeTruthy();
+  });
+
+  // "live" as well: a watch says so again before its replacement list arrives.
+  it.each(["reconnecting", "live"] as const)("does not call a pod gone while the pods are only last-known, watch %s", (watch) => {
+    lists.pods = listed([pod("healthy", "Running", { ready: "1/1" })], { watch, fresh: false, refreshing: true }) as ResourceList<never>;
+    lists.events = listed([event("Pod/started-since", { reason: "BackOff" })]) as ResourceList<never>;
+    draw();
+    expect(screen.queryByText("Earlier warnings, healthy or gone now")).toBeNull();
+    expect(screen.getByText("started-since")).toBeTruthy();
+  });
+
+  it("finds a broken pod by the warning on its row, under Warnings too", async () => {
+    lists.events = listed([event("Pod/web-7d4b", { reason: "BackOff" })]) as ResourceList<never>;
+    draw();
+    expect(screen.getAllByText("web-7d4b")).toHaveLength(1);
+    await userEvent.click(screen.getByRole("tab", { name: "Warnings" }));
+    expect(screen.getByText("web-7d4b")).toBeTruthy();
+    expect(screen.queryByText("worker-2")).toBeNull();
+    await userEvent.type(screen.getByRole("searchbox", { name: "Filter problems" }), "BackOff");
+    expect(screen.getByText("web-7d4b")).toBeTruthy();
+  });
+
   it("opens details with the event's custom group and offers pod logs as a separate quick action", async () => {
     draw();
 

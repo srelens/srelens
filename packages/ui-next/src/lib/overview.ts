@@ -253,7 +253,7 @@ export function useOverviewPods(context: string): OverviewPods {
 
 export interface OverviewProblems {
   /**
-   * How many rows the Problems screen has for the whole cluster, or `null` while
+   * How many current problems the Problems screen has for the whole cluster, or `null` while
    * that is not known: a source has yet to answer, or one was refused and the
    * others found nothing. Never `0` for either.
    */
@@ -312,7 +312,11 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
       nodes: nodeRows.map((row) => row.node),
       events: warnings?.rows ?? [],
       now,
-    });
+      // Not from a list whose refresh failed: it says nothing about an object
+      // that has appeared since.
+      podsKnown: unsettled !== undefined && !truncated && !pods.error,
+      nodesKnown: nodesAnswered && !nodes.error,
+    }).filter((row) => row.severity !== "past");
     const count = rows.length + (readyRestarts ?? []).filter((n) => n >= HIGH_RESTART_COUNT).length;
     return {
       count: count === 0 && (short || unchecked.length > 0) ? null : count,
@@ -320,7 +324,7 @@ export function useOverviewProblems(context: string, pods: OverviewPods, nodes: 
       unchecked,
       truncated: short,
     };
-  }, [pending, unsettled, readyRestarts, truncated, nodeRows, nodesAnswered, warnings, now]);
+  }, [pending, unsettled, readyRestarts, truncated, pods.error, nodeRows, nodesAnswered, nodes.error, warnings, now]);
 
   return { ...counted, error: events.error, stale: events.stale, reload: events.reload };
 }

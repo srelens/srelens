@@ -107,11 +107,11 @@ describe("deriveProblems", () => {
     });
 
     expect(brief(rows)).toEqual([
+      "pod:critical:Pod:checkout/bad-config:CreateContainerConfigError",
+      "pod:critical:Pod:checkout/bad-image:InvalidImageName",
+      "pod:critical:Pod:checkout/create-error:CreateContainerError",
       "pod:critical:Pod:checkout/pull-backoff:ImagePullBackOff",
-      "pod:warning:Pod:checkout/bad-config:CreateContainerConfigError",
-      "pod:warning:Pod:checkout/bad-image:InvalidImageName",
-      "pod:warning:Pod:checkout/create-error:CreateContainerError",
-      "pod:warning:Pod:checkout/pull-error:ErrImagePull",
+      "pod:critical:Pod:checkout/pull-error:ErrImagePull",
     ]);
   });
 
@@ -147,7 +147,7 @@ describe("deriveProblems", () => {
     });
 
     expect(brief(rows.filter((row) => row.source === "pod"))).toEqual([
-      "pod:warning:Pod:checkout/blocked:Pending,FailedScheduling",
+      "pod:critical:Pod:checkout/blocked:Pending,FailedScheduling",
     ]);
   });
 
@@ -215,7 +215,8 @@ describe("deriveProblems", () => {
     expect(rows).toHaveLength(2);
     expect(rows.find((row) => row.kind === "Pod")).toMatchObject({
       source: "event",
-      severity: "critical",
+      // No such pod is listed: it is gone, and so is what the warning was about.
+      severity: "past",
       kind: "Pod",
       namespace: "checkout",
       name: "web-7d4b",
@@ -224,12 +225,103 @@ describe("deriveProblems", () => {
     });
     expect(rows.find((row) => row.kind === "Deployment")).toMatchObject({
       source: "event",
+      // Nothing here says how the object is now, only that it was warned about.
+      severity: "warning",
       group: "acme.io",
       kind: "Deployment",
       name: "api",
       reason: "ReconcileFailed",
       count: 1,
     });
+  });
+
+  it("puts a broken pod's warnings on the pod's own row", () => {
+    const rows = deriveProblems({
+      pods: [pod("bad-image", "ImagePullBackOff", { phase: "Pending", waitingReason: "ImagePullBackOff", restarts: 0 })],
+      nodes: [node("worker-1", { status: "NotReady" })],
+      events: [
+        warning("a", "Pod/bad-image", "Failed", 3, { count: 4, message: "Failed to pull image" }),
+        warning("b", "Pod/bad-image", "BackOff", 1, { count: 2, message: "Back-off pulling image" }),
+        // A Node event is recorded in `default`, though a Node has no namespace.
+        warning("c", "Node/worker-1", "NodeNotReady", 2, { namespace: "default" }),
+      ],
+      now: NOW,
+    });
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ source: "node", name: "worker-1", namespace: "", warning: "NodeNotReady" });
+    expect(rows[1]).toMatchObject({
+      source: "pod",
+      severity: "critical",
+      reason: "ImagePullBackOff",
+      detail: "0/1 ready · 0 restarts · Back-off pulling image",
+      warning: "BackOff + 1 other warning",
+      count: 6,
+    });
+  });
+
+  it("keeps a warning about something that is fine now below everything current", () => {
+    const rows = deriveProblems({
+      pods: [
+        pod("recovered", "Running", { ready: "1/1" }),
+        pod("finished", "Completed", { phase: "Succeeded" }),
+        pod("z-crash", "CrashLoopBackOff"),
+      ],
+      nodes: [node("worker-1")],
+      events: [
+        warning("a", "Pod/recovered", "Unhealthy", 20),
+        warning("b", "Pod/finished", "BackOff", 20),
+        warning("c", "Pod/deleted", "BackOff", 20),
+        warning("d", "Node/worker-1", "Rebooted", 20, { namespace: "default" }),
+      ],
+      now: NOW,
+    });
+
+    expect(brief(rows)).toEqual([
+      "pod:critical:Pod:checkout/z-crash:CrashLoopBackOff",
+      "event:past:Node:/worker-1:Rebooted",
+      "event:past:Pod:checkout/deleted:BackOff",
+      "event:past:Pod:checkout/finished:BackOff",
+      "event:past:Pod:checkout/recovered:Unhealthy",
+    ]);
+  });
+
+  it("keeps a warning current for a pod that has not come up yet", () => {
+    const rows = deriveProblems({
+      pods: [pod("no-volume", "ContainerCreating", { phase: "Pending", waitingReason: "ContainerCreating" })],
+      nodes: [],
+      events: [warning("a", "Pod/no-volume", "FailedMount", 1)],
+      now: NOW,
+    });
+
+    expect(brief(rows)).toEqual(["event:warning:Pod:checkout/no-volume:FailedMount"]);
+  });
+
+  it("does not call a pod or a node fine when its list was not read whole", () => {
+    const rows = deriveProblems({
+      pods: [],
+      nodes: [],
+      events: [
+        warning("a", "Pod/web", "BackOff", 1),
+        warning("b", "Node/worker-1", "NodeNotReady", 1, { namespace: "default" }),
+      ],
+      now: NOW,
+      podsKnown: false,
+      nodesKnown: false,
+    });
+
+    expect(rows.map((row) => row.severity)).toEqual(["warning", "warning"]);
+  });
+
+  it("does not take a custom resource called Pod for the pod of the same name", () => {
+    const rows = deriveProblems({
+      pods: [pod("web", "CrashLoopBackOff")],
+      nodes: [],
+      events: [warning("a", "Pod/web", "ReconcileFailed", 1, { objectApiVersion: "acme.io/v1" })],
+      now: NOW,
+    });
+
+    expect(rows.map((row) => `${row.source}:${row.severity}`)).toEqual(["pod:critical", "event:warning"]);
   });
 
   it("orders critical before warning before unknown, then keeps rows stable by kind, namespace, and name", () => {
