@@ -15,7 +15,7 @@ import { logsRoute } from "../screens/Logs";
 import * as tabsStore from "../lib/tabsStore";
 import { setNamespaces } from "../lib/workspace";
 import { lockWorkspace, resetLock, __setKnownVaultMode } from "./LockGate";
-import { extensionClusterResourceRoute, extensionClusterRoute, extensionRoute, type ClusterContext } from "@srelens/core";
+import { describeError, extensionClusterResourceRoute, extensionClusterRoute, extensionRoute, type ClusterContext } from "@srelens/core";
 
 const {
   useAgentRun,
@@ -89,11 +89,15 @@ vi.mock("../lib/pastedImages", async (orig) => ({
   readImageFile,
 }));
 
+// What the palette searches by name (#305). Empty unless a test fills it.
+const { listResource, listCrds } = vi.hoisted(() => ({ listResource: vi.fn(), listCrds: vi.fn() }));
 vi.mock("@srelens/core", async (orig) => ({
   ...(await orig<typeof import("@srelens/core")>()),
   isTauri,
   listAgents,
   isApplePlatform,
+  listResource,
+  listCrds,
 }));
 
 // Installed apps, for the palette's app commands (#544). Empty unless a test fills it.
@@ -166,6 +170,8 @@ beforeEach(() => {
   // it for `useActiveContext` to resolve.
   tabsStore.setState(defaultState([HARNESS_CTX]));
   resetLock();
+  listResource.mockReset().mockResolvedValue({ items: [] });
+  listCrds.mockReset().mockResolvedValue({ crds: [] });
   isTauri.mockReturnValue(true);
   isApplePlatform.mockReturnValue(true);
   listAgents.mockResolvedValue([
@@ -498,7 +504,7 @@ describe("Console", () => {
     // it is what the prompt is for. It is an attribute, so it is not one of
     // the text nodes counted below.
     expect(screen.getByRole("textbox", { name: "Console prompt" }).getAttribute("placeholder")).toBe(
-      `Ask about ${scope}`,
+      `Ask about ${scope}, or type / to search`,
     );
     // Once on the screen, in the dock's header. The chip that repeated it
     // between the header and the placeholder is gone.
@@ -1109,7 +1115,7 @@ describe("Console", () => {
     const user = userEvent.setup();
     setup();
     await user.type(screen.getByRole("textbox", { name: "Console prompt" }), "/zzzz");
-    expect(await screen.findByText("No command matches. Press ⏎ to ask the agent instead.")).toBeTruthy();
+    expect(await screen.findByText("Nothing matches. Press ⏎ to ask the agent instead.")).toBeTruthy();
   });
 
   it("runs the matched command on Enter, rather than asking it as a question", async () => {
@@ -1185,18 +1191,35 @@ describe("Console", () => {
   });
 
   /**
-   * P1 (#392 review round 7): every dock question begins with `chat_start`,
-   * and the web command dispatcher (`crates/server/src/api_command.rs`) has no
-   * `chat_*` or `agent_list` arm — it answers `404 unknown command`. A prompt
-   * fixed to the bottom of every tab that can only fail is worse than no
-   * prompt. `/agent` carries the explanation, which is where a reader looking
-   * for the agent goes.
+   * The web command dispatcher (`crates/server/src/api_command.rs`) has no
+   * `chat_*` or `agent_list` arm, so a browser is offered the palette and no
+   * question: a prompt that could only fail is worse than none (#392).
    */
-  it("draws no dock at all in the browser, where no question could be answered", () => {
+  it("is the command palette, and offers no question, in the browser", async () => {
     isTauri.mockReturnValue(false);
-    const { container } = setup();
-    expect(screen.queryByRole("textbox", { name: "Console prompt" })).toBeNull();
-    expect(container.querySelector("[data-slot]")).toBeNull();
+    listAgents.mockRejectedValue(new Error("404 unknown command"));
+    const user = userEvent.setup();
+    setup();
+    const input = screen.getByRole("textbox", { name: "Console prompt" });
+    expect(input.getAttribute("placeholder")).toBe("Type / to search or run a command");
+    await user.type(input, "why{Enter}");
+    expect(askAgent).not.toHaveBeenCalled();
+    expect(screen.getByText("The AI Assistant needs the desktop app.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+    // Asked for again: the dock opened, and that is another element.
+    const opened = screen.getByRole("textbox", { name: "Console prompt" });
+    await user.clear(opened);
+    await user.type(opened, "/pods{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/k/pods");
+  });
+
+  it("opens the agent screen for a screen's question in the browser, which is where the reason is", async () => {
+    isTauri.mockReturnValue(false);
+    const user = userEvent.setup();
+    setup();
+    await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
+    expect(tabsStore.activeRoute()).toBe("/agent");
+    expect(askAgent).not.toHaveBeenCalled();
   });
 
   it("does not accept a question while the workspace is covered", () => {
@@ -1341,7 +1364,7 @@ describe("Console — header details", () => {
   it("uses a fallback placeholder before the dock has a scope", () => {
     setup();
     const input = screen.getByRole("textbox", { name: "Console prompt" });
-    expect(input.getAttribute("placeholder")).toBe("Ask about this cluster");
+    expect(input.getAttribute("placeholder")).toBe("Ask about this cluster, or type / to search");
   });
 
   it("uses the scope in the placeholder once Window has scoped the dock", () => {
@@ -1351,7 +1374,7 @@ describe("Console — header details", () => {
       </ConsoleProvider>,
     );
     const input = screen.getByRole("textbox", { name: "Console prompt" });
-    expect(input.getAttribute("placeholder")).toBe("Ask about prod-eu / checkout-api");
+    expect(input.getAttribute("placeholder")).toBe("Ask about prod-eu / checkout-api, or type / to search");
   });
 
   it("shows the exchange count in the header, pluralised", async () => {
@@ -1877,7 +1900,7 @@ describe("app commands in the palette (#544)", () => {
     const user = userEvent.setup();
     setup();
     await user.type(screen.getByRole("textbox", { name: "Console prompt" }), "/flux");
-    expect(await screen.findByText("No command matches. Press ⏎ to ask the agent instead.")).toBeTruthy();
+    expect(await screen.findByText("Nothing matches. Press ⏎ to ask the agent instead.")).toBeTruthy();
   });
 
   it("on a Helm release, asks its tab for the host review rather than writing", async () => {
@@ -1942,7 +1965,7 @@ describe("Console — where the AI Assistant is off", () => {
     setClusterAssistant(HARNESS_CTX.stableId, false);
     setup();
     await user.type(prompt(), "/zzzz");
-    expect(await screen.findByText("No command matches.")).toBeTruthy();
+    expect(await screen.findByText("Nothing matches.")).toBeTruthy();
     expect(screen.queryByText(/ask the agent/)).toBeNull();
   });
 
@@ -1987,7 +2010,7 @@ describe("Console — where the AI Assistant is off", () => {
     setClusterAssistant(HARNESS_CTX.stableId, false);
     setup();
     await act(async () => {});
-    expect(prompt().getAttribute("placeholder")).toBe("Type / for commands");
+    expect(prompt().getAttribute("placeholder")).toBe("Type / to search or run a command");
     expect(screen.queryByText(/Ask about/)).toBeNull();
     expect(screen.queryByRole("button", { name: /Choose agent/ })).toBeNull();
     expect(screen.queryByText(/^Agent$/)).toBeNull();
@@ -2000,5 +2023,190 @@ describe("Console — where the AI Assistant is off", () => {
     await user.click(screen.getByRole("button", { name: "Ask from elsewhere" }));
     expect(screen.getByText("AI Assistant is off")).toBeTruthy();
     expect(askAgent).not.toHaveBeenCalled();
+  });
+});
+
+describe("search by name in the palette (#305)", () => {
+  const prompt = () => screen.getByRole("textbox", { name: "Console prompt" }) as HTMLTextAreaElement;
+  const pods = (...names: string[]) => async (_c: string, kind: string) =>
+    ({ items: kind === "Pod" ? names.map((name) => ({ name, namespace: "shop", age: "1d" })) : [] });
+
+  it("opens a list by its name", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/deployments{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/k/deployments");
+  });
+
+  it("finds an object by name and opens it on the cluster in focus", async () => {
+    listResource.mockImplementation(pods("nginx-1"));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/nginx");
+    await user.click(await screen.findByRole("button", { name: /nginx-1/ }));
+    expect(tabsStore.activeRoute()).toBe("/k/prod-eu/Pod/shop/nginx-1");
+    expect(prompt().value).toBe("");
+  });
+
+  it("does not read the cluster for a bare slash or an ordinary question", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/");
+    await user.clear(prompt());
+    await user.type(prompt(), "why");
+    expect(listResource).not.toHaveBeenCalled();
+  });
+
+  it("reads the cluster once per search, not once per keystroke", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/nginx");
+    expect(listResource.mock.calls.filter(([, kind]) => kind === "Pod")).toHaveLength(1);
+  });
+
+  it("holds Enter while still searching, rather than asking the agent for a pod's name", async () => {
+    listResource.mockReturnValue(new Promise(() => {}));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/nginx{Enter}");
+    expect(screen.getByText("Searching prod-eu…")).toBeTruthy();
+    expect(askAgent).not.toHaveBeenCalled();
+    expect(prompt().value).toBe("/nginx");
+  });
+
+  it("names the kinds it could not search and why, and tries again without losing the query", async () => {
+    listResource.mockImplementation(async (_c: string, kind: string) =>
+      (kind === "Secret" || kind === "Node" ? { error: "connection refused" } : { items: [] }));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/web");
+    const why = describeError("connection refused").detail;
+    expect(await screen.findByText(`Not searched on prod-eu: Secrets, Nodes. ${why}`)).toBeTruthy();
+
+    listResource.mockImplementation(async (_c: string, kind: string) =>
+      ({ items: kind === "Node" ? [{ name: "web-node", namespace: "", age: "1d" }] : [] }));
+    await user.click(screen.getByRole("button", { name: "Search again" }));
+    expect(await screen.findByText("web-node")).toBeTruthy();
+    expect(screen.queryByText(/Not searched/)).toBeNull();
+    expect(prompt().value).toBe("/web");
+  });
+
+  it("opens Settings by name with no cluster in focus", async () => {
+    setContexts([]);
+    tabsStore.setState(defaultState([]));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/settings{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/settings");
+    expect(listResource).not.toHaveBeenCalled();
+  });
+
+  it("runs the command it lists when the slash has a space before it", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "  /deployments");
+    expect(screen.getByRole("button", { name: /^Deployments/ }).getAttribute("aria-current")).toBe("true");
+    await user.keyboard("{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/k/deployments");
+  });
+
+  it("moves the arrows through the rows in the order they are drawn", async () => {
+    installed.plugins = [{ manifest: fluxManifest, enabled: true, revision: 1, grants: [], settings: {}, source: "local", installedAt: 0, history: [] }];
+    try {
+      // An app's page and its action, which the command list builds the other way round.
+      tabsStore.openTab(extensionClusterResourceRoute("prod-eu-id", fluxManifest.id, "helmreleases", "team", "web"));
+      const user = userEvent.setup();
+      setup();
+      await user.type(prompt(), "/helm");
+      const rows = () => screen.getAllByRole("button").filter((b) => b.className.includes("justify-between"));
+      expect(screen.getByText("Apps")).toBeTruthy();
+      expect(screen.getByText("Action")).toBeTruthy();
+      const walked: number[] = [];
+      for (let i = 0; i < rows().length; i++) {
+        walked.push(rows().findIndex((b) => b.getAttribute("aria-current") === "true"));
+        await user.keyboard("{ArrowDown}");
+      }
+      expect(walked).toEqual(rows().map((_, i) => i));
+    } finally {
+      installed.plugins = [];
+    }
+  });
+
+  it("never offers one cluster's objects under another", async () => {
+    const staging = ctx("staging-id", "staging");
+    setContexts([HARNESS_CTX, staging]);
+    tabsStore.setState(defaultState([HARNESS_CTX, staging]));
+    listResource.mockImplementation(async (cluster: string, kind: string) =>
+      cluster === "prod-eu" ? pods("nginx-prod")(cluster, kind) : new Promise(() => {}));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/nginx");
+    expect(await screen.findByText("nginx-prod")).toBeTruthy();
+    act(() => tabsStore.setActiveCluster(staging.stableId, "staging"));
+    expect(screen.queryByText("nginx-prod")).toBeNull();
+    expect(screen.getByText("Searching staging…")).toBeTruthy();
+  });
+
+  it("does not read a paused cluster", async () => {
+    act(() => tabsStore.setClusterPaused(tabsStore.currentWorkspace().id, HARNESS_CTX.stableId, true));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/nginx");
+    expect(listResource).not.toHaveBeenCalled();
+    expect(screen.getByText("prod-eu is paused, so its objects are not searched.")).toBeTruthy();
+  });
+
+  it("marks the row Enter runs, and moves it with the arrows", async () => {
+    listResource.mockImplementation(pods("nginx-1", "nginx-2"));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/nginx");
+    const row = (name: string) => screen.getByRole("button", { name: new RegExp(name) }).getAttribute("aria-current");
+    await screen.findByText("nginx-1");
+    expect([row("nginx-1"), row("nginx-2")]).toEqual(["true", null]);
+    await user.keyboard("{ArrowDown}");
+    expect([row("nginx-1"), row("nginx-2")]).toEqual([null, "true"]);
+    // Stops at the end, rather than wrapping past what the reader can see.
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/k/prod-eu/Pod/shop/nginx-2");
+  });
+
+  it("scrolls the chosen row into view where the browser answers with a promise", async () => {
+    // Current Chromium's does. Returned from the effect, it was called as the
+    // effect's cleanup and took the window down.
+    const scroll = vi.fn(() => Promise.resolve());
+    Object.assign(Element.prototype, { scrollIntoView: scroll });
+    try {
+      listResource.mockImplementation(pods("nginx-1", "nginx-2"));
+      const user = userEvent.setup();
+      setup();
+      await user.type(prompt(), "/nginx");
+      await screen.findByText("nginx-1");
+      await user.keyboard("{ArrowDown}");
+      expect(scroll).toHaveBeenLastCalledWith({ block: "nearest" });
+      expect(screen.getByRole("button", { name: /nginx-2/ }).getAttribute("aria-current")).toBe("true");
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
+  it("starts from the first row again when the search changes", async () => {
+    listResource.mockImplementation(pods("nginx-1", "nginx-2"));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/nginx");
+    await screen.findByText("nginx-1");
+    await user.keyboard("{ArrowDown}");
+    await user.type(prompt(), "-");
+    await user.keyboard("{Enter}");
+    expect(tabsStore.activeRoute()).toBe("/k/prod-eu/Pod/shop/nginx-1");
+  });
+
+  it("says how many matches it is not showing", async () => {
+    listResource.mockImplementation(pods(...Array.from({ length: 53 }, (_, i) => `web-${i}`)));
+    const user = userEvent.setup();
+    setup();
+    await user.type(prompt(), "/web");
+    expect(await screen.findByText("3 more match. Type more of the name to narrow it.")).toBeTruthy();
   });
 });

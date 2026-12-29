@@ -58,8 +58,9 @@ import { parseDetailRoute } from "./detailRoute";
 import { descriptorFor } from "./kinds/descriptors";
 
 /** `Apps` holds installed apps' page commands (#544): app-scoped screens, which
- *  `Go` deliberately is not (see the module doc). */
-export type CommandGroup = "Action" | "Go" | "Apps" | "Cluster" | "Workspace";
+ *  `Go` deliberately is not (see the module doc). `Open` and `Resources` are what
+ *  is found by name (#305), built in `paletteSearch.ts` rather than here. */
+export type CommandGroup = "Open" | "Action" | "Go" | "Apps" | "Cluster" | "Workspace" | "Resources";
 
 export interface Command {
   id: string;

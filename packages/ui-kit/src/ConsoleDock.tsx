@@ -155,6 +155,9 @@ export interface ConsoleDockProps {
    * user types, where every keystroke would otherwise be read out.
    */
   live?: boolean;
+  /** Keys the host wants before the dock — a command list's arrows. Returning
+   *  true means handled, so the dock leaves the key alone. */
+  onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => boolean;
   className?: string;
 }
 
@@ -217,6 +220,7 @@ export function ConsoleDock({
   label = "Console",
   shortcutHint = MOD,
   live = true,
+  onKeyDown,
   className,
 }: ConsoleDockProps) {
   const bodyId = useId();
@@ -253,13 +257,17 @@ export function ConsoleDock({
   // global key also fights whatever else the app has bound to it. The same line
   // Inspector's ⌘⏎ sits behind. (#320)
 
-  // Keep the newest output in view. `scrollTop` rather than `scrollTo`, which
+  // Keep the newest output in view — of a transcript. A filtered list is read
+  // from its top, which is also where its first match is. `scrollTop` rather than `scrollTo`, which
   // is not implemented on elements in jsdom — this would throw under test for
   // no gain.
   useEffect(() => {
     const body = bodyRef.current;
-    if (body) body.scrollTop = body.scrollHeight;
-  }, [children, open]);
+    if (body && live) body.scrollTop = body.scrollHeight;
+  }, [children, open, live]);
+  useEffect(() => {
+    if (!live && bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [live, open]);
 
   const hasBody = open && (filled(children) || filled(emptyLabel));
   // Only over a body: a grip above a bare prompt would resize nothing.
@@ -288,6 +296,7 @@ export function ConsoleDock({
   /** Returns true for a key this host has dealt with, so `ConsolePrompt`
    *  leaves it alone — Enter it handles itself. */
   function onPromptKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): boolean {
+    if (onKeyDown?.(event)) return true;
     // Escape backs out of the panel, and only when there is one to back out of
     // — otherwise the console swallows a key something behind it wanted.
     if (event.key === "Escape" && open) {

@@ -657,4 +657,27 @@ describe("ConsoleDock clearing", () => {
     expect(container.querySelector('[aria-hidden="true"][style*="px"]')).toBeNull();
   });
 
+  it("keeps the newest output in view for a transcript, and leaves a filtered list where it is", () => {
+    const height = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(900);
+    try {
+      const transcript = setup({ open: true, children: <p>answer</p> });
+      expect(screen.getByRole("log").scrollTop).toBe(900);
+      transcript.unmount();
+      // A list's first row is the one Enter runs, so it must not start scrolled past.
+      setup({ open: true, live: false, children: <p>row</p> });
+      expect(screen.getByRole("log").scrollTop).toBe(0);
+    } finally {
+      height.mockRestore();
+    }
+  });
+
+  it("offers the host a key first, and leaves alone what the host has taken", async () => {
+    const onKeyDown = vi.fn((e: { key: string }) => e.key === "Escape");
+    const onOpenChange = vi.fn();
+    setup({ open: true, onKeyDown, onOpenChange });
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "ArrowDown" });
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
+    expect(onKeyDown).toHaveBeenCalledTimes(2);
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
 });

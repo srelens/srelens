@@ -19,6 +19,7 @@ import {
   type CommandDeps,
   type CommandGroup,
 } from "../lib/agentCommands";
+import { indexCluster, objectCommands, screenCommands, type ClusterIndex } from "../lib/paletteSearch";
 import { AgentPicker } from "../screens/agent/AgentPicker";
 import { LOADING, type Read } from "../lib/read";
 import { contextLabelFor } from "../lib/agentSuggestions";
@@ -52,18 +53,51 @@ import { extensionLabel, useExtensions } from "../extensions/inventoryStore";
 import { requestExtensionAction } from "../extensions/actionRequests";
 import { extensionEnabledFor, type PaletteApp } from "@srelens/core";
 
-/** §F's four palette groups, in the order the mock lists them. */
-const GROUPS: readonly CommandGroup[] = ["Action", "Go", "Apps", "Cluster", "Workspace"];
+/**
+ * The palette's groups, in the order they are drawn: §F's four with Apps, between
+ * what is found by name (#305). `Open` is first, so `/pods` and Enter opens Pods;
+ * `Resources` is last, so objects arriving never move the row Enter runs.
+ */
+const GROUPS: readonly CommandGroup[] = ["Open", "Action", "Go", "Apps", "Cluster", "Workspace", "Resources"];
 
-/** §F's empty-palette line, verbatim. */
-const NO_COMMAND_MATCH = "No command matches. Press ⏎ to ask the agent instead.";
+/** §F's empty-palette line, said of names as well as commands. */
+const NO_COMMAND_MATCH = "Nothing matches. Press ⏎ to ask the agent instead.";
 /** Where the AI Assistant is off (#968) there is no agent to fall back to. */
-const NO_COMMAND_ONLY = "No command matches.";
+const NO_COMMAND_ONLY = "Nothing matches.";
 
-/** Command palette mode: the matched commands, grouped under §F's four
+/**
+ * What a search could not read, one line per reason. A reason worded for each
+ * kind ("no permission to list secrets") is shortened to its title when several
+ * kinds share it.
+ */
+function unsearched(failed: ClusterIndex["failed"]): string[] {
+  const byTitle = new Map<string, { labels: string[]; details: Set<string> }>();
+  for (const { label, error } of failed) {
+    const { title, detail } = describeError(error);
+    const group = byTitle.get(title) ?? { labels: [], details: new Set() };
+    group.labels.push(label);
+    group.details.add(detail);
+    byTitle.set(title, group);
+  }
+  return [...byTitle].map(([title, { labels, details }]) =>
+    `${labels.join(", ")}. ${details.size === 1 ? [...details][0] : title}`);
+}
+
+/** Command palette mode: the matched commands under their
  *  headings — a group with nothing in it draws no heading at all, which is
  *  what lets `Action`/`Go` vanish on a route with no resource for free. */
-function CommandRows({ commands, onRun }: { commands: readonly Command[]; onRun: (c: Command) => void }) {
+function CommandRows({ commands, current, onRun }: {
+  commands: readonly Command[];
+  /** The one Enter runs. */
+  current: Command | undefined;
+  onRun: (c: Command) => void;
+}) {
+  const currentRow = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // `?.` on the call: jsdom has no `scrollIntoView`. A body, not an
+    // expression: Chromium returns a promise, which is not an effect cleanup.
+    currentRow.current?.scrollIntoView?.({ block: "nearest" });
+  }, [current?.id]);
   return (
     <div className="flex min-w-0 flex-col gap-2">
       {GROUPS.map((group) => {
@@ -75,8 +109,13 @@ function CommandRows({ commands, onRun }: { commands: readonly Command[]; onRun:
             {rows.map((c) => (
               <button
                 key={c.id}
+                ref={c === current ? currentRow : undefined}
                 type="button"
-                className="flex min-w-0 items-center justify-between gap-2 rounded-tile px-2 py-1.5 text-left text-sm hover:bg-sunk"
+                aria-current={c === current || undefined}
+                className={cx(
+                  "flex min-w-0 items-center justify-between gap-2 rounded-tile px-2 py-1.5 text-left text-sm hover:bg-sunk",
+                  c === current && "bg-accent-wash shadow-[inset_2px_0_0_var(--accent)]",
+                )}
                 onClick={() => onRun(c)}
               >
                 <span className={cx("min-w-0 truncate", c.danger && "text-sev")}>{c.label}</span>
@@ -349,7 +388,10 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
   // would reach, the dock is the command palette and nothing else — no
   // transcript, no question sent, no AI wording. The draft is left alone, so a
   // question typed before the switch is still there if it comes back on.
-  const assistantOn = useAssistantAllowed(askCluster);
+  // Nor in a browser: the web server answers no `chat_*` command, so the dock
+  // there is the palette too.
+  const desktop = isTauri();
+  const assistantOn = useAssistantAllowed(askCluster) && desktop;
   const assistantEverywhere = useAssistant().enabled;
   const offLabel = useContextLabel(askCluster, contexts.find((c) => c.name === askCluster)?.stableId);
 
@@ -437,28 +479,63 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
 
   const commands = useMemo(() => commandsFor(deps), [deps]);
 
+  // Names on the cluster (#305), read when a search starts and dropped when it
+  // ends, so the next search is of the cluster as it is then. Not for a bare
+  // slash, which is the command list alone.
+  // Read as it will be submitted: `ConsoleDock` trims before it calls `onSubmit`.
+  const draft = value.trimStart();
+  const commandMode = draft.startsWith("/");
+  const query = commandMode ? draft.slice(1) : "";
+  const searchable = context !== "" && !sealed && query.trim() !== "";
+  const clusterPaused = isContextPaused(context);
+  const clusterLabel = useContextLabel(context, activeCtx?.stableId);
+  const chosen = useNamespaces(activeCtx?.stableId);
+  const chosenNamespaces = selectsNothing(chosen) ? "" : chosen.join(",");
+  const [searchAttempt, setSearchAttempt] = useState(0);
+  const [indexed, setIndexed] = useState<(ClusterIndex & { context: string }) | null>(null);
+  useEffect(() => {
+    if (!searchable || clusterPaused) return;
+    let current = true;
+    void indexCluster(context, chosenNamespaces ? chosenNamespaces.split(",") : []).then((found) => {
+      if (current) setIndexed({ ...found, context });
+    });
+    return () => {
+      current = false;
+      setIndexed(null);
+    };
+  }, [searchable, clusterPaused, context, chosenNamespaces, searchAttempt]);
+  // Checked against the cluster in focus as well: the render that follows a
+  // cluster switch comes before the effect above has dropped the old answer.
+  const index = indexed?.context === context ? indexed : null;
+  const searching = searchable && !clusterPaused && index === null;
+  const objects = objectCommands({ context, openTab }, index?.objects ?? [], query);
+  const found = [
+    ...screenCommands({ context, openTab, crds: index?.crds ?? [], agent: assistantOn }, query),
+    ...matchCommands(commands, query),
+    ...objects.commands,
+  ];
+  // In the order they are drawn, which is the order the arrows walk.
+  const matched = GROUPS.flatMap((group) => found.filter((c) => c.group === group));
+  // The row Enter runs: the first, until the arrows choose another. Held by id
+  // and with the query it was chosen under, so rows arriving do not move it and
+  // another search starts from its own first row.
+  const [picked, setPicked] = useState<{ id: string; query: string } | null>(null);
+  const pickedAt = picked?.query === query ? matched.findIndex((c) => c.id === picked.id) : -1;
+  const currentAt = Math.max(0, pickedAt);
+  const current = matched[currentAt] as Command | undefined;
+  const notes = !searchable ? [] : [
+    clusterPaused && `${clusterLabel} is paused, so its objects are not searched.`,
+    searching && `Searching ${clusterLabel}…`,
+    objects.more > 0 && `${objects.more} more match. Type more of the name to narrow it.`,
+    ...unsearched(index?.failed ?? []).map((why) => `Not searched on ${clusterLabel}: ${why}`),
+  ].filter((note) => note !== false);
+
   /**
    * Whether a question can be sent at all, and the reason drawn where the
-   * reader is if it cannot. Shared by both paths below, because neither a
-   * browser nor a missing cluster cares who asked.
+   * reader is if it cannot. Shared by both paths below, because a missing
+   * cluster does not care who asked.
    */
-  function sendable(raw: string): boolean {
-    /*
-      In a browser this component renders `null` further down — nothing served
-      by `srelens server` can answer a question, since `api_command.rs` has no
-      `chat_*` arm. That guard is BELOW the effect that registers the handler,
-      so a screen-level Ask button (`Overview.tsx`'s, for one) still reached
-      `askAgent`, whose `chat_start` came back unsupported, and the dock that
-      would have shown the failure was not on screen to show it.
-
-      So a question asked in web mode does the one useful thing available: it
-      opens `/agent`, which carries the explanation of why the agent needs the
-      desktop app.
-    */
-    if (!isTauri()) {
-      openTab("/agent", { clusterName: context || undefined });
-      return false;
-    }
+  function sendable(): boolean {
     // Every MCP tool call takes an explicit context, so a question sent with no
     // cluster lets the agent pick one — and the run is keyed under an empty
     // cluster, so it vanishes from the dock the moment a context resolves.
@@ -489,24 +566,31 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
    * `reading` gate applied to a question that had nothing to do with it.
    */
   function askFromScreen(question: string) {
-    if (!assistantOn || !sendable(question)) return;
+    // Nothing in a browser can answer it, so it opens `/agent`, which carries
+    // the explanation of why the agent needs the desktop app.
+    if (!desktop) {
+      openTab("/agent", { clusterName: context || undefined });
+      return;
+    }
+    if (!assistantOn || !sendable()) return;
     void send(question, "screen");
   }
 
   function onSubmit(raw: string) {
     if (raw.startsWith("/")) {
-      const matched = matchCommands(commands, raw.slice(1));
-      if (matched.length > 0) {
-        matched[0].run();
+      if (current) {
+        current.run();
         setValue("");
         return;
       }
+      // What was typed may be the name of something not read yet.
+      if (searching) return;
       // §F's own words for this: no command matched, so what was typed is
       // asked as a question instead of being discarded.
     }
     // No agent to ask: nothing is sent, and the draft stays where it is.
     if (!assistantOn) return;
-    if (!sendable(raw)) return;
+    if (!sendable()) return;
     // An image still being read belongs to THIS question. Sending now would
     // send the question without it and attach it to the next one. Only the
     // composer waits: a screen's canned question owns none of this.
@@ -606,37 +690,45 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
   // not which hooks run, so the hook order stays identical whether the
   // workspace is covered or not.
   if (sealed) return null;
-  // Nothing in a browser can answer a question. `askAgent`'s first backend call
-  // is `chat_start`, and `api_command.rs`'s match has no `chat_*` or
-  // `agent_list` arm, so every question would 404. A permanently dead prompt
-  // fixed to the bottom of every tab is worse than no prompt: the reader is
-  // told to ask and then told it failed. `/agent` is where the explanation
-  // goes — a reader looking for the agent goes there, and it says so on
-  // arrival, which is the same choice Settings makes for the MCP server.
-  if (!isTauri()) return null;
   // Renders on `/agent` TOO. That screen has no bar of its own: this dock is
   // the one prompt in the app, on every screen including the agent's own.
   // It used to mount a bespoke `Composer` there, which is what put two input
   // boxes on that screen and made one of them look like a different product.
 
-  const commandMode = value.startsWith("/");
   const exchanges = turns.filter((t) => t.role === "user").length;
 
   let children: ReactNode;
   if (commandMode) {
-    const matched = matchCommands(commands, value.slice(1));
-    children =
-      matched.length === 0 ? (
-        <p className="min-w-0 break-words text-sm text-muted">{assistantOn ? NO_COMMAND_MATCH : NO_COMMAND_ONLY}</p>
-      ) : (
-        <CommandRows
-          commands={matched}
-          onRun={(c) => {
-            c.run();
-            setValue("");
-          }}
-        />
-      );
+    children = (
+      <div className="flex min-w-0 flex-col gap-2">
+        {matched.length > 0 ? (
+          <CommandRows
+            commands={matched}
+            current={current}
+            onRun={(c) => {
+              c.run();
+              setValue("");
+            }}
+          />
+        ) : (
+          !searching && (
+            <p className="min-w-0 break-words text-sm text-muted">{assistantOn ? NO_COMMAND_MATCH : NO_COMMAND_ONLY}</p>
+          )
+        )}
+        {notes.map((note) => (
+          <p key={note} className="min-w-0 break-words text-xs text-muted">{note}</p>
+        ))}
+        {searchable && index !== null && index.failed.length > 0 && (
+          <div>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setSearchAttempt((n) => n + 1)}>
+              Search again
+            </Button>
+          </div>
+        )}
+      </div>
+    );
+  } else if (!desktop) {
+    children = <p className="min-w-0 break-words text-sm text-muted">The AI Assistant needs the desktop app.</p>;
   } else if (!assistantOn) {
     // Said once, quietly, with the way to change it — so a dock that stopped
     // answering does not look broken.
@@ -719,6 +811,14 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
       value={value}
       onValueChange={setValue}
       onSubmit={onSubmit}
+      onKeyDown={(e) => {
+        const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+        if (!commandMode || step === 0 || matched.length === 0) return false;
+        e.preventDefault();
+        const next = matched[Math.min(matched.length - 1, Math.max(0, currentAt + step))];
+        setPicked({ id: next.id, query });
+        return true;
+      }}
       busy={assistantOn && busy}
       mode={commandMode || !assistantOn ? "Command" : "Agent"}
       // Empty rather than absent is a bordered chip with nothing in it, and
@@ -726,7 +826,7 @@ export function Console({ fullView, spareAbove }: { fullView?: boolean; spareAbo
       // has scoped it to the active route and cluster.
       context={askScope || undefined}
       status={assistantOn && exchanges > 0 ? `${exchanges} exchange${exchanges === 1 ? "" : "s"}` : undefined}
-      placeholder={!assistantOn ? "Type / for commands" : askScope ? `Ask about ${askScope}` : "Ask about this cluster"}
+      placeholder={!assistantOn ? "Type / to search or run a command" : `Ask about ${askScope || "this cluster"}, or type / to search`}
       shortcutHint={hint("console", apple)}
       onClear={assistantOn ? () => clearAgentRun(runKey) : undefined}
       // The dock and `/agent` are two views of ONE conversation, and until now

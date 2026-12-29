@@ -59,7 +59,7 @@ import { loadExpanded } from "../lib/workspace";
 import { TabScope } from "../lib/tabScope";
 import { getInfo, probeCluster } from "../lib/probe";
 import { followMainProtection } from "../lib/protection";
-import { followAssistantSetting } from "../lib/assistant";
+import { followAssistantSetting, useAssistant } from "../lib/assistant";
 import { defaultState, makeTab, reconcile, type TabsState } from "../lib/tabs";
 import { parseEditRoute, parseNewRoute } from "../lib/detailRoute";
 import { isClusterScopedRoute, keepsManagementWhenPaused, tabDetail } from "../lib/routes";
@@ -245,6 +245,10 @@ export function Window({
   // place that already knows both the active tab's route and the active
   // cluster's name; `Console` itself only reads `scope` back off the provider.
   const activeTabRoute = tabs.find((t) => t.id === activeId)?.route ?? "/";
+  // Where there is no agent to ask, `/agent` is only a notice, so the dock
+  // stays here and `/` still works.
+  const assistantEverywhere = useAssistant().enabled;
+  const agentHoldsDock = activeTabRoute === "/agent" && desktop && assistantEverywhere;
   const activeTab = tabs.find((t) => t.id === activeId);
   const consoleMaximized = useConsoleMaximized();
   // The content area's height, so the console under it is held to what it
@@ -978,7 +982,7 @@ export function Window({
         {/* Hidden, not unmounted, while the agent console fills the content
             area (#944): every tab keeps its page, scroll and watches for when
             the console is restored. */}
-        <div ref={bandRef} className="relative min-h-0 flex-1" hidden={consoleMaximized && activeTabRoute !== "/agent"}>
+        <div ref={bandRef} className="relative min-h-0 flex-1" hidden={consoleMaximized && !agentHoldsDock}>
 
           {tabs.map((tab) => {
             // An editor's target is pinned in its route. Its tab label follows
@@ -1033,7 +1037,7 @@ export function Window({
             while its tab is the one showing, because `TabSurface` keeps hidden
             tabs mounted and a hidden `/agent` otherwise kept a second console
             alive behind this one. */}
-        {active && activeTabRoute !== "/agent" && (
+        {active && !agentHoldsDock && (
           <Console spareAbove={bandHeight > 0 ? consoleSpareAbove(bandHeight) : undefined} />
         )}
       </div>
