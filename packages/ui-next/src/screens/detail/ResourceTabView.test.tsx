@@ -59,7 +59,7 @@ vi.mock("../../extensions/ExtensionProviderSlot", () => ({
 
 import { ConsoleProvider } from "../../console";
 import { loadSectionFolds, setSectionOpen } from "../../lib/sectionFolds";
-import { __resetUsageHistoryForTests, recordNodeUsage } from "../../lib/usageHistory";
+import { __resetUsageHistoryForTests, nodeUsageKey, recordNodeUsage, recordUsage, usageHistory } from "../../lib/usageHistory";
 import { detailFacts } from "./detailData";
 import { ResourceTabView } from "./ResourceTabView";
 
@@ -526,6 +526,26 @@ describe("ResourceTabView — the full tab the design draws", () => {
       expect(tiles().find((t) => t.label === "Memory")).toMatchObject({ value: "6.0 Gi", caption: "75% of allocatable" });
       expect(screen.getByRole("img", { name: "CPU over the last 40 minutes" })).toBeDefined();
       expect(podMetrics).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["Node", null, "worker-1", nodeMetrics, "worker-1"],
+      ["Pod", "checkout", "cart-session-store-1", podMetrics, "checkout/cart-session-store-1"],
+    ] as const)("does not put a slow read of a %s over one another screen has made since", async (kind, namespace, name, metrics, key) => {
+      let answer!: (value: { metrics: never[] }) => void;
+      metrics.mockReturnValue(new Promise((resolve) => (answer = resolve)) as never);
+      if (kind === "Node") {
+        getObject.mockResolvedValue({ object: { kind, apiVersion: "v1", metadata: { name }, status: {} } as K8sObject });
+        descriptorFor.mockReturnValue(podDescriptor({ k8sKind: kind, panes: {} }));
+      }
+      await openPod({ kind, namespace, name });
+      await waitFor(() => expect(metrics).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const usageKey = kind === "Node" ? nodeUsageKey(key) : key;
+      recordUsage("prod-eu", [{ key: usageKey, cpu: 200, memory: 1 }]);
+      answer({ metrics: [{ name, namespace, cpuMillicores: 100, memoryMiB: 1 }] as never[] });
+      await waitFor(() => expect(tiles().some((t) => t.label === "CPU")).toBe(true));
+      expect(usageHistory("prod-eu", usageKey).map((s) => s.cpu)).toEqual([200]);
     });
 
     it("omits the usage tiles rather than drawing em dashes when nothing reports any", async () => {
