@@ -698,6 +698,48 @@ export function setTabNamespaceCollections(tabId: string, clusterId: string, nam
   });
 }
 
+/** Whether two tabs chose the same namespaces, or collections, on a cluster. */
+function sameScope(a: Tab, b: Tab, clusterId: string): boolean {
+  return (["namespaces", "namespaceCollections"] as const).every((key) => {
+    const x = a[key]?.[clusterId];
+    const y = b[key]?.[clusterId];
+    // Sorted, because the order they were picked in changes nothing on screen.
+    return x === y || (x !== undefined && y !== undefined && sameList([...x].sort(), [...y].sort()));
+  });
+}
+
+/** Whether every open tab already looks at the namespaces this one does. */
+export function namespacesShared(tabId: string, clusterId: string): boolean {
+  const { tabs } = currentWorkspace();
+  const source = tabs.find((t) => t.id === tabId);
+  return !source || tabs.every((t) => sameScope(source, t, clusterId));
+}
+
+/**
+ * Give every open tab this one's namespaces on a cluster, or its collections
+ * where it is scoped to those: whichever it has, and neither where it has made
+ * no choice. Only because the reader asked: a tab keeps its own selection
+ * otherwise, and does again from here on.
+ */
+export function shareTabNamespaces(tabId: string, clusterId: string): void {
+  if (namespacesShared(tabId, clusterId)) return;
+  patchCurrent((w) => {
+    const source = w.tabs.find((t) => t.id === tabId)!;
+    const tabs = w.tabs.map((tab) => {
+      if (sameScope(source, tab, clusterId)) return tab;
+      const next: Tab = { ...tab };
+      for (const key of ["namespaces", "namespaceCollections"] as const) {
+        const chosen = source[key]?.[clusterId];
+        const record = chosen ? { ...tab[key], [clusterId]: [...chosen] } : withoutCluster(tab[key], clusterId);
+        if (record === undefined) delete next[key];
+        else next[key] = record;
+      }
+      return next;
+    });
+    return { ...w, tabs };
+  });
+}
+
 /**
  * Move every tab scoped to the namespace collection `from` onto `to`, in
  * every workspace, open, recently closed or put away with another cluster's

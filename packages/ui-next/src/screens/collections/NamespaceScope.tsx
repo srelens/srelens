@@ -14,6 +14,7 @@ import {
   useNamespaces,
   useSetNamespaceCollections,
   useSetNamespaces,
+  useShareNamespaces,
 } from "../../lib/workspace";
 import type { CollectionNameFilter } from "../../lib/collectionNameFilter";
 import { CollectionDialog } from "./CollectionEditor";
@@ -52,6 +53,7 @@ export function NamespaceScopePicker({
   const selection = useNamespaces(clusterId);
   const setPicked = useSetNamespaces();
   const setChosen = useSetNamespaceCollections();
+  const share = useShareNamespaces(clusterId);
   const setNamespaces = (id: string, next: string[]) => {
     setPicked(id, next);
     onChange?.();
@@ -189,6 +191,19 @@ export function NamespaceScopePicker({
               onClick={() => openSettings("collections")}
             >
               Manage…
+            </Button>
+            {/* Each tab keeps its own namespaces. This is the one step for a
+                reader who wants the same ones everywhere. */}
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              className="w-full justify-center"
+              disabled={share === null}
+              title={share ? "Every open tab for this cluster looks at these namespaces" : "Every open tab already uses this"}
+              onClick={() => share?.()}
+            >
+              Use in all tabs
             </Button>
           </>
         }

@@ -5,9 +5,11 @@ import type { Storage } from "./tabsPersist";
 import {
   currentWorkspace,
   forgetClusterNamespaces,
+  namespacesShared,
   renameNamespaceCollection,
   setTabNamespaceCollections,
   setTabNamespaces,
+  shareTabNamespaces,
   subscribe as subscribeTabs,
   tabNamespaceCollections,
   tabNamespaces,
@@ -296,6 +298,17 @@ export function useSetNamespaceCollections(): (clusterId: string, names: string[
     setTabNamespaceCollections(tabId ?? currentWorkspace().activeId, clusterId, names);
     markCollectionsUsed("namespace", names);
   }, [tabId]);
+}
+
+/**
+ * Give this tab's namespaces to every other open tab, or `null` while they all
+ * have them already.
+ */
+export function useShareNamespaces(clusterId: string): (() => void) | null {
+  const scoped = useTabScope();
+  const read = () => namespacesShared(scoped ?? currentWorkspace().activeId, clusterId);
+  const shared = useSyncExternalStore(subscribeTabs, read, () => true);
+  return shared ? null : () => shareTabNamespaces(scoped ?? currentWorkspace().activeId, clusterId);
 }
 
 /**
