@@ -129,13 +129,14 @@ export function useOverviewNodes(
   const nodes = useCachedResource(key("nodes", context), () =>
     listNodes(context).then((o) => unwrap(o.nodes, o.error, "listNodes")),
   );
-  const metrics = useCachedResource(key("nodeMetrics", context), () =>
-    nodeMetrics(context).then((o) => {
+  const metrics = useCachedResource(key("nodeMetrics", context), () => {
+    const asked = Date.now();
+    return nodeMetrics(context).then((o) => {
       // Kept for the graphs in the Nodes list and on a node's own page.
-      recordNodeUsage(context, o.metrics ?? []);
+      recordNodeUsage(context, o.metrics ?? [], Date.now(), asked);
       return unwrap(o.metrics, o.error, "nodeMetrics");
-    }),
-  );
+    });
+  });
 
   const list = nodes.data;
   const readings = metrics.data;

@@ -86,11 +86,16 @@ function thinned(samples: UsageSample[], now: number): UsageSample[] {
  * Nor is a pod told apart here from one of the same name created after it: a
  * reading carries a name and no identity. The row knows when its pod was
  * created, and draws only what is newer than that — see `PodUsageCell`.
+ *
+ * `asked` is when the read was sent. Several screens read on their own clocks,
+ * so a slow read can come back after a later one: its figures are the older
+ * ones, and are left out rather than drawn as the newest.
  */
 export function recordUsage(
   context: string,
   readings: ReadonlyArray<{ key: string; cpu: number; memory: number }>,
   now: number = Date.now(),
+  asked: number = now,
 ): Map<string, UsageSample[]> {
   let pods = history.get(context);
   if (!pods) history.set(context, (pods = new Map()));
@@ -98,6 +103,10 @@ export function recordUsage(
   for (const { key, cpu, memory } of readings) {
     const kept = inWindow(pods.get(key) ?? [], now, USAGE_KEPT_MS);
     const last = kept[kept.length - 1];
+    if (last && last.at > asked) {
+      out.set(key, inWindow(kept, now, USAGE_WINDOW_MS));
+      continue;
+    }
     // `kept` holds nothing later than `now`, so the new reading is always the
     // newest and the points stay in order.
     const next: UsageSample[] =
@@ -127,11 +136,12 @@ export function recordUsage(
 export const nodeUsageKey = (name: string) => rowKey({ name });
 
 /** {@link recordUsage} for one read of a cluster's nodes, by {@link nodeUsageKey}. */
-export function recordNodeUsage(context: string, metrics: readonly NodeMetric[], now?: number) {
+export function recordNodeUsage(context: string, metrics: readonly NodeMetric[], now?: number, asked?: number) {
   return recordUsage(
     context,
     metrics.map((m) => ({ key: nodeUsageKey(m.name), cpu: m.cpuMillicores, memory: m.memoryMiB })),
     now,
+    asked,
   );
 }
 
