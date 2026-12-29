@@ -137,6 +137,19 @@ describe("using one tab's namespaces in every tab", () => {
     expect(byId("tab-b").namespaces).toEqual({ "id-other": ["kept"] });
   });
 
+  it("counts the same namespaces picked in another order as the same", async () => {
+    const state = getState();
+    const w = state.workspaces[0];
+    const picked = (id: string, namespaces: string[]) => ({ ...makeTab(`/k/${id}`, { clusterName: CONTEXT.name }), id, namespaces: { "id-shop": namespaces } });
+    setState({
+      ...state,
+      workspaces: [{ ...w, tabs: [{ ...w.tabs[0], namespaces: { "id-shop": ["prod-eu", "dev"] } }, picked("tab-b", ["dev", "prod-eu"])] }],
+    });
+    paint();
+    await userEvent.click(picker());
+    expect(button().disabled).toBe(true);
+  });
+
   it("has nothing to offer with one tab open", async () => {
     paint();
     await userEvent.click(picker());

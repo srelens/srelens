@@ -638,7 +638,8 @@ function sameScope(a: Tab, b: Tab, clusterId: string): boolean {
   return (["namespaces", "namespaceCollections"] as const).every((key) => {
     const x = a[key]?.[clusterId];
     const y = b[key]?.[clusterId];
-    return x === y || (x !== undefined && y !== undefined && sameList(x, y));
+    // Sorted, because the order they were picked in changes nothing on screen.
+    return x === y || (x !== undefined && y !== undefined && sameList([...x].sort(), [...y].sort()));
   });
 }
 
