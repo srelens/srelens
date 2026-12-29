@@ -171,6 +171,14 @@ Each is confirmation-gated and reports partial failures.
 
 Click any row to open its detail drawer.
 
+### What is failing, and what changed
+
+**Incidents** in the sidebar lists the workloads that are failing, one row each, with
+the cause, the last line of the failing container's log, and what changed before it: a
+rollout, a scale, an Argo CD sync, or an edited ConfigMap or Secret. Workloads that
+changed and are fine come after them. Choose the last 1, 6 or 24 hours. The page is read
+when you open it and when you press **Refresh**; it does not update by itself.
+
 ## Inspecting a resource
 
 The detail drawer has three tabs:

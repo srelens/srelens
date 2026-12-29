@@ -18,8 +18,8 @@ import { eventRouteGroup } from "./eventRoute";
  * (`readOverviewPods`, `readOverviewWorkloads`), so an open overview and Home
  * share a read that is out or under thirty seconds old instead of making it
  * twice. The overview reads no events, so those are read here. The
- * `/incidents` route still has no screen behind it, so there was no incident
- * feed to reuse.
+ * `/incidents` screen's check is not reused: it tails logs and can wait twenty
+ * seconds for Argo CD, once per cluster.
  *
  * **A failed read stays a failure.** Each cluster's answer carries the reasons
  * any of its reads refused, beside whatever did answer, and the screen says so
@@ -204,7 +204,7 @@ export function attentionQuestion(item: AttentionItem): string {
 }
 
 /** Run `work` over `items`, at most `limit` at a time. */
-async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+export async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const lane = async () => {
     while (next < items.length) await work(items[next++]);

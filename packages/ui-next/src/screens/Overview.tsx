@@ -278,7 +278,7 @@ function AtAGlance({ context, overview }: { context: ClusterContext; overview: O
     <>
       <ControlPlane context={context} facts={overview.facts} />
       <ObjectsByKind context={context.name} objects={overview.objects} />
-      <OpenIncidents />
+      <OpenIncidents context={context.name} />
       <NodeVersions nodes={overview.nodes} />
     </>
   );
@@ -466,31 +466,19 @@ function ObjectsByKind({ context, objects }: { context: string; objects: ObjectC
 }
 
 /**
- * `Open incidents` — a named empty state, and the reason it is empty.
+ * `Open incidents` — the way to the Incidents screen, and no figure of its own.
  *
- * The mock draws three incidents with titles, severity badges and sparklines.
- * **No Kubernetes API returns any of that.** There is no object whose title is
- * "5xx rate rising", no field that says SEV-2, and no series behind the
- * sparkline; incidents are a product feature the migration plan schedules on
- * its own, not something this screen could derive from the cluster if it tried
- * harder. Events come closest and are a different thing — they are per-object,
- * they expire in an hour, and a list of them is already a screen.
- *
- * So the section says what it is. A hole where the mock has content is read as
- * a bug and reported as one; a stated absence is read as a decision.
+ * Counting them means running `k8s.listChanges`, which tails logs and can wait
+ * twenty seconds for Argo CD. The Problems tile above already says how much is
+ * broken.
  */
-function OpenIncidents() {
+function OpenIncidents({ context }: { context: string }) {
   return (
-    <Section title="Open incidents" smallCaps padded={false}>
-      {/* The rail-sized form. The page-sized one spends `py-10` on padding
-          around three wrapped lines, and in a 286px rail that is enough to
-          push node versions below the fold — a section stating an absence taking
-          the space from one with something to say. */}
-      <EmptyState
-        compact
-        title="No incident feed yet"
-        hint="Kubernetes reports no incident's title, severity or trend. srelens will grow its own."
-      />
+    <Section title="Open incidents" smallCaps>
+      <p className="mb-2 text-xs text-muted">Failing workloads, and what changed before they failed.</p>
+      <Button variant="secondary" size="xs" onClick={() => openTab("/incidents", { clusterName: context })}>
+        Open Incidents
+      </Button>
     </Section>
   );
 }
