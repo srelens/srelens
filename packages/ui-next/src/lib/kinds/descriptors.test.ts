@@ -176,6 +176,11 @@ describe("descriptors", () => {
     });
   });
 
+  it("offers a Metrics tab for pods, nodes and the workloads that run pods", () => {
+    const offered = SIDEBAR_KINDS.filter((slug) => descriptorFor(slug)?.panes?.metrics);
+    expect([...offered].sort()).toEqual(["daemonsets", "deployments", "jobs", "nodes", "pods", "statefulsets"]);
+  });
+
   it("hands each node its readings so far, and none to one the metrics do not mention", async () => {
     __resetUsageHistoryForTests();
     listNodes.mockResolvedValue({ nodes: [{ name: "a" }, { name: "b" }] });

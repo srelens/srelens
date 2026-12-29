@@ -141,7 +141,7 @@ const TYPED: Partial<Record<ResourceKind, KindDescriptor<ListRow>>> = {
     // detail shell only offers the Containers tab where this is set. The
     // pane's ports are also the way into a port forward, which is why `Pod`
     // sets both this and `actions.forward`.
-    panes: { containers: true },
+    panes: { containers: true, metrics: true },
   },
   deployments: {
     k8sKind: "Deployment",
@@ -150,6 +150,7 @@ const TYPED: Partial<Record<ResourceKind, KindDescriptor<ListRow>>> = {
     scope: "namespaced",
     actions: { logs: true, scale: true, restart: true, rollback: true },
     flagged: deploymentFlagged as (row: ListRow) => boolean,
+    panes: { metrics: true },
   },
   statefulsets: {
     k8sKind: "StatefulSet",
@@ -158,6 +159,7 @@ const TYPED: Partial<Record<ResourceKind, KindDescriptor<ListRow>>> = {
     scope: "namespaced",
     actions: { logs: true, scale: true, restart: true },
     flagged: statefulSetFlagged as (row: ListRow) => boolean,
+    panes: { metrics: true },
   },
   daemonsets: {
     k8sKind: "DaemonSet",
@@ -166,6 +168,7 @@ const TYPED: Partial<Record<ResourceKind, KindDescriptor<ListRow>>> = {
     scope: "namespaced",
     actions: { logs: true, restart: true },
     flagged: daemonSetFlagged as (row: ListRow) => boolean,
+    panes: { metrics: true },
   },
   jobs: {
     k8sKind: "Job",
@@ -176,6 +179,7 @@ const TYPED: Partial<Record<ResourceKind, KindDescriptor<ListRow>>> = {
     // Same variance cast every function on this table already needs: `flagged`
     // only reads `failed`, a field `ListRow` does not promise.
     flagged: jobFlagged as (row: ListRow) => boolean,
+    panes: { metrics: true },
   },
   cronjobs: {
     k8sKind: "CronJob",
@@ -201,6 +205,7 @@ const TYPED: Partial<Record<ResourceKind, KindDescriptor<ListRow>>> = {
     // promise. Present so a NotReady or cordoned node's row asks the same
     // question its detail pane asks — both read core's `nodeStatus`.
     flagged: nodeFlagged as (row: ListRow) => boolean,
+    panes: { metrics: true },
   },
   namespaces: {
     k8sKind: "Namespace",

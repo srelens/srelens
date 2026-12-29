@@ -37,6 +37,9 @@
 /* Timeseries: a host-drawn plot, then its text equivalents. Flush in its region. */
 .native-timeseries { min-width: 0; }
 .native-timeseries-title { padding: 8px 12px 0; font-size: var(--text-meta); color: var(--ink-soft); white-space: pre; overflow-x: auto; }
+.native-timeseries-title { display: flex; justify-content: space-between; gap: 12px; }
+.native-timeseries-readout { font-variant-numeric: tabular-nums; }.native-timeseries-readout strong { color: var(--ink); font-weight: var(--weight-semibold); }
+.native-timeseries-crosshair { stroke: var(--ink-muted); stroke-width: 1; }
 .native-timeseries-frame { min-width: 0; overflow: hidden; }
 .native-timeseries-plot { display: block; }
 .native-timeseries-grid { stroke: var(--rule); stroke-width: 1; }
