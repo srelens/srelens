@@ -22,11 +22,19 @@ function node(
 }
 
 describe("NodeDetailsBody", () => {
-  describe("Info", () => {
-    it("shows the kubelet, OS image, kernel, runtime and architecture", () => {
-      render(
-        <NodeDetailsBody
-          object={node(
+  /**
+   * What a node is and what it can hold used to sit in two sections, both
+   * folded, so a node opened on nothing but its age. They are lead facts now,
+   * which no fold hides, and the body must not say them a second time.
+   */
+  describe("lead facts", () => {
+    const facts = (object: K8sObject) =>
+      Object.fromEntries(detailFacts({ kind: "Node", object }).map((f) => [f.label, f.value]));
+
+    it("states what the node runs", () => {
+      expect(
+        facts(
+          node(
             {},
             {
               nodeInfo: {
@@ -37,30 +45,28 @@ describe("NodeDetailsBody", () => {
                 architecture: "amd64",
               },
             },
-          )}
-        />,
-      );
-      expect(screen.getByText("v1.29.2")).toBeDefined();
-      expect(screen.getByText("Ubuntu 22.04.3 LTS")).toBeDefined();
-      expect(screen.getByText("5.15.0-1053-aws")).toBeDefined();
-      expect(screen.getByText("containerd://1.7.11")).toBeDefined();
-      expect(screen.getByText("amd64")).toBeDefined();
+          ),
+        ),
+      ).toMatchObject({
+        Kubelet: "v1.29.2",
+        "OS image": "Ubuntu 22.04.3 LTS",
+        Kernel: "5.15.0-1053-aws",
+        "Container runtime": "containerd://1.7.11",
+        Architecture: "amd64",
+      });
     });
 
-    it("shows Enabled scheduling for a schedulable node", () => {
-      render(<NodeDetailsBody object={node({})} />);
+    it("says whether pods can be scheduled on it", () => {
+      render(<>{facts(node({})).Scheduling}</>);
       expect(screen.getByText("Enabled")).toBeDefined();
-    });
-
-    it("shows Disabled (cordoned) scheduling for an unschedulable node", () => {
-      render(<NodeDetailsBody object={node({ unschedulable: true })} />);
+      render(<>{facts(node({ unschedulable: true })).Scheduling}</>);
       expect(screen.getByText("Disabled (cordoned)")).toBeDefined();
     });
 
-    it("renders internal and external IPs and hostnames from status.addresses", () => {
-      render(
-        <NodeDetailsBody
-          object={node(
+    it("states its addresses, both of a dual-stack node's", () => {
+      expect(
+        facts(
+          node(
             {},
             {
               addresses: [
@@ -70,70 +76,35 @@ describe("NodeDetailsBody", () => {
                 { type: "Hostname", address: "worker-1.local" },
               ],
             },
-          )}
-        />,
-      );
-      // Dual-stack internal IPs joined with comma
-      expect(screen.getByText("10.0.0.1, fd00::1")).toBeDefined();
-      expect(screen.getByText("35.200.1.2")).toBeDefined();
-      expect(screen.getByText("worker-1.local")).toBeDefined();
+          ),
+        ),
+      ).toMatchObject({ "Internal IP": "10.0.0.1, fd00::1", "External IP": "35.200.1.2", Hostname: "worker-1.local" });
     });
 
-    it("renders dash for missing internal IP and omits absent external IP", () => {
-      render(<NodeDetailsBody object={node({}, { addresses: [] })} />);
-      expect(screen.getByText("Internal IP").closest("dl")?.textContent).toBe("Internal IP—");
-      expect(screen.queryByText("External IP")).toBeNull();
-      expect(screen.queryByText("Hostname")).toBeNull();
-    });
-  });
-
-  describe("Capacity", () => {
-    it("shows CPU, memory and pod counts as allocatable / capacity", () => {
-      render(
-        <NodeDetailsBody
-          object={node(
+    it("states what pods may use of what the node has, memory in units a reader knows", () => {
+      expect(
+        facts(
+          node(
             {},
             {
-              capacity: { cpu: "8", memory: "32Gi", pods: "110" },
-              allocatable: { cpu: "7800m", memory: "30Gi", pods: "110" },
+              capacity: { cpu: "8", memory: "32345036Ki", pods: "110" },
+              allocatable: { cpu: "7800m", memory: "32242636Ki", pods: "100" },
             },
-          )}
-        />,
-      );
-      expect(screen.getByText("7800m / 8")).toBeDefined();
-      expect(screen.getByText("30Gi / 32Gi")).toBeDefined();
-      expect(screen.getByText("110 / 110")).toBeDefined();
+          ),
+        ),
+      ).toMatchObject({
+        CPU: "7800m of 8 allocatable",
+        Memory: "30.7Gi of 30.8Gi allocatable",
+        Pods: "100 of 110 allocatable",
+      });
     });
 
-    it("formats Ki memory values as Gi", () => {
-      render(
-        <NodeDetailsBody
-          object={node(
-            {},
-            {
-              capacity: { cpu: "40", memory: "32345036Ki", pods: "110" },
-              allocatable: { cpu: "40", memory: "32242636Ki", pods: "110" },
-            },
-          )}
-        />,
-      );
-      expect(screen.getByText("30.7Gi / 30.8Gi")).toBeDefined();
+    it("draws a dash for what the node has not reported, and leaves out an address it need not have", () => {
+      const bare = facts(node({}));
+      expect(bare).toMatchObject({ Kubelet: "—", "Internal IP": "—", CPU: "—", Memory: "—", Pods: "—" });
+      expect(bare).not.toHaveProperty("External IP");
+      expect(bare).not.toHaveProperty("Hostname");
     });
-
-    it("shows a node with no capacity reported as blank fractions, not an error", () => {
-      render(<NodeDetailsBody object={node({})} />);
-      // CPU and Pods render as " / " (normalised to "/"); Memory goes through
-      // formatStorageSize, which turns an empty string into "—", so its row
-      // reads "— / —" and does not match the bare slash.
-      expect(screen.getAllByText("/")).toHaveLength(2);
-      expect(screen.getByText("— / —")).toBeDefined();
-    });
-  });
-
-  it("draws one dash for a fact the node does not report (#1001)", () => {
-    const { container } = render(<NodeDetailsBody object={node({})} />);
-    const row = [...container.querySelectorAll("dl.kv")].find((dl) => dl.querySelector(".kv-k")?.textContent === "Kubelet");
-    expect(row?.querySelector(".kv-v")?.textContent).toBe("—");
   });
 
   it("reads its pods after its own blocks, once there is a cluster to ask (#1001)", async () => {
@@ -142,8 +113,6 @@ describe("NodeDetailsBody", () => {
     await screen.findByRole("heading", { name: "Pods (0)" });
     expect(podsOnNode).toHaveBeenCalledWith("ctx", "node-a");
     expect([...container.children].map((block) => block.querySelector("h3")?.textContent)).toEqual([
-      "Info",
-      "Capacity",
       "Taints",
       "Pods (0)",
     ]);
@@ -152,14 +121,13 @@ describe("NodeDetailsBody", () => {
   it("is a run of flat blocks, not a stack of cards", () => {
     const { container } = render(<NodeDetailsBody object={node({})} />);
     const blocks = [...container.children];
-    // Info, Capacity, and Taints since #426.
-    expect(blocks).toHaveLength(3);
+    expect(blocks).toHaveLength(1);
     for (const block of blocks) expect(block.matches("section.section")).toBe(true);
     expect(container.querySelector(".card")).toBeNull();
   });
 
   describe("composition with GenericBody", () => {
-    it("renders the wrapper's facts, Info and Capacity together with no related-pods section", async () => {
+    it("leaves the lead facts to the screen, and adds no related-pods section", async () => {
       const n = node(
         {},
         { capacity: { cpu: "8" }, allocatable: { cpu: "7800m" } },
@@ -174,8 +142,9 @@ describe("NodeDetailsBody", () => {
       // screens read; this body must not state it a second time.
       expect(detailFacts({ kind: "Node", object: n }).map((f) => f.label)).toContain("Created");
       expect(screen.queryByText("Created")).toBeNull();
-      expect(screen.getByRole("heading", { name: "Info" })).toBeDefined();
-      expect(screen.getByRole("heading", { name: "Capacity" })).toBeDefined();
+      expect(screen.queryByText("Kubelet")).toBeNull();
+      expect(screen.queryByText("CPU")).toBeNull();
+      expect(screen.getByRole("heading", { name: "Taints" })).toBeDefined();
       // Node has no `relatedPodSelector` case, so GenericBody fetches nothing.
       expect(screen.queryByRole("heading", { name: "Pods" })).toBeNull();
     });
