@@ -646,12 +646,16 @@ export function NewForwardDialog({
             hint={
               declared.length > 1
                 ? `Declares ${declared.map((d) => (d.name ? `${d.port} (${d.name})` : d.port)).join(", ")}.`
-                : unread !== null && namedRemote === null
+                : unread !== null && !namedRemote
                   ? (
                       <>
                         Could not read its ports.
                         <FailureLine error={unread} />
-                        <Button variant="text" size="xs" onClick={() => setPortReads((n) => n + 1)}>
+                        <Button variant="text" size="xs" onClick={() => {
+                            // Cleared is blank, not chosen: what is read fills it.
+                            setNamedRemote(null);
+                            setPortReads((n) => n + 1);
+                          }}>
                           Retry
                         </Button>
                       </>

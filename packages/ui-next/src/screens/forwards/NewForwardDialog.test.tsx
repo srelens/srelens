@@ -868,6 +868,19 @@ describe("NewForwardDialog — the port the target declares", () => {
     expect(screen.queryByText(/^Could not read its ports\./)).toBeNull();
   });
 
+  it("still offers Retry once a typed port is cleared, and fills in what it reads", async () => {
+    core.getObject.mockResolvedValueOnce({ error: "ApiError: pods is forbidden: Forbidden" });
+    openRow({ kind: "Pod", name: API });
+    await screen.findByText(/^Could not read its ports\./);
+    await userEvent.type(field("Remote port"), "7");
+    expect(screen.queryByText(/^Could not read its ports\./)).toBeNull();
+    await userEvent.clear(field("Remote port"));
+    expect(screen.getByText(/^Could not read its ports\./)).toBeTruthy();
+    core.getObject.mockResolvedValue(pod({ containerPort: 80 }));
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(remote()).toBe("80"));
+  });
+
   it("says nothing of the kind about a target that declares no port", async () => {
     core.getObject.mockResolvedValue(pod());
     openRow({ kind: "Pod", name: API });
