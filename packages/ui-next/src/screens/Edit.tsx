@@ -149,7 +149,7 @@ function useApply({
   live,
   verb,
   yaml,
-  unchanged,
+  loadedRv,
   onApplied,
 }: {
   pinned: string;
@@ -158,13 +158,14 @@ function useApply({
   /** What the editor holds NOW — what a remembered conflict is checked against. */
   yaml: string;
   /**
-   * Whether the live object is still the one the editor loaded, read now. A
-   * field held only by kubectl is taken over without asking when it is: the
-   * fields in conflict are then exactly the ones the reader changed. When it is
-   * not, or nobody can say, the value refused may be somebody else's newer one,
-   * and the conflict is shown. Absent where nothing was loaded (Create).
+   * The version of the object the editor loaded. A field held only by kubectl
+   * is taken over without asking while the live object is still at it: the
+   * fields in conflict are then exactly the ones the reader changed. The API
+   * server does the check, as part of the write. If it refuses, the value may
+   * be somebody else's newer one, and the conflict is shown. Absent where
+   * nothing was loaded (Create).
    */
-  unchanged?: (yaml: string) => Promise<boolean>;
+  loadedRv?: string | null;
   onApplied: (docs: ApplyDoc[]) => void;
 }) {
   const gate = useClusterGate({ pinned, live, verb });
@@ -198,11 +199,11 @@ function useApply({
     setError("");
     setApplied(null);
     let out = await applyManifest(pinned, yaml, force);
-    if (!force && unchanged && !out.error) {
-      const { conflicts: held, failures } = outcome(out.documents ?? []);
-      if (held.length > 0 && failures.length === 0 && heldOnlyByKubectl(held) && (await unchanged(yaml))) {
-        out = await applyManifest(pinned, yaml, true);
-      }
+    const refused = out.documents ?? [];
+    if (!force && loadedRv && refused.length === 1 && refused[0].conflict && heldOnlyByKubectl(refused)) {
+      const taken = await applyManifest(pinned, yaml, true, undefined, loadedRv);
+      // Moved on since it was loaded: the first answer names what is held.
+      if (!taken.documents?.some((d) => d.conflict)) out = taken;
     }
     setBusy(false);
     if (out.error) {
@@ -558,11 +559,7 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
     live: context.name,
     yaml,
     verb: "apply",
-    unchanged: async (text) => {
-      const now = await diffManifest(pinned, text);
-      const docs = now.documents ?? [];
-      return !now.error && loadedRv !== null && docs.length === 1 && docs[0].currentResourceVersion === loadedRv;
-    },
+    loadedRv,
     onApplied: () => {
       // The live object is now what was typed; the draft has nothing left to
       // say and the next load is the new baseline for "changed elsewhere".

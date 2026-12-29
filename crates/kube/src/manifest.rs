@@ -947,6 +947,11 @@ pub struct ApplyIn {
     /// Force apply, taking ownership of fields held by other managers.
     #[serde(default)]
     pub force: bool,
+    /// Apply only if the live object is still at this `resourceVersion`;
+    /// otherwise it comes back as a conflict. Takes exactly one document. A
+    /// `resourceVersion` in the YAML itself is ignored.
+    #[serde(default, rename = "resourceVersion")]
+    pub resource_version: Option<String>,
 }
 
 /// Fields owned by other managers that block a non-forced apply.
@@ -973,37 +978,38 @@ pub struct ApplyOut {
     pub applied: bool,
 }
 
+/// Where a quoted name that starts at the beginning of `text` ends, past any
+/// quote the API server escaped (`\"`).
+fn closing_quote(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    text.char_indices().find_map(|(at, c)| {
+        let closes = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes.then_some(at)
+    })
+}
+
 /// Best-effort parse of an apiserver SSA conflict message into managers
 /// (quoted names) and field paths (leading-dot tokens).
 pub fn parse_conflict(message: &str) -> Conflict {
     // Managers are the quoted names in each "conflict(s) with \"…\"" clause.
     // There is one clause per manager
     // (`conflicts with "kubectl" with subresource "scale" using apps/v1:`), so
-    // every clause is read, up to whichever comes first of what can follow the
-    // names: a subresource, which is quoted too, the API version, or the fields.
-    // Not up to a bare ':', which a manager may have in its name. Scoping to these regions avoids mislabeling a quoted resource
-    // name/value elsewhere in the message as a manager.
+    // every clause is read, and only its names: from quote to closing quote,
+    // whatever is between, since a manager may be called anything. What follows
+    // is not a manager even when quoted, as a subresource is, and nor is a
+    // quoted name or value elsewhere in the message.
     let mut managers = Vec::new();
     for (start, clause) in message
         .match_indices("conflict with \"")
         .chain(message.match_indices("conflicts with \""))
     {
-        let w = start + clause.len() - 1;
-        let region = &message[w..];
-        let end = [" with subresource ", " using ", ":\n", ": "]
-            .iter()
-            .filter_map(|after| region.find(after))
-            .min()
-            .unwrap_or(region.len());
-        let region = &region[..end];
-        let mut i = 0;
-        while let Some(s) = region[i..].find('"') {
-            let abs = i + s + 1;
-            if let Some(e) = region[abs..].find('"') {
-                managers.push(region[abs..abs + e].to_string());
-                i = abs + e + 1;
-            } else {
-                break;
+        let mut rest = &message[start + clause.len()..];
+        while let Some(end) = closing_quote(rest) {
+            managers.push(rest[..end].to_string());
+            match rest[end + 1..].strip_prefix(" and \"") {
+                Some(next) => rest = next,
+                None => break,
             }
         }
     }
@@ -1168,11 +1174,15 @@ pub fn strip_server_managed_fields(value: &mut serde_json::Value) {
 /// already be committed when a later one fails. Discovery failures therefore
 /// belong in that document's result just like API patch failures; returning
 /// early would hide prior mutations and skip the remaining documents.
+///
+/// `resource_version` is sent with every document, so the API server refuses
+/// the write if that object has moved on. It only makes sense for one document.
 pub async fn apply_documents(
     client: &kube::Client,
     docs: Vec<serde_json::Value>,
     fallback_namespace: Option<&str>,
     force: bool,
+    resource_version: Option<&str>,
 ) -> Vec<ApplyDoc> {
     let mut documents = Vec::with_capacity(docs.len());
     for mut value in docs {
@@ -1190,6 +1200,9 @@ pub async fn apply_documents(
                 continue;
             }
         };
+        if let Some(version) = resource_version {
+            value["metadata"]["resourceVersion"] = version.into();
+        }
         let (ar, namespaced) = match resolve_manifest_resource(client, &r).await {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -1251,12 +1264,23 @@ pub fn apply_manifest_capability(cache: Arc<ClientCache>) -> Capability {
             let cache = cache.clone();
             async move {
                 let docs = split_documents(&input.yaml)?;
+                if input.resource_version.is_some() && docs.len() != 1 {
+                    return Err(CapabilityError::InvalidInput(
+                        "resourceVersion can only be given for a single document".into(),
+                    ));
+                }
                 let client = cache
                     .get(&input.context)
                     .await
                     .map_err(CapabilityError::Handler)?;
-                let documents =
-                    apply_documents(&client, docs, input.namespace.as_deref(), input.force).await;
+                let documents = apply_documents(
+                    &client,
+                    docs,
+                    input.namespace.as_deref(),
+                    input.force,
+                    input.resource_version.as_deref(),
+                )
+                .await;
                 let applied = overall_applied(&documents);
                 Ok(ApplyOut { documents, applied })
             }
@@ -1340,9 +1364,15 @@ async fn validate_document(
         force: true,
         field_validation: Some(ValidationDirective::Strict),
     };
+    // Apply drops the version in the YAML, so a stale one is not a problem with
+    // it: with it left in, any status write made the editor's text invalid.
+    let mut value = value.clone();
+    if let Some(meta) = value["metadata"].as_object_mut() {
+        meta.remove("resourceVersion");
+    }
     let result = match tokio::time::timeout(
         request_timeout(),
-        api.patch(&r.name, &params, &Patch::Apply(value)),
+        api.patch(&r.name, &params, &Patch::Apply(&value)),
     )
     .await
     {
@@ -2552,6 +2582,90 @@ metadata:
     }
 
     #[test]
+    fn parse_conflict_reads_a_manager_whole_whatever_is_in_its_name() {
+        let msg = "Apply failed with 1 conflict: conflict with \"kubectl using \\\"acme: x\" using v1: .data.a";
+        assert_eq!(parse_conflict(msg).managers, ["kubectl using \\\"acme: x"]);
+    }
+
+    /// A ConfigMap API that answers every request, and the PATCH bodies it was sent.
+    async fn recording_cache() -> (Arc<ClientCache>, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use std::convert::Infallible;
+
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let recorded = recorded.clone();
+            async move {
+                let body = request.into_body().collect_bytes().await.unwrap();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap());
+                let answer = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"web"}}"#;
+                Ok::<_, Infallible>(
+                    http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(answer.as_bytes().to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        let cache = ClientCache::new(PathBuf::from("/x"));
+        cache
+            .preload("fake", kube::Client::new(service, "default"))
+            .await;
+        (cache, bodies)
+    }
+
+    const VERSIONED: &str =
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  resourceVersion: \"6\"\n";
+
+    #[tokio::test]
+    async fn apply_sends_the_expected_version_so_the_server_refuses_a_moved_object() {
+        let (cache, bodies) = recording_cache().await;
+        let apply = apply_manifest_capability(cache);
+        for input in [
+            serde_json::json!({"context": "fake", "yaml": VERSIONED, "resourceVersion": "7"}),
+            serde_json::json!({"context": "fake", "yaml": VERSIONED}),
+        ] {
+            (apply.handler)(input).await.unwrap();
+        }
+        let sent: Vec<_> = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b["metadata"]["resourceVersion"].clone())
+            .collect();
+        // The one asked for, and never the one that happens to be in the YAML.
+        assert_eq!(sent, [serde_json::json!("7"), serde_json::Value::Null]);
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_an_expected_version_for_more_than_one_document() {
+        let (cache, bodies) = recording_cache().await;
+        let yaml = format!("{VERSIONED}---\n{VERSIONED}");
+        let out = (apply_manifest_capability(cache).handler)(
+            serde_json::json!({"context": "fake", "yaml": yaml, "resourceVersion": "7"}),
+        )
+        .await;
+        assert!(matches!(out, Err(CapabilityError::InvalidInput(_))));
+        assert!(bodies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn validate_ignores_the_version_in_the_yaml_as_apply_does() {
+        let (cache, bodies) = recording_cache().await;
+        (validate_manifest_capability(cache).handler)(
+            serde_json::json!({"context": "fake", "yaml": VERSIONED}),
+        )
+        .await
+        .unwrap();
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0]["metadata"].get("resourceVersion").is_none());
+    }
+
+    #[test]
     fn overall_applied_requires_nonempty_all_applied() {
         assert!(!overall_applied(&[]));
         let ok = ApplyDoc {
@@ -2860,7 +2974,7 @@ metadata:
             }),
         ];
 
-        let documents = apply_documents(&client, docs, Some("team-a"), false).await;
+        let documents = apply_documents(&client, docs, Some("team-a"), false, None).await;
 
         assert_eq!(documents.len(), 3);
         assert!(documents[0].applied);
@@ -2985,7 +3099,7 @@ metadata:
             }),
         ];
 
-        let documents = apply_documents(&client, docs, Some("team-a"), true).await;
+        let documents = apply_documents(&client, docs, Some("team-a"), true, None).await;
 
         assert_eq!(documents.len(), 2);
         assert!(
