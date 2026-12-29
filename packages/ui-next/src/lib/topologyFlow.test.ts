@@ -11,6 +11,8 @@ import {
   backEdges,
   edgeWidths,
   fitTransform,
+  openTransform,
+  READABLE_ZOOM,
   fold,
   hubCounts,
   layoutFlow,
@@ -837,5 +839,31 @@ describe("a Gateway API gateway (#1089)", () => {
     const out = layoutFlow(without);
     expect(out.columns.map((c) => c.label)).toEqual(["INGRESS", "ENTRY", "HOP 1"]);
     expect(out.entryRank).toBe(1);
+  });
+});
+
+/**
+ * The view a graph opens on. All namespaces of a small cluster fitted at 37%,
+ * where no box shows its name.
+ */
+describe("openTransform", () => {
+  const frame = { width: 1000, height: 600 };
+
+  it("shows the whole graph while its names can still be read", () => {
+    const small = { width: 1200, height: 500 };
+    expect(openTransform(small, frame)).toEqual(fitTransform(small, frame));
+  });
+
+  it("opens a bigger one at a readable size, from its top left", () => {
+    expect(openTransform({ width: 9000, height: 4000 }, frame)).toEqual({ k: READABLE_ZOOM, tx: 0, ty: 0 });
+  });
+
+  it("still centres the side that fits", () => {
+    const wide = openTransform({ width: 9000, height: 400 }, frame);
+    expect(wide).toEqual({ k: READABLE_ZOOM, tx: 0, ty: (600 - 400 * READABLE_ZOOM) / 2 });
+  });
+
+  it("survives a frame that has not been measured yet", () => {
+    expect(openTransform({ width: 9000, height: 4000 }, { width: 0, height: 0 })).toEqual({ k: 1, tx: 0, ty: 0 });
   });
 });
