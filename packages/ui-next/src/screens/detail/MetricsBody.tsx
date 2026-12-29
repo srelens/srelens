@@ -68,11 +68,11 @@ function UsageChart({ data, bound }: { data: NativeTimeseriesData; bound: { of: 
   );
 }
 
-/** What the charts cover and, for a workload, whose usage they add up. */
-function coverage(samples: UsageSample[], pods: Usage["pods"]): string {
+/** What the charts cover and, for a workload that reports usage now, whose usage they add up. */
+function coverage(samples: UsageSample[], { status, pods }: Usage): string {
   const elapsed = samples[samples.length - 1].at - samples[0].at;
   const over = elapsed > 0 ? `The last ${spanWords(elapsed)}, read` : "One reading so far, taken";
-  const sum = !pods
+  const sum = !pods || status === "none"
     ? ""
     : pods.reporting === pods.total
       ? ` The sum of its ${pods.total} ${pods.total === 1 ? "pod" : "pods"}.`
@@ -126,7 +126,12 @@ export function MetricsBody({ kind, object, context }: { kind: string; object: K
   return (
     <div>
       {failure}
-      <p className="px-3 py-2 text-[0.75rem] text-muted">{coverage(samples, usage.pods)}</p>
+      {usage.status === "none" && (
+        <p role="status" className="px-3 pt-2 text-[0.8125rem]">
+          {`${usage.pods?.total === 0 ? "It has no pods right now." : "No usage reported now."} These are earlier readings.`}
+        </p>
+      )}
+      <p className="px-3 py-2 text-[0.75rem] text-muted">{coverage(samples, usage)}</p>
       <UsageChart data={chartOf("CPU", "cores", samples, (s) => s.cpu / 1000, cpuBound)} bound={cpuBound} />
       <UsageChart data={chartOf("Memory", "bytes", samples, (s) => s.memory * 2 ** 20, memoryBound)} bound={memoryBound} />
     </div>
