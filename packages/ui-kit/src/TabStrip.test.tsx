@@ -720,7 +720,7 @@ describe("a narrow tab", () => {
     // Eleven tabs at the floor cut "Cluster overview" to a few letters.
     expect(rule(".tab")).toMatch(/flex-shrink:\s*0/);
     // `Tabs` shares the class and has no room to spare (#331).
-    expect(rule(".tabstrip[data-variant] .tab".replace("[", "\\[").replace("]", "\\]"))).toMatch(/flex-shrink:\s*1/);
+    expect(rule(".tabstrip\\[data-variant\\] .tab")).toMatch(/flex-shrink:\s*1/);
   });
 
   it("leaves out the cluster while every tab is on the same one", () => {

@@ -85,6 +85,8 @@ export function Tabs({ tabs, active, onChange, label, variant = "strip", activat
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    // Alt with an arrow is the window going back or forward.
+    if (event.altKey) return;
     // From the focused tab, not from `active`. A controlled parent may not have
     // committed the change yet — a deferred update, or a parent that validates
     // first — and computing from stale state sent the second arrow key off from

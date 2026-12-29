@@ -53,7 +53,7 @@ function cur(): TabsState {
 function emit(next: TabsState) {
   if (next === cur()) return;
   // The tab the session started on, which no change of tab ever arrived at.
-  if (visitAt < 0) recordVisit();
+  if (history().at < 0) recordVisit();
   _state = next;
   recordVisit();
   for (const l of listeners) l();
@@ -63,25 +63,36 @@ function emit(next: TabsState) {
  * The tabs that have been on screen, oldest first, and where in that list the
  * reader is: what Back and Forward walk. Recorded here because every way of
  * changing the active tab ends in {@link emit}. Ids only, and for this session
- * only: a tab closed since, or one on another cluster's strip or in another
- * workspace, is not in the current strip and is stepped over.
+ * only: a tab closed since is not in the strip and is stepped over.
+ *
+ * One list per strip, which is a workspace on one cluster. With one for the
+ * window, a look at another workspace dropped the way forward in this one.
  */
-let visited: string[] = [];
-let visitAt = -1;
+const histories = new Map<string, { visited: string[]; at: number }>();
 const VISITED_CAP = 100;
 
-function recordVisit() {
-  const id = currentWorkspace()?.activeId;
-  // Already there: nothing moved, or Back and Forward moved here themselves.
-  if (id === undefined || id === visited[visitAt]) return;
-  visited = [...visited.slice(0, visitAt + 1), id].slice(-VISITED_CAP);
-  visitAt = visited.length - 1;
+function history() {
+  const w = currentWorkspace();
+  const strip = JSON.stringify([w?.id, w?.activeCluster]);
+  let held = histories.get(strip);
+  if (!held) histories.set(strip, (held = { visited: [], at: -1 }));
+  return held;
 }
 
-/** The nearest place in {@link visited} to go to in one direction, or -1. */
+function recordVisit() {
+  const h = history();
+  const id = currentWorkspace()?.activeId;
+  // Already there: nothing moved, or Back and Forward moved here themselves.
+  if (id === undefined || id === h.visited[h.at]) return;
+  h.visited = [...h.visited.slice(0, h.at + 1), id].slice(-VISITED_CAP);
+  h.at = h.visited.length - 1;
+}
+
+/** The nearest place in the strip's history to go to in one direction, or -1. */
 function nextVisit(delta: 1 | -1): number {
   const w = currentWorkspace();
-  for (let i = visitAt + delta; i >= 0 && i < visited.length; i += delta) {
+  const { visited, at } = history();
+  for (let i = at + delta; i >= 0 && i < visited.length; i += delta) {
     if (visited[i] !== w.activeId && w.tabs.some((t) => t.id === visited[i])) return i;
   }
   return -1;
@@ -90,9 +101,10 @@ function nextVisit(delta: 1 | -1): number {
 function visit(delta: 1 | -1): void {
   const at = nextVisit(delta);
   if (at < 0) return;
+  const h = history();
   // Moved first, so that activating the tab does not count as a new visit.
-  visitAt = at;
-  activateTab(visited[at]);
+  h.at = at;
+  activateTab(h.visited[at]);
 }
 
 export const goBack = (): void => visit(-1);

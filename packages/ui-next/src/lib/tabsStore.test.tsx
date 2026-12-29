@@ -93,6 +93,27 @@ describe("going back and forward", () => {
     expect(active().route).toBe("/k/pods");
   });
 
+  it("keeps the way forward while the reader looks at another workspace or cluster", () => {
+    seed({ workspaces: [{ ...defaultState([]).workspaces[0], clusters: ["a", "b"], activeCluster: "a" }] });
+    const { result } = renderHook(() => store.useTabHistory());
+    act(() => {
+      go("/k/pods", "/k/nodes");
+      store.goBack();
+    });
+    const here = store.currentWorkspace().id;
+    act(() => store.createWorkspace("Other", []));
+    act(() => store.openTab("/k/jobs"));
+    act(() => store.switchWorkspace(here));
+    expect(result.current).toEqual({ back: true, forward: true });
+
+    act(() => store.setActiveCluster("b"));
+    act(() => store.openTab("/k/jobs"));
+    act(() => store.setActiveCluster("a"));
+    expect(active().route).toBe("/k/pods");
+    act(() => store.goForward());
+    expect(active().route).toBe("/k/nodes");
+  });
+
   it("stays in the workspace on screen", () => {
     go("/k/pods");
     store.createWorkspace("Other", []);
