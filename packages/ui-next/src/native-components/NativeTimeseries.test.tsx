@@ -51,6 +51,14 @@ describe("Timeseries", () => {
     expect(readout()).toBe("");
     expect(plot.querySelector(".native-timeseries-crosshair")).toBeNull();
   });
+  it("reads out a figure as short as the legend's, and leaves every digit to the values table", () => {
+    const long = 0.08617136269741163;
+    const { container } = render(<NativeComponent label="Pod CPU" payload={chart({ series: [{ name: "web", values: [long, long, long, long] }] })}/>);
+    fireEvent.pointerMove(screen.getByRole("img"), { clientX: 2000 });
+    const readout = container.querySelector(".native-timeseries-readout")!.textContent;
+    expect(readout).toContain(localized("0.08617 cores"));
+    expect(readout).not.toContain("08617136");
+  });
   it("names each series with a pattern as well as a colour", () => {
     const { container } = render(<NativeComponent label="Pod CPU" payload={chart()}/>);
     const legend = screen.getByRole("list", { name: "Series" });
