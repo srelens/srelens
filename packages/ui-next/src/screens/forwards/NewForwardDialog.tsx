@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   type ActiveForward,
+  type K8sObject,
+  asArray,
+  asRecord,
   browsable,
   describeError,
   forwardAddress,
   getForwards,
+  getObject,
   isForwardEnded,
   kindToForwardTarget,
   listNamespaces,
@@ -13,6 +17,7 @@ import {
   notify,
   openExternal,
   startPortForward,
+  str,
   subscribeForwards,
   toKubectl,
 } from "@srelens/core";
@@ -60,6 +65,22 @@ function portOf(text: string): number | null {
   if (!trimmed) return null;
   const n = Number(trimmed);
   return Number.isInteger(n) && n > 0 && n <= MAX_PORT ? n : null;
+}
+
+/**
+ * The TCP ports a Pod's containers or a Service declare, in their own order. A
+ * Service's are its own and not the `targetPort` behind them, which is what
+ * `kubectl port-forward svc/x` takes. A port that says no protocol is TCP.
+ */
+function declaredPorts(object: K8sObject): { port: number; name: string }[] {
+  const spec = asRecord(object.spec);
+  const declared = spec.containers
+    ? asArray(spec.containers).flatMap((c) => asArray(asRecord(c).ports))
+    : asArray(spec.ports);
+  return declared.map(asRecord).flatMap((p) => {
+    const port = portOf(str(p.containerPort ?? p.port));
+    return port !== null && (str(p.protocol) || "TCP") === "TCP" ? [{ port, name: str(p.name) }] : [];
+  });
 }
 
 /**
@@ -260,9 +281,13 @@ export function NewForwardDialog({
       ? ""
       : String(offerLocalPort(getForwards())),
   );
-  const [remoteText, setRemoteText] = useState(
-    arrivedFrom?.remotePort == null ? "" : String(arrivedFrom.remotePort),
+  /** The remote port the reader clicked or typed; `null` while it is still
+   *  srelens' to suggest, from what the target {@link declaredPorts declares}. */
+  const [namedRemote, setNamedRemote] = useState<string | null>(
+    arrivedFrom?.remotePort == null ? null : String(arrivedFrom.remotePort),
   );
+  const [declared, setDeclared] = useState<{ port: number; name: string }[]>([]);
+  const remoteText = namedRemote ?? String(declared[0]?.port ?? "");
   const [inBrowser, setInBrowser] = useState(false);
   const [busy, setBusy] = useState(false);
   /**
@@ -383,6 +408,24 @@ export function NewForwardDialog({
     () => (namespace ? offered.find((t) => t.value === target) : undefined),
     [offered, target, namespace],
   );
+
+  // A list row knows no ports, so the target is asked. A refused or failed read
+  // is not reported: the port is a suggestion, and the field then stays blank
+  // and is still the reader's to fill.
+  const chosenKind = chosen?.kind;
+  const chosenName = chosen?.name;
+  useEffect(() => {
+    setDeclared([]);
+    if (!context || !chosenKind || !chosenName) return;
+    let live = true;
+    void getObject(context, chosenKind, namespace, chosenName).then(({ object }) => {
+      if (live && object) setDeclared(declaredPorts(object));
+    });
+    return () => {
+      live = false;
+    };
+  }, [context, namespace, chosenKind, chosenName]);
+
   const localPort = portOf(localText);
   const remotePort = portOf(remoteText);
   /**
@@ -590,10 +633,17 @@ export function NewForwardDialog({
               placeholder="9090"
             />
           </Field>
-          <Field label="Remote port">
+          <Field
+            label="Remote port"
+            hint={
+              declared.length > 1
+                ? `Declares ${declared.map((d) => (d.name ? `${d.port} (${d.name})` : d.port)).join(", ")}.`
+                : undefined
+            }
+          >
             <TextInput
               value={remoteText}
-              onValueChange={setRemoteText}
+              onValueChange={setNamedRemote}
               type="number"
               placeholder="8080"
             />

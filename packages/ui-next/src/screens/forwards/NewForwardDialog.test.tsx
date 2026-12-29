@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 /**
@@ -28,6 +28,7 @@ const core = vi.hoisted(() => ({
   listNamespaces: vi.fn(),
   listPods: vi.fn(),
   listServices: vi.fn(),
+  getObject: vi.fn(),
   notify: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));
 vi.mock("@srelens/core", async (orig) => ({
@@ -99,6 +100,7 @@ beforeEach(() => {
   core.listNamespaces.mockResolvedValue({ namespaces: NAMESPACES });
   core.listServices.mockResolvedValue({ services: SERVICES });
   core.listPods.mockResolvedValue({ pods: PODS });
+  core.getObject.mockResolvedValue({ error: "not asked for in this test" });
   core.startPortForward.mockImplementation(async (req: { localPort?: number }) => ({
     id: 7,
     localPort: req.localPort ?? 0,
@@ -763,5 +765,90 @@ describe("NewForwardDialog — opened from the thing being forwarded", () => {
     await userEvent.selectOptions(field("Namespace"), "payments");
     await waitFor(() => expect(core.listPods).toHaveBeenCalledWith(CONTEXT, "payments"));
     await waitFor(() => expect(select("Target").value).toBe(""));
+  });
+});
+
+/**
+ * A row in a list knows no ports, and the header action knows no target, so the
+ * remote port used to open blank on a pod whose spec says 80. The target is
+ * read for what it declares.
+ */
+describe("NewForwardDialog — the port the target declares", () => {
+  const API = "checkout-api-5c8b7f2d9-mk3wl";
+  const pod = (...ports: Record<string, unknown>[]) => ({ object: { kind: "Pod", spec: { containers: [{ ports }] } } });
+  const service = (...ports: Record<string, unknown>[]) => ({ object: { kind: "Service", spec: { ports } } });
+  const remote = () => (field("Remote port") as HTMLInputElement).value;
+  const openRow = (target: { kind: string; name: string; remotePort?: number }) =>
+    render(<NewForwardDialog context={CONTEXT} namespace="checkout" target={target} onClose={vi.fn()} />);
+  const listed = () =>
+    waitFor(() => expect(within(field("Target")).queryByRole("option", { name: "svc/checkout-web" })).toBeTruthy());
+
+  it("fills in a pod's port, so the forward can start without typing", async () => {
+    core.getObject.mockResolvedValue(pod({ containerPort: 80 }));
+    openRow({ kind: "Pod", name: API });
+    await waitFor(() => expect(remote()).toBe("80"));
+    expect(core.getObject).toHaveBeenCalledWith(CONTEXT, "Pod", "checkout", API);
+    expect(startButton().disabled).toBe(false);
+  });
+
+  it("fills in a Service's own port, not the one behind it", async () => {
+    core.getObject.mockResolvedValue(service({ port: 443, targetPort: 8443, protocol: "TCP" }));
+    openRow({ kind: "Service", name: "checkout-api" });
+    await waitFor(() => expect(remote()).toBe("443"));
+  });
+
+  it("skips a UDP port, which cannot be forwarded", async () => {
+    core.getObject.mockResolvedValue(pod({ containerPort: 53, protocol: "UDP" }, { containerPort: 9153 }));
+    openRow({ kind: "Pod", name: API });
+    await waitFor(() => expect(remote()).toBe("9153"));
+  });
+
+  it("names the ports to choose from when there is more than one", async () => {
+    core.getObject.mockResolvedValue(pod({ containerPort: 8080, name: "http" }, { containerPort: 9090 }));
+    openRow({ kind: "Pod", name: API });
+    expect(await screen.findByText("Declares 8080 (http), 9090.")).toBeTruthy();
+    expect(remote()).toBe("8080");
+  });
+
+  it("keeps the port the reader clicked, and one they typed", async () => {
+    core.getObject.mockResolvedValue(pod({ containerPort: 80 }, { containerPort: 81 }));
+    const { unmount } = openRow({ kind: "Pod", name: API, remotePort: 9376 });
+    await screen.findByText("Declares 80, 81.");
+    expect(remote()).toBe("9376");
+    unmount();
+
+    let answer!: (value: unknown) => void;
+    core.getObject.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    openRow({ kind: "Pod", name: API });
+    await userEvent.type(field("Remote port"), "7000");
+    answer(pod({ containerPort: 80 }, { containerPort: 81 }));
+    await screen.findByText("Declares 80, 81.");
+    expect(remote()).toBe("7000");
+  });
+
+  it("follows a change of target, and ignores the old one's late answer", async () => {
+    let late!: (value: unknown) => void;
+    core.getObject.mockImplementation((_c: string, _k: string, _n: string, name: string) =>
+      name === API ? new Promise((resolve) => (late = resolve)) : Promise.resolve(service({ port: 443 })),
+    );
+    openRow({ kind: "Pod", name: API });
+    await listed();
+    await userEvent.selectOptions(field("Target"), "svc/checkout-web");
+    await waitFor(() => expect(remote()).toBe("443"));
+    await act(async () => late(pod({ containerPort: 80 })));
+    expect(remote()).toBe("443");
+  });
+
+  it("does not leave the last target's port on one that declares none, or cannot be read", async () => {
+    core.getObject.mockImplementation((_c: string, _k: string, _n: string, name: string) =>
+      Promise.resolve(name === API ? pod({ containerPort: 80 }) : { error: "ApiError: forbidden" }),
+    );
+    openRow({ kind: "Pod", name: API });
+    await waitFor(() => expect(remote()).toBe("80"));
+    await listed();
+    await userEvent.selectOptions(field("Target"), "svc/checkout-web");
+    await waitFor(() => expect(remote()).toBe(""));
+    // It is only a suggestion: the field says what is missing, and nothing failed.
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
