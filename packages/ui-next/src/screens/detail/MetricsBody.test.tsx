@@ -7,6 +7,8 @@ const core = vi.hoisted(() => ({
   podMetrics: vi.fn(async (): Promise<{ metrics?: PodMetric[]; error?: string }> => ({ metrics: [] })),
   nodeMetrics: vi.fn(async (): Promise<{ metrics?: NodeMetric[]; error?: string }> => ({ metrics: [] })),
   podsForSelector: vi.fn(async (): Promise<{ pods?: { name: string }[]; error?: string }> => ({ pods: [] })),
+  prometheusDiscover: vi.fn(),
+  prometheusQueryRange: vi.fn(),
 }));
 vi.mock("@srelens/core", async (orig) => ({ ...(await orig<typeof import("@srelens/core")>()), ...core }));
 
@@ -33,8 +35,101 @@ beforeEach(() => {
   vi.clearAllMocks();
   __resetUsageHistoryForTests();
   core.podMetrics.mockResolvedValue({ metrics: [reading("web-0", 400, 100), reading("other", 9, 9)] });
+  core.prometheusDiscover.mockResolvedValue({ candidates: [] });
 });
 afterEach(cleanup);
+
+describe("history from Prometheus", () => {
+  type Ask = { query: string; start: number; end: number; step: number };
+  /** Every step of the range, at half a core and 200 MiB. */
+  const full = async (_context: string, _source: unknown, { query, start, end, step }: Ask) => {
+    const points = [];
+    for (let at = start; at <= end; at += step) points.push({ at: at * 1000, value: query.includes("cpu") ? 0.5 : 200 * 2 ** 20 });
+    return { series: [{ labels: {}, points }] };
+  };
+  const asked = () => {
+    const { start, end } = core.prometheusQueryRange.mock.calls.at(-1)![2] as Ask;
+    return (end - start) / 3600;
+  };
+  const range = (name: string) => screen.getByRole("radio", { name });
+  beforeEach(() => {
+    core.prometheusDiscover.mockResolvedValue({ candidates: [{ namespace: "monitoring", service: "prometheus", port: 9090, flavour: "prometheus" }] });
+    core.prometheusQueryRange.mockImplementation(full);
+  });
+
+  it("opens on the last hour when the cluster has one, and says where it is from", async () => {
+    show(pod());
+    expect(await screen.findByText("The last hour, from Prometheus (monitoring/prometheus).")).toBeDefined();
+    expect(asked()).toBe(1);
+    expect(stats()[0]).toContain(localized("latest 0.5 cores"));
+    expect(stats()[1]).toContain("latest 200 MiB");
+    // The same limits as the live charts are measured against.
+    expect(charts()[0]).toContain(localized("limit above 0.5 cores"));
+  });
+
+  it("reads the range picked, and goes back to this session's readings on Live", async () => {
+    show(pod());
+    await screen.findByText(/^The last hour, from Prometheus/);
+    await userEvent.click(range("7d"));
+    expect(await screen.findByText(/^The last 7 days, from Prometheus/)).toBeDefined();
+    expect(asked()).toBe(7 * 24);
+    await userEvent.click(range("Live"));
+    expect(await screen.findByText(/read while srelens was open|taken while srelens was open/)).toBeDefined();
+    await waitFor(() => expect(stats()[0]).toContain(localized("latest 0.4 cores")));
+  });
+
+  it("keeps the charts drawn while another range is read", async () => {
+    show(pod());
+    await screen.findByText(/^The last hour, from Prometheus/);
+    core.prometheusQueryRange.mockReturnValue(new Promise(() => {}));
+    await userEvent.click(range("24h"));
+    expect(screen.getByText(/^The last hour, from Prometheus/)).toBeDefined();
+    expect(screen.getByRole("status").textContent).toContain("Reading the last 24 hours");
+  });
+
+  it("says why Prometheus could not be read, shows this session's readings, and tries again on Retry", async () => {
+    core.prometheusQueryRange.mockResolvedValue({ error: 'ApiError: services "prometheus" is forbidden: Forbidden' });
+    show(pod());
+    expect(await screen.findByText("Could not read Prometheus")).toBeDefined();
+    await waitFor(() => expect(stats()[0]).toContain(localized("latest 0.4 cores")));
+    core.prometheusQueryRange.mockImplementation(full);
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/^The last hour, from Prometheus/)).toBeDefined();
+    expect(screen.queryByText("Could not read Prometheus")).toBeNull();
+  });
+
+  it("tells a Prometheus with nothing for this pod from one that failed", async () => {
+    core.prometheusQueryRange.mockResolvedValue({ series: [] });
+    show(pod());
+    expect(await screen.findByText("Prometheus has no CPU or memory readings for it in the last hour.")).toBeDefined();
+    expect(screen.queryByText("Could not read Prometheus")).toBeNull();
+    await waitFor(() => expect(stats()[0]).toContain(localized("latest 0.4 cores")));
+  });
+
+  it("leaves out a pod of the same name before this one", async () => {
+    show(pod({ creationTimestamp: new Date(Date.now() - 10 * MIN).toISOString() }));
+    await screen.findByText(/^The last hour, from Prometheus/);
+    const drawn = Number(screen.getAllByRole("button", { name: /Show values table/ })[0].textContent!.match(/\d+/)![0]);
+    expect(drawn).toBeLessThanOrEqual(21);
+    expect(drawn).toBeGreaterThan(15);
+  });
+
+  it("offers no ranges without a Prometheus, and says there is none", async () => {
+    core.prometheusDiscover.mockResolvedValue({ candidates: [] });
+    show(pod());
+    expect(await screen.findByText(/No Prometheus was found in this cluster/)).toBeDefined();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(core.prometheusQueryRange).not.toHaveBeenCalled();
+  });
+
+  it("says when it could not look for a Prometheus, which is not the same as there being none", async () => {
+    core.prometheusDiscover.mockResolvedValue({ error: "ApiError: services is forbidden: Forbidden" });
+    show(pod());
+    expect(await screen.findByText("Could not look for a Prometheus")).toBeDefined();
+    expect(screen.queryByText(/No Prometheus was found/)).toBeNull();
+    await waitFor(() => expect(charts()).toHaveLength(2));
+  });
+});
 
 describe("a pod's Metrics tab", () => {
   it("charts CPU and memory from the readings held, and says how much time they cover", async () => {

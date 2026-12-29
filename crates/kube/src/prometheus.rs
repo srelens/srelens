@@ -1,5 +1,6 @@
-//! `k8s.prometheusDiscover` and `k8s.prometheusQuery` — reading a metrics
-//! backend the cluster already runs, without installing anything.
+//! `k8s.prometheusDiscover`, `k8s.prometheusQuery` and
+//! `k8s.prometheusQueryRange` — reading a metrics backend the cluster already
+//! runs, without installing anything.
 //!
 //! ## Why this exists
 //!
@@ -217,17 +218,13 @@ pub struct Sample {
     pub value: f64,
 }
 
-/// Read an instant-query response.
+/// The result of a query response, whatever its type.
 ///
 /// Prometheus reports its own failures in a 200 body (`status: "error"`), so
 /// the status field is checked before the data — a caller that only looked at
 /// the HTTP code would read a failed query as an empty result, which for a
 /// topology means "no traffic" rather than "we could not ask".
-///
-/// A sample's value arrives as a STRING, and one that will not parse is
-/// dropped rather than defaulted: `NaN`, `+Inf` and `-Inf` are all legal there
-/// and none of them is a rate worth drawing.
-pub fn parse_instant(body: &Value) -> Result<Vec<Sample>, String> {
+fn checked_result(body: &Value) -> Result<&Vec<Value>, String> {
     match body.get("status").and_then(Value::as_str) {
         Some("success") => {}
         Some("error") => {
@@ -237,10 +234,32 @@ pub fn parse_instant(body: &Value) -> Result<Vec<Sample>, String> {
         }
         _ => return Err("not a Prometheus query response".into()),
     }
-    let result = body
+    body
         .pointer("/data/result")
         .and_then(Value::as_array)
-        .ok_or("query response carried no result")?;
+        .ok_or_else(|| "query response carried no result".to_string())
+}
+
+/// The labels a result entry is identified by.
+fn labels_of(entry: &Value) -> BTreeMap<String, String> {
+    entry
+        .get("metric")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Read an instant-query response.
+///
+/// A sample's value arrives as a STRING, and one that will not parse is
+/// dropped rather than defaulted: `NaN`, `+Inf` and `-Inf` are all legal there
+/// and none of them is a rate worth drawing.
+pub fn parse_instant(body: &Value) -> Result<Vec<Sample>, String> {
+    let result = checked_result(body)?;
     // A scalar — `time()`, or a vector reduced to one number — arrives as
     // `[ts, "value"]` in `result` directly. Read as a vector, its two elements
     // were skipped as malformed entries and a real answer came back as an
@@ -263,15 +282,6 @@ pub fn parse_instant(body: &Value) -> Result<Vec<Sample>, String> {
     }
     let mut out = Vec::with_capacity(result.len());
     for entry in result {
-        let labels = entry
-            .get("metric")
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
         // `[ <unix seconds>, "<value>" ]` — the timestamp is not kept: an
         // instant query is answered as of now, and a caller that wanted a
         // series would have asked for a range.
@@ -284,7 +294,10 @@ pub fn parse_instant(body: &Value) -> Result<Vec<Sample>, String> {
         if !value.is_finite() {
             continue;
         }
-        out.push(Sample { labels, value });
+        out.push(Sample {
+            labels: labels_of(entry),
+            value,
+        });
     }
     Ok(out)
 }
@@ -359,15 +372,18 @@ pub async fn instant_query(
     port: i32,
     query: &str,
 ) -> Result<Vec<Sample>, String> {
-    let path = instant_query_path(namespace, service, port, query);
-    let req = Request::get(&path)
+    parse_instant(&proxied(client, &instant_query_path(namespace, service, port, query)).await?)
+}
+
+/// One GET through the API server's proxy.
+async fn proxied(client: &kube::Client, path: &str) -> Result<Value, String> {
+    let req = Request::get(path)
         .body(Vec::new())
         .map_err(|e| e.to_string())?;
-    let body: Value = tokio::time::timeout(request_timeout(), client.request(req))
+    tokio::time::timeout(request_timeout(), client.request(req))
         .await
         .map_err(|_| "prometheus query timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    parse_instant(&body)
+        .map_err(|e| e.to_string())
 }
 
 /// `k8s.prometheusQuery` — one PromQL instant query, proxied through the API
@@ -394,6 +410,136 @@ pub fn prometheus_query_capability(cache: Arc<ClientCache>) -> Capability {
                 .await
                 .map_err(CapabilityError::Handler)?;
                 Ok(QueryOut { series })
+            }
+        },
+    )
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QueryRangeIn {
+    pub context: String,
+    /// Where the query API is, as for `k8s.prometheusQuery`.
+    pub namespace: String,
+    pub service: String,
+    pub port: i32,
+    /// PromQL, evaluated once for every step of the range.
+    pub query: String,
+    /// The first moment, in Unix seconds.
+    pub start: i64,
+    /// The last moment, in Unix seconds.
+    pub end: i64,
+    /// Seconds between points. At most 11000 points fit in one range.
+    pub step: i64,
+}
+
+/// One moment of a series.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Point {
+    /// Unix milliseconds, which is what a chart's time axis is drawn in.
+    pub at: i64,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct RangeSeries {
+    pub labels: BTreeMap<String, String>,
+    /// Oldest first. A step with no value is absent, not zero.
+    pub points: Vec<Point>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct QueryRangeOut {
+    pub series: Vec<RangeSeries>,
+}
+
+/// The most points Prometheus answers for one series.
+const MAX_POINTS: i64 = 11_000;
+
+/// Refuse a range Prometheus would, before it is sent: its own reason is in a
+/// 400 body, which the API server's proxy does not reliably pass on.
+fn check_range(start: i64, end: i64, step: i64) -> Result<(), String> {
+    if step <= 0 {
+        return Err("step must be at least one second".into());
+    }
+    if start >= end {
+        return Err("start must be before end".into());
+    }
+    if end.saturating_sub(start) / step >= MAX_POINTS {
+        return Err(format!(
+            "that range has more than {MAX_POINTS} points; use a longer step"
+        ));
+    }
+    Ok(())
+}
+
+/// The API server path that proxies one range query to a Service.
+fn range_query_path(input: &QueryRangeIn) -> String {
+    format!(
+        "/api/v1/namespaces/{}/services/{}:{}/proxy/api/v1/query_range?query={}&start={}&end={}&step={}",
+        input.namespace,
+        input.service,
+        input.port,
+        encode_query(&input.query),
+        input.start,
+        input.end,
+        input.step,
+    )
+}
+
+/// Read a range-query response. Values that are no finite number are dropped,
+/// as [`parse_instant`] drops them, and leave a gap.
+fn parse_range(body: &Value) -> Result<Vec<RangeSeries>, String> {
+    let result = checked_result(body)?;
+    if let Some(other) = body
+        .pointer("/data/resultType")
+        .and_then(Value::as_str)
+        .filter(|kind| *kind != "matrix")
+    {
+        return Err(format!("unsupported result type `{other}` for a range query"));
+    }
+    Ok(result
+        .iter()
+        .map(|entry| RangeSeries {
+            labels: labels_of(entry),
+            points: entry
+                .get("values")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|point| {
+                    let at = point.get(0)?.as_f64()?;
+                    let value = point.get(1)?.as_str()?.parse::<f64>().ok()?;
+                    value.is_finite().then_some(Point {
+                        at: (at * 1000.0).round() as i64,
+                        value,
+                    })
+                })
+                .collect(),
+        })
+        .collect())
+}
+
+/// `k8s.prometheusQueryRange` — one PromQL query over a stretch of time,
+/// proxied through the API server.
+pub fn prometheus_query_range_capability(cache: Arc<ClientCache>) -> Capability {
+    Capability::typed::<QueryRangeIn, QueryRangeOut, _, _>(
+        "k8s.prometheusQueryRange",
+        "run a PromQL query over a range of time against an in-cluster Prometheus",
+        Annotations::READ_ONLY,
+        move |input: QueryRangeIn| {
+            let cache = cache.clone();
+            async move {
+                check_range(input.start, input.end, input.step).map_err(CapabilityError::Handler)?;
+                let client = cache
+                    .get(&input.context)
+                    .await
+                    .map_err(CapabilityError::Handler)?;
+                let body = proxied(&client, &range_query_path(&input))
+                    .await
+                    .map_err(CapabilityError::Handler)?;
+                Ok(QueryRangeOut {
+                    series: parse_range(&body).map_err(CapabilityError::Handler)?,
+                })
             }
         },
     )
@@ -442,9 +588,12 @@ mod tests {
         let discover = prometheus_discover_capability(cache.clone());
         assert_eq!(discover.id, "k8s.prometheusDiscover");
         assert!(discover.annotations.read_only);
-        let query = prometheus_query_capability(cache);
+        let query = prometheus_query_capability(cache.clone());
         assert_eq!(query.id, "k8s.prometheusQuery");
         assert!(query.annotations.read_only);
+        let range = prometheus_query_range_capability(cache);
+        assert_eq!(range.id, "k8s.prometheusQueryRange");
+        assert!(range.annotations.read_only);
     }
 
     #[test]
@@ -590,6 +739,63 @@ mod tests {
         assert!(err.contains("bad_data"), "{err}");
         assert!(err.contains("parse error"), "{err}");
         assert!(parse_instant(&json!({ "hello": "world" })).is_err());
+    }
+
+    #[test]
+    fn a_range_is_read_from_the_payload_the_window_sends() {
+        // `prometheusQueryRange` in packages/core sends exactly this.
+        let input: QueryRangeIn = serde_json::from_value(json!({
+            "context": "dev", "namespace": "monitoring", "service": "prometheus", "port": 9090,
+            "query": "up", "start": 1_710_000_000, "end": 1_710_003_600, "step": 30
+        }))
+        .unwrap();
+        assert_eq!(
+            range_query_path(&input),
+            "/api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/query_range?query=up&start=1710000000&end=1710003600&step=30"
+        );
+    }
+
+    #[test]
+    fn a_range_that_asks_for_nothing_or_too_much_is_refused_before_it_is_sent() {
+        let ask = |start: i64, end: i64, step: i64| check_range(start, end, step);
+        assert!(ask(100, 200, 10).is_ok());
+        assert!(ask(200, 100, 10).unwrap_err().contains("start"));
+        assert!(ask(100, 200, 0).unwrap_err().contains("step"));
+        assert!(ask(100, 200, -5).unwrap_err().contains("step"));
+        // Prometheus' own ceiling, said here because a proxy may not pass its reason on.
+        assert!(ask(0, 11_001, 1).unwrap_err().contains("11000"));
+        assert!(ask(i64::MIN, i64::MAX, 1).is_err(), "must not overflow");
+    }
+
+    #[test]
+    fn reads_the_points_of_a_range_in_milliseconds_and_drops_the_ones_that_are_no_number() {
+        let body = json!({
+            "status": "success",
+            "data": { "resultType": "matrix", "result": [{
+                "metric": { "pod": "web-0" },
+                "values": [[1710000000, "0.5"], [1710000030.5, "NaN"], [1710000060.25, "0.75"]]
+            }] }
+        });
+        let series = parse_range(&body).unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].labels["pod"], "web-0");
+        assert_eq!(
+            series[0].points,
+            vec![
+                Point { at: 1_710_000_000_000, value: 0.5 },
+                Point { at: 1_710_000_060_250, value: 0.75 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_range_is_an_error_and_so_is_an_answer_of_another_shape() {
+        let failed = json!({ "status": "error", "errorType": "bad_data", "error": "parse error" });
+        assert!(parse_range(&failed).unwrap_err().contains("parse error"));
+        let vector = json!({ "status": "success", "data": { "resultType": "vector", "result": [] } });
+        assert!(parse_range(&vector).unwrap_err().contains("vector"));
+        let empty = json!({ "status": "success", "data": { "resultType": "matrix", "result": [] } });
+        assert_eq!(parse_range(&empty).unwrap(), vec![]);
     }
 
     #[test]

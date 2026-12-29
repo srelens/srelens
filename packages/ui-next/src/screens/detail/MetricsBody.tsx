@@ -1,10 +1,12 @@
-import { asRecord, str, type K8sObject } from "@srelens/core";
+import { useState } from "react";
+import { asRecord, str, type K8sObject, type PrometheusPoint } from "@srelens/core";
 import type { NativeTimeseriesData, NativeTimeseriesThreshold } from "@srelens/core/lib/nativeComponents";
-import { EmptyState, LoadingState } from "@srelens/ui-kit";
+import { EmptyState, LoadingState, Tabs } from "@srelens/ui-kit";
 import { FailureAlert } from "../../lib/errorCopy";
 import { ownHistory, spanWords } from "../../lib/kinds/columns";
 import type { UsageSample } from "../../lib/usageHistory";
-import { useUsage, type Usage } from "../../lib/useUsage";
+import { PAST_RANGES, useUsagePast, type Past } from "../../lib/usagePast";
+import { useUsage, type Usage, type UsageSubject } from "../../lib/useUsage";
 import { selectorOf } from "../../lib/workloadSelector";
 import { NativeTimeseries } from "../../native-components/NativeTimeseries";
 import { formatValue } from "../../native-components/timeseries";
@@ -16,39 +18,44 @@ import { usageBounds, type Bound } from "./metricTiles";
  */
 const GAP_MS = 3 * 60_000;
 
+const LIVE = "live";
+const CHOICES = [{ id: LIVE, label: "Live" }, ...PAST_RANGES.map(({ id }) => ({ id, label: id }))];
+
 /** One resource's chart, in the units the chart draws: cores and bytes. */
 function chartOf(
   label: string,
   unit: "cores" | "bytes",
-  samples: UsageSample[],
-  valueOf: (sample: UsageSample) => number,
+  points: PrometheusPoint[],
   bound: { of: Bound["of"]; value: number } | null,
+  /** The stretch history was asked for. This session's readings are their own. */
+  past?: Past,
 ): NativeTimeseriesData {
+  const gap = Math.max(GAP_MS, past ? past.range.step * 1500 : 0);
   const times: number[] = [];
   const values: (number | null)[] = [];
-  for (const sample of samples) {
+  for (const point of points) {
     // To the second: finer says nothing here, and every time shown would carry it.
-    const at = Math.floor(sample.at / 1000) * 1000;
+    const at = Math.floor(point.at / 1000) * 1000;
     const before = times[times.length - 1];
-    if (before !== undefined && at - before > GAP_MS) {
+    if (before !== undefined && at - before > gap) {
       times.push(Math.floor((before + at) / 2));
       values.push(null);
     }
     times.push(at);
-    values.push(valueOf(sample));
+    values.push(point.value);
   }
   const start = times[0];
   // Drawn only when usage is near it. Far above, it would press the line flat
   // against the bottom of a chart whose point is how the figure moves.
   const threshold: NativeTimeseriesThreshold | null =
-    bound && Math.max(...samples.map(valueOf)) >= bound.value / 2
+    bound && Math.max(...points.map((p) => p.value)) >= bound.value / 2
       ? { label: bound.of, value: bound.value, direction: "above", tone: bound.of === "request" ? "info" : "sev" }
       : null;
   return {
     label,
     unit,
     // At least a minute, so that a first reading alone has an axis to sit on.
-    range: { start, end: Math.max(times[times.length - 1], start + 60_000) },
+    range: past ? { start: past.start, end: past.end } : { start, end: Math.max(times[times.length - 1], start + 60_000) },
     times,
     series: [{ name: label, values }],
     thresholds: threshold ? [threshold] : [],
@@ -80,30 +87,108 @@ function coverage(samples: UsageSample[], pods: Usage["pods"]): string {
   return `${over} while srelens was open. It keeps up to an hour.${sum}`;
 }
 
+/** The two charts, each against its own bound. A resource with no readings has no chart. */
+function Charts({ kind, object, cpu, memory, past }: { kind: string; object: K8sObject; cpu: PrometheusPoint[]; memory: PrometheusPoint[]; past?: Past }) {
+  const latest = {
+    at: 0,
+    cpu: (cpu[cpu.length - 1]?.value ?? 0) * 1000,
+    memory: (memory[memory.length - 1]?.value ?? 0) / 2 ** 20,
+  };
+  const bounds = usageBounds(kind, object, latest);
+  const cpuBound = bounds.cpu && { of: bounds.cpu.of, percent: bounds.cpu.percent, value: bounds.cpu.bound / 1000 };
+  const memoryBound = bounds.memory && { of: bounds.memory.of, percent: bounds.memory.percent, value: bounds.memory.bound * 2 ** 20 };
+  return (
+    <>
+      {cpu.length > 0 && <UsageChart data={chartOf("CPU", "cores", cpu, cpuBound, past)} bound={cpuBound} />}
+      {memory.length > 0 && <UsageChart data={chartOf("Memory", "bytes", memory, memoryBound, past)} bound={memoryBound} />}
+    </>
+  );
+}
+
+const NOTE = "px-3 py-2 text-[0.75rem] text-muted";
+
 /**
- * The Metrics tab of a pod, a node or a workload: CPU and memory over the time
- * srelens has been reading them, up to an hour (#154).
+ * The Metrics tab of a pod, a node or a workload: CPU and memory over time (#154).
  *
- * metrics-server has no past, so the charts start when this window first read
- * the subject and say so, and a stretch with no readings is a gap in the line.
+ * From a Prometheus the cluster already runs, over the range picked. Without
+ * one, or when it cannot be read, from what this window has read itself:
+ * metrics-server has no past, so those charts start when it first read the
+ * subject and say so. A stretch with no readings is a gap in the line.
  */
 export function MetricsBody({ kind, object, context }: { kind: string; object: K8sObject; context: string }) {
   const metadata = asRecord(object.metadata);
   const workload = kind !== "Pod" && kind !== "Node";
-  const usage = useUsage({
+  const subject: UsageSubject = {
     kind,
     context,
     namespace: str(metadata.namespace),
     name: str(metadata.name),
     ...(workload ? { selector: selectorOf(object) } : {}),
-  });
-  const samples = ownHistory({ created: str(metadata.creationTimestamp) || undefined, usageHistory: usage.samples });
-  const latest = samples[samples.length - 1];
+  };
+  const [choice, setChoice] = useState(PAST_RANGES[0].id);
+  const range = PAST_RANGES.find((r) => r.id === choice) ?? null;
+  const history = useUsagePast(subject, range);
+  // One of the same name before this one is not this one's past.
+  const born = Date.parse(str(metadata.creationTimestamp));
+  const own = (points: PrometheusPoint[]) => (Number.isNaN(born) ? points : points.filter((p) => p.at >= born));
+  const past = range ? history.past : undefined;
+  const cpu = own(past?.cpu ?? []);
+  const memory = own(past?.memory ?? []);
+  const drawn = past && (cpu.length > 0 || memory.length > 0) ? past : undefined;
+  // Read only while its charts are the ones shown.
+  const usage = useUsage(drawn ? null : subject);
+
+  const header = (
+    <>
+      {history.found && (
+        <div className="px-3 pt-2">
+          <Tabs tabs={CHOICES} active={choice} onChange={setChoice} label="Time range" variant="segmented" mode="radio" />
+        </div>
+      )}
+      {history.reading && history.found && <p role="status" className={NOTE}>{`Reading the last ${range!.words}…`}</p>}
+      {range && !history.reading && history.error !== undefined && (
+        <FailureAlert
+          title={history.found ? "Could not read Prometheus" : "Could not look for a Prometheus"}
+          error={history.error}
+          onRetry={history.retry}
+          className="m-3"
+        />
+      )}
+      {past && !drawn && !history.reading && (
+        <p className={NOTE}>{`Prometheus has no CPU or memory readings for it in the last ${past.range.words}.`}</p>
+      )}
+    </>
+  );
+  if (drawn) {
+    const { source } = drawn;
+    return (
+      <div>
+        {header}
+        <p className={NOTE}>
+          {`The last ${drawn.range.words}, from Prometheus (${source.namespace}/${source.service}).${workload ? " The sum of its pods, which are found by name." : ""}`}
+        </p>
+        <Charts kind={kind} object={object} cpu={cpu} memory={memory} past={drawn} />
+      </div>
+    );
+  }
+  return (
+    <div>
+      {header}
+      <Live kind={kind} object={object} usage={usage} noPrometheus={history.found === false} />
+    </div>
+  );
+}
+
+/** What this window has read itself, up to an hour. */
+function Live({ kind, object, usage, noPrometheus }: { kind: string; object: K8sObject; usage: Usage; noPrometheus: boolean }) {
+  const workload = kind !== "Pod" && kind !== "Node";
+  const created = str(asRecord(object.metadata).creationTimestamp) || undefined;
+  const samples = ownHistory({ created, usageHistory: usage.samples });
 
   const failure = usage.status === "error" && (
     <FailureAlert title="Could not read usage" error={usage.error} onRetry={usage.retry} className="m-3" />
   );
-  if (!latest) {
+  if (samples.length === 0) {
     if (failure) return failure;
     if (usage.status === "loading") return <LoadingState label="Reading usage" />;
     return (
@@ -120,15 +205,19 @@ export function MetricsBody({ kind, object, context }: { kind: string; object: K
     );
   }
 
-  const { cpu, memory } = usageBounds(kind, object, latest);
-  const cpuBound = cpu && { of: cpu.of, percent: cpu.percent, value: cpu.bound / 1000 };
-  const memoryBound = memory && { of: memory.of, percent: memory.percent, value: memory.bound * 2 ** 20 };
   return (
-    <div>
+    <>
       {failure}
-      <p className="px-3 py-2 text-[0.75rem] text-muted">{coverage(samples, usage.pods)}</p>
-      <UsageChart data={chartOf("CPU", "cores", samples, (s) => s.cpu / 1000, cpuBound)} bound={cpuBound} />
-      <UsageChart data={chartOf("Memory", "bytes", samples, (s) => s.memory * 2 ** 20, memoryBound)} bound={memoryBound} />
-    </div>
+      <p className={NOTE}>
+        {coverage(samples, usage.pods)}
+        {noPrometheus && " No Prometheus was found in this cluster, so there is nothing older."}
+      </p>
+      <Charts
+        kind={kind}
+        object={object}
+        cpu={samples.map((s) => ({ at: s.at, value: s.cpu / 1000 }))}
+        memory={samples.map((s) => ({ at: s.at, value: s.memory * 2 ** 20 }))}
+      />
+    </>
   );
 }

@@ -630,6 +630,9 @@ fn build_with(
     reg.register(srelens_kube::prometheus::prometheus_query_capability(
         cache.clone(),
     ));
+    reg.register(
+        srelens_kube::prometheus::prometheus_query_range_capability(cache.clone()),
+    );
     reg.register(srelens_kube::connections::pod_connections_capability(
         cache.clone(),
     ));
