@@ -269,6 +269,8 @@ function Legend({ data }: { data: NativeTimeseriesData }) {
   </>;
 }
 
+const reading = (value: number | null, unit: NativeTimeseriesData["unit"]) => value === null ? "No sample" : formatValue(value, unit);
+
 function cell(value: number | null, data: NativeTimeseriesData): string {
   if (value === null) return "No sample";
   const crossed = (data.thresholds ?? []).filter(threshold => breached(value, threshold))
@@ -314,7 +316,7 @@ export function NativeTimeseries({ data }: { data: NativeTimeseriesData }) {
       {/* The pointer's shortcut to what the values table says in full. */}
       {at !== undefined && <span className="native-timeseries-readout" aria-hidden="true">
         {sampleFormat(data.times).format(at)}
-        {data.series.map(entry => <span key={entry.name}>{"  "}{entry.name} <strong>{cell(entry.values[pointed!], data)}</strong></span>)}
+        {data.series.map(entry => <span key={entry.name}>{"  "}{entry.name} <strong>{reading(entry.values[pointed!], data.unit)}</strong></span>)}
       </span>}
     </div>
     <div className="native-timeseries-frame" ref={ref}><Plot data={data} width={width} summary={summary} pointed={pointed} onPoint={setPointed}/></div>
