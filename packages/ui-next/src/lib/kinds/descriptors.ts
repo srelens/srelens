@@ -1,5 +1,5 @@
 import { K8S_KIND, WATCHABLE_KINDS, listNamespaces, listNodes, listResource, nodeMetrics, podMetrics, type ResourceKind } from "@srelens/core";
-import { recordUsage, USAGE_POLL_MS } from "../usageHistory";
+import { nodeUsageKey, recordNodeUsage, recordUsage, USAGE_POLL_MS } from "../usageHistory";
 import type { Column } from "@srelens/ui-kit";
 import {
   clusterRoleBindingColumns,
@@ -65,15 +65,17 @@ const isClusterScoped = (kind: string) => (CLUSTER_SCOPED as readonly string[]).
  * Merges `listNodes` with `nodeMetrics` by name. Best-effort on the metrics
  * half: a cluster with no metrics-server (so `nodeMetrics` errors) must still
  * list its nodes, just without CPU/memory readings — only `list.error`
- * propagates.
+ * propagates. Each reading is kept for the row's graph, as a pod's is.
  */
 const loadNodes = async (context: string) => {
   const [list, metrics] = await Promise.all([listNodes(context), nodeMetrics(context)]);
   const byName = new Map((metrics.metrics ?? []).map((m) => [m.name, m]));
+  const past = recordNodeUsage(context, metrics.metrics ?? []);
   const rows: NodeRow[] = (list.nodes ?? []).map((n) => ({
     ...n,
     cpu: byName.get(n.name)?.cpuMillicores,
     memory: byName.get(n.name)?.memoryMiB,
+    usageHistory: past.get(nodeUsageKey(n.name)),
   }));
   return { rows, error: list.error };
 };

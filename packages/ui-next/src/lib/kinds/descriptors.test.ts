@@ -4,13 +4,17 @@ import { WATCHABLE_KINDS, type ResourceKind } from "@srelens/core";
 
 // Hoisted for the same reason resourceList.test.tsx hoists its doubles:
 // `vi.mock` is lifted above every declaration in the file.
-const { listNamespaces, podMetrics } = vi.hoisted(() => ({
+const { listNamespaces, listNodes, nodeMetrics, podMetrics } = vi.hoisted(() => ({
   listNamespaces: vi.fn(),
+  listNodes: vi.fn(),
+  nodeMetrics: vi.fn(),
   podMetrics: vi.fn(),
 }));
 vi.mock("@srelens/core", async (orig) => ({
   ...(await orig<typeof import("@srelens/core")>()),
   listNamespaces,
+  listNodes,
+  nodeMetrics,
   podMetrics,
 }));
 
@@ -170,6 +174,17 @@ describe("descriptors", () => {
         expect(actions.drain).toBeUndefined();
       }
     });
+  });
+
+  it("hands each node its readings so far, and none to one the metrics do not mention", async () => {
+    __resetUsageHistoryForTests();
+    listNodes.mockResolvedValue({ nodes: [{ name: "a" }, { name: "b" }] });
+    nodeMetrics.mockResolvedValue({ metrics: [{ name: "a", cpuMillicores: 500, memoryMiB: 900 }] });
+    const { rows } = await descriptorFor("nodes")!.load!("prod", "");
+    expect(rows).toEqual([
+      { name: "a", cpu: 500, memory: 900, usageHistory: [{ at: expect.any(Number), cpu: 500, memory: 900 }] },
+      { name: "b" },
+    ]);
   });
 
   describe("pod metrics enrichment", () => {

@@ -757,22 +757,37 @@ describe("node columns", () => {
   /**
    * #830: the amount alone does not say whether a node is busy. The bar is the
    * share of the node's allocatable capacity in use — the one Overview draws.
+   * CPU says the same share as a graph of the last ten minutes, as a pod's does
+   * (#154): it moves, and memory mostly does not.
    */
-  describe("the usage bar", () => {
+  describe("the usage bar and graph", () => {
     afterEach(cleanup);
     const loaded: NodeRow = { ...node, cpu: 1000, memory: 6144 };
 
     it("draws the share of the node's allocatable capacity, named for the node and the resource", () => {
-      draw(cpu, loaded);
-      const bar = screen.getByRole("meter", { name: "n1 CPU" });
       // 1000m of 4000m.
-      expect(bar.getAttribute("aria-valuenow")).toBe("25");
-      expect(bar.getAttribute("aria-valuetext")).toBe("25%");
+      const view = draw(cpu, loaded);
+      expect(screen.getByRole("img", { name: "n1 CPU, now 1 core, 25% of 4 cores" })).toBeDefined();
+      expect([...view.querySelectorAll(".num")].map((n) => n.textContent)).toEqual(["1 core", "25%"]);
       cleanup();
 
       draw(memory, loaded);
       // 6144 Mi of 8192 Mi.
       expect(screen.getByRole("meter", { name: "n1 memory" }).getAttribute("aria-valuetext")).toBe("75%");
+    });
+
+    it("draws where the node's CPU has been, and leaves out a node of the same name before it", () => {
+      const at = Date.UTC(2026, 11, 29, 10, 0, 0);
+      const usageHistory = [
+        { at, cpu: 4000, memory: 1 },
+        { at: at + 60_000, cpu: 200, memory: 1 },
+        { at: at + 120_000, cpu: 1000, memory: 1 },
+      ];
+      draw(cpu, { ...loaded, usageHistory });
+      expect(screen.getByRole("img").getAttribute("aria-label")).toContain("over the last 2 minutes");
+      cleanup();
+      draw(cpu, { ...loaded, usageHistory, created: new Date(at + 30_000).toISOString() });
+      expect(screen.getByRole("img").getAttribute("aria-label")).toContain("over the last 1 minute,");
     });
 
     it("keeps the amount beside the bar, and says what it is a share of", () => {
@@ -785,9 +800,12 @@ describe("node columns", () => {
 
     it("agrees with Overview: the percentage is core's nodeUsage, unrounded and unclamped", () => {
       const over: NodeRow = { ...node, cpu: 5600, memory: 1 };
-      draw(cpu, over);
-      const bar = screen.getByRole("meter", { name: "n1 CPU" });
-      // 140% of allocatable: the bar is full, the words say the real figure.
+      // 140% of allocatable, in words too.
+      expect(draw(cpu, over).textContent).toContain("140%");
+      cleanup();
+      draw(memory, { ...node, cpu: 1, memory: 8192 * 1.4 });
+      const bar = screen.getByRole("meter", { name: "n1 memory" });
+      // The bar is full, and the words say the real figure.
       expect(bar.getAttribute("aria-valuenow")).toBe("100");
       expect(bar.getAttribute("aria-valuetext")).toBe("140%");
       expect(nodeUsage(over, { name: "n1", cpuMillicores: 5600, memoryMiB: 1 }, undefined).cpuPercent).toBe(140);
@@ -796,13 +814,16 @@ describe("node columns", () => {
     it("draws a dash and no bar when there is no reading — an empty bar would say the node is idle", () => {
       const view = draw(cpu, node);
       expect(view.textContent).toBe("—");
+      expect(screen.queryByRole("img")).toBeNull();
+      cleanup();
+      expect(draw(memory, node).textContent).toBe("—");
       expect(screen.queryByRole("meter")).toBeNull();
     });
 
     it("draws the amount and no bar when the node reports no allocatable capacity", () => {
       const view = draw(cpu, { ...node, allocatableCpuMillicores: 0, cpu: 500, memory: 1 });
       expect(view.querySelector(".num")?.textContent).toBe("0.5 cores");
-      expect(screen.queryByRole("meter")).toBeNull();
+      expect(screen.queryByRole("img")).toBeNull();
       expect((view.firstElementChild as HTMLElement).title).toBe("");
     });
 

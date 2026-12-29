@@ -3,13 +3,13 @@ import { render, screen, waitFor, within, type RenderOptions } from "@testing-li
 import { render as renderBare } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement, ReactNode } from "react";
-import type { CrdRef, K8sObject, PodMetric } from "@srelens/core";
+import type { CrdRef, K8sObject, NodeMetric, PodMetric } from "@srelens/core";
 import type { KindDescriptor, ListRow } from "../../lib/kinds/types";
 
 // The reads behind the tab: the object itself, the pod usage its CPU and
 // Memory tiles show, and the two pane fetches it inherits from the shared
 // pane machinery.
-const { getObject, getManifest, getSecret, updateConfigData, saveOrDownload, listEvents, listCrds, podMetrics, podsForSelector, podsOnNode, cordonNode } = vi.hoisted(() => ({
+const { getObject, getManifest, getSecret, updateConfigData, saveOrDownload, listEvents, listCrds, nodeMetrics, podMetrics, podsForSelector, podsOnNode, cordonNode } = vi.hoisted(() => ({
   getSecret: vi.fn(async (): Promise<{ data?: Record<string, string>; yaml?: string; error?: string }> => ({ data: {} })),
   updateConfigData: vi.fn(async (): Promise<{ error?: string }> => ({})),
   saveOrDownload: vi.fn(async () => {}),
@@ -19,6 +19,7 @@ const { getObject, getManifest, getSecret, updateConfigData, saveOrDownload, lis
   listEvents: vi.fn(async () => ({ events: [] })),
   listCrds: vi.fn(async (): Promise<{ crds?: CrdRef[]; error?: string }> => ({ crds: [] })),
   podMetrics: vi.fn(async (): Promise<{ metrics?: PodMetric[]; error?: string }> => ({ metrics: [] })),
+  nodeMetrics: vi.fn(async (): Promise<{ metrics?: NodeMetric[]; error?: string }> => ({ metrics: [] })),
   podsForSelector: vi.fn(async () => ({ pods: [] })),
   podsOnNode: vi.fn(async () => ({ pods: [] })),
 }));
@@ -31,6 +32,7 @@ vi.mock("@srelens/core", async (importOriginal) => ({
   updateConfigData,
   listEvents,
   listCrds,
+  nodeMetrics,
   podMetrics,
   podsForSelector,
   podsOnNode,
@@ -57,7 +59,7 @@ vi.mock("../../extensions/ExtensionProviderSlot", () => ({
 
 import { ConsoleProvider } from "../../console";
 import { loadSectionFolds, setSectionOpen } from "../../lib/sectionFolds";
-import { __resetUsageHistoryForTests } from "../../lib/usageHistory";
+import { __resetUsageHistoryForTests, recordNodeUsage } from "../../lib/usageHistory";
 import { detailFacts } from "./detailData";
 import { ResourceTabView } from "./ResourceTabView";
 
@@ -508,6 +510,22 @@ describe("ResourceTabView — the full tab the design draws", () => {
       expect(strip[3].caption).toBe("75% of limit");
       const graphs = Array.from(document.querySelectorAll("[data-slot='metric-strip'] .stat svg"));
       expect(graphs.map((g) => g.getAttribute("aria-label"))).toEqual(["CPU", "Memory"]);
+    });
+
+    it("shows a node's usage against what it can allocate, with a graph of the hour held (#154)", async () => {
+      const now = Date.now();
+      recordNodeUsage("prod-eu", [{ name: "worker-1", cpuMillicores: 400, memoryMiB: 2048 }], now - 40 * 60_000);
+      nodeMetrics.mockResolvedValue({ metrics: [{ name: "worker-1", cpuMillicores: 1000, memoryMiB: 6144 }] });
+      getObject.mockResolvedValue({
+        object: { kind: "Node", apiVersion: "v1", metadata: { name: "worker-1" }, status: { allocatable: { cpu: "4", memory: "8Gi" } } } as K8sObject,
+      });
+      descriptorFor.mockReturnValue(podDescriptor({ k8sKind: "Node", panes: {} }));
+      await openPod({ kind: "Node", namespace: null, name: "worker-1" });
+      await waitFor(() => expect(tiles().find((t) => t.label === "CPU")?.value).toBe("1 core"));
+      expect(tiles().find((t) => t.label === "CPU")?.caption).toBe("25% of allocatable");
+      expect(tiles().find((t) => t.label === "Memory")).toMatchObject({ value: "6.0 Gi", caption: "75% of allocatable" });
+      expect(screen.getByRole("img", { name: "CPU over the last 40 minutes" })).toBeDefined();
+      expect(podMetrics).not.toHaveBeenCalled();
     });
 
     it("omits the usage tiles rather than drawing em dashes when nothing reports any", async () => {

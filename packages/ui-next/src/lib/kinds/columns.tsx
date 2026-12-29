@@ -8,6 +8,7 @@ import {
   describeContainer,
   nodeUsage,
   podUsage,
+  type PodBound,
   type PodResourceUsage,
   phaseKind,
   podStatus,
@@ -61,7 +62,7 @@ export type PodRow = PodSummary & {
 };
 
 /**
- * A pod's readings that are its own.
+ * A pod's readings that are its own, or a node's.
  *
  * History is kept by namespace and name, and a StatefulSet's `web-0` deleted
  * and created again is a new pod under the old name. The readings carry no
@@ -69,7 +70,7 @@ export type PodRow = PodSummary & {
  * created — so whatever was read before then belonged to the pod before it,
  * and is not drawn as this one's past.
  */
-export function ownHistory(row: Pick<PodRow, "created" | "usageHistory">): UsageSample[] {
+export function ownHistory(row: { created?: string | null; usageHistory?: UsageSample[] }): UsageSample[] {
   const samples = row.usageHistory ?? [];
   const born = row.created ? Date.parse(row.created) : NaN;
   return Number.isNaN(born) ? samples : samples.filter((s) => s.at >= born);
@@ -82,7 +83,12 @@ export function spanWords(ms: number): string {
   const seconds = Math.round(ms / 1000);
   return `${seconds} second${seconds === 1 ? "" : "s"}`;
 }
-export type NodeRow = NodeSummary & { cpu?: number; memory?: number };
+export type NodeRow = NodeSummary & {
+  cpu?: number;
+  memory?: number;
+  /** As a pod row's, and read through `ownHistory` for the same reason. */
+  usageHistory?: UsageSample[];
+};
 
 /** A thin space (U+2009), not a locale comma — the design's CPU thousands separator. */
 const THIN_SPACE = " ";
@@ -263,12 +269,13 @@ function PodUsageCell({
 }
 
 /**
- * The colour of a pod's usage, in the list and on the pod's own page alike: by
- * load against a limit, since near it is near being throttled or killed.
+ * The colour of a pod's or node's usage, in the list and on its own page alike:
+ * by load against a limit or what a node can allocate, since near it is near
+ * being throttled or killed.
  * Against a request it is not a verdict at all, so one quiet tone however far
  * past it goes; with no bound, nothing to judge by.
  */
-export function usageTone(usage: PodResourceUsage | null): Tone {
+export function usageTone(usage: { percent: number; of: PodBound | "allocatable" } | null): Tone {
   return usage === null ? "muted" : usage.of === "request" ? "info" : loadTone(usage.percent);
 }
 
@@ -565,8 +572,9 @@ function nodeLoad(n: NodeRow) {
 }
 
 /**
- * One node's CPU or memory in the Nodes list: the amount, and the same bar
- * Overview draws for it (#830).
+ * One node's CPU or memory in the Nodes list: the amount, and how much of the
+ * node it is (#830). Memory as the same bar Overview draws for it; CPU as a
+ * graph of its last ten minutes, for the reason a pod's is (#154).
  *
  * The amount alone does not say whether a node is busy — `1.6 Gi` is nothing
  * on a 64 Gi node and nearly all of a 2 Gi one — and this is the screen a
@@ -587,12 +595,15 @@ function nodeLoad(n: NodeRow) {
  */
 function NodeUsageCell({
   used,
+  history,
   allocatable,
   percent,
   format,
   what,
 }: {
   used: number | undefined;
+  /** The readings so far, oldest first. Given, they are drawn in place of the bar. */
+  history?: { at: number; value: number }[];
   allocatable: number;
   percent: number | null;
   format: (value: number) => string;
@@ -600,10 +611,29 @@ function NodeUsageCell({
 }) {
   if (used == null) return <div className={USAGE_CELL}>—</div>;
   const amount = format(used);
+  const drawn = history?.length ? history : [{ at: 0, value: used }];
+  const elapsed = drawn[drawn.length - 1].at - drawn[0].at;
+  const over = elapsed > 0 ? ` over the last ${spanWords(elapsed)}` : "";
   return (
     <div className={USAGE_CELL} title={percent === null ? undefined : `${amount} of ${format(allocatable)}`}>
       <span className="num w-[4.75rem] shrink-0 text-right">{amount}</span>
-      {percent !== null && (
+      {percent !== null && history && (
+        <>
+          <span className="min-w-0 flex-1">
+            <Sparkline
+              points={drawn.map((s) => s.value)}
+              at={drawn.map((s) => s.at)}
+              height={USAGE_GRAPH_HEIGHT}
+              fill={false}
+              ceiling={allocatable}
+              tone={loadTone(percent)}
+              ariaLabel={`${what}${over}, now ${amount}, ${Math.round(percent)}% of ${format(allocatable)}`}
+            />
+          </span>
+          <span className="num w-9 shrink-0 text-right text-[0.6875rem] text-muted">{Math.round(percent)}%</span>
+        </>
+      )}
+      {percent !== null && !history && (
         <span className="min-w-0 flex-1">
           {/* Unrounded and unclamped, as on Overview: `Meter` clamps the bar
               and rounds what it shows, and a node over its allocatable must
@@ -662,6 +692,7 @@ export const nodeColumns: Column<NodeRow>[] = [
     render: (n) => (
       <NodeUsageCell
         used={n.cpu}
+        history={ownHistory(n).map((s) => ({ at: s.at, value: s.cpu }))}
         allocatable={n.allocatableCpuMillicores}
         percent={nodeLoad(n).cpuPercent}
         format={formatNodeCpu}

@@ -10,6 +10,8 @@ import type {
   StatefulSetSummary,
 } from "@srelens/core";
 
+import { nodeUsageKey, usageHistory } from "./usageHistory";
+
 // `vi.hoisted` because `vi.mock` is hoisted above every declaration in this
 // file — the same pattern resourceList.test.tsx uses. Only the six capability
 // wrappers are replaced; `nodeUsage`, `clusterCapacity` and `K8S_KIND` stay
@@ -172,6 +174,8 @@ describe("useOverviewNodes", () => {
     expect(result.current.nodes[0].usage.cpuPercent).toBe(50);
     expect(result.current.nodes[1].usage.cpuPercent).toBe(25);
     expect(result.current.nodes[1].usage.memoryPercent).toBe(25);
+    // Kept, so a node opened from here has a past to draw (#154).
+    expect(usageHistory("prod", nodeUsageKey("a1")).map((s) => s.cpu)).toEqual([2000]);
     expect(result.current.capacity).toEqual({
       cpu: { usedMillicores: 4000, allocatableMillicores: 12000 },
       memory: { usedMiB: 12000, allocatableMiB: 32000 },

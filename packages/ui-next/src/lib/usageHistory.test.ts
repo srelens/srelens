@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  USAGE_KEPT_MS,
   USAGE_WINDOW_MS,
   __resetUsageHistoryForTests,
   __usageHistorySizeForTests,
+  nodeUsageKey,
+  recordNodeUsage,
   recordUsage,
   usageHistory,
 } from "./usageHistory";
@@ -33,7 +36,7 @@ describe("recordUsage", () => {
     expect(first).toHaveLength(1);
   });
 
-  it("keeps ten minutes and lets the rest go", () => {
+  it("hands a list ten minutes and no more", () => {
     recordUsage("dev", one(1), T0);
     recordUsage("dev", one(2), T0 + 60 * S);
     const out = recordUsage("dev", one(3), T0 + USAGE_WINDOW_MS + 30 * S);
@@ -50,7 +53,44 @@ describe("recordUsage", () => {
     // Two tabs on one list, each polling on its own clock.
     recordUsage("dev", one(120), T0);
     const out = recordUsage("dev", one(125), T0 + 2 * S);
-    expect(out.get("shop/web-0")).toEqual([{ at: T0 + 2 * S, cpu: 125, memory: 100 }]);
+    expect(out.get("shop/web-0")).toEqual([{ at: T0, cpu: 125, memory: 100 }]);
+  });
+
+  it("still grows when several screens together read more often than that", () => {
+    // Each reading used to push the last one's time along, so the next was
+    // always too close to it and the line stayed one point for ever.
+    for (let i = 0; i <= 20; i++) recordUsage("dev", one(i), T0 + i * 3 * S);
+    expect(usageHistory("dev", "shop/web-0", T0 + 60 * S).length).toBeGreaterThan(8);
+  });
+
+  it("keeps an hour, as one reading a minute once they are ten minutes old", () => {
+    const MIN = 60 * S;
+    for (let t = 0; t <= 90 * MIN; t += 10 * S) recordUsage("dev", one(t / S), T0 + t);
+    const now = T0 + 90 * MIN;
+    const held = usageHistory("dev", "shop/web-0", now);
+    expect(now - held[0].at).toBeGreaterThanOrEqual(USAGE_KEPT_MS - MIN);
+    expect(now - held[0].at).toBeLessThanOrEqual(USAGE_KEPT_MS);
+    const recent = held.filter((s) => s.at >= now - USAGE_WINDOW_MS);
+    const older = held.filter((s) => s.at < now - USAGE_WINDOW_MS);
+    expect(recent).toHaveLength(61);
+    expect(older.length).toBeGreaterThanOrEqual(49);
+    expect(older.length).toBeLessThanOrEqual(51);
+    // Real readings, not averages, and still in order.
+    expect(older.every((s) => s.cpu === (s.at - T0) / S)).toBe(true);
+    expect(held.map((s) => s.at)).toEqual([...held.map((s) => s.at)].sort((a, b) => a - b));
+  });
+
+  it("thins the past of a pod that is no longer read, too", () => {
+    for (let i = 0; i <= 60; i++) recordUsage("dev", one(i), T0 + i * 10 * S);
+    recordUsage("dev", [{ key: "pay/api-0", cpu: 1, memory: 1 }], T0 + 30 * 60 * S);
+    expect(usageHistory("dev", "shop/web-0", T0 + 30 * 60 * S)).toHaveLength(11);
+  });
+
+  it("keeps a node's readings apart from every pod's", () => {
+    recordUsage("dev", [{ key: "worker-1/worker-1", cpu: 1, memory: 1 }], T0);
+    const out = recordNodeUsage("dev", [{ name: "worker-1", cpuMillicores: 900, memoryMiB: 2048 }], T0);
+    expect(out.get(nodeUsageKey("worker-1"))).toEqual([{ at: T0, cpu: 900, memory: 2048 }]);
+    expect(usageHistory("dev", "worker-1/worker-1", T0).map((s) => s.cpu)).toEqual([1]);
   });
 
   it("keeps pods apart, and clusters apart", () => {
@@ -70,10 +110,10 @@ describe("recordUsage", () => {
 
   it("forgets a pod whose last reading has aged out, as a deleted pod's does", () => {
     recordUsage("dev", [{ key: "shop/gone-0", cpu: 1, memory: 1 }], T0);
-    recordUsage("dev", [{ key: "shop/web-0", cpu: 2, memory: 2 }], T0 + USAGE_WINDOW_MS + S);
-    expect(usageHistory("dev", "shop/gone-0", T0 + USAGE_WINDOW_MS + S)).toEqual([]);
+    recordUsage("dev", [{ key: "shop/web-0", cpu: 2, memory: 2 }], T0 + USAGE_KEPT_MS + S);
+    expect(usageHistory("dev", "shop/gone-0", T0 + USAGE_KEPT_MS + S)).toEqual([]);
     // And a pod of the same name created later starts afresh.
-    const out = recordUsage("dev", [{ key: "shop/gone-0", cpu: 7, memory: 7 }], T0 + USAGE_WINDOW_MS + 20 * S);
+    const out = recordUsage("dev", [{ key: "shop/gone-0", cpu: 7, memory: 7 }], T0 + USAGE_KEPT_MS + 20 * S);
     expect(out.get("shop/gone-0")).toHaveLength(1);
   });
 
@@ -106,10 +146,10 @@ describe("recordUsage", () => {
   it("forgets a cluster nobody reads any more, when another is read", () => {
     recordUsage("left", [{ key: "shop/web-0", cpu: 1, memory: 1 }], T0);
     // The reader has moved to another cluster and never comes back.
-    recordUsage("dev", one(2), T0 + USAGE_WINDOW_MS + S);
+    recordUsage("dev", one(2), T0 + USAGE_KEPT_MS + S);
     expect(__usageHistorySizeForTests()).toEqual({ clusters: 1, pods: 1 });
     // A cluster still inside its window is kept.
-    recordUsage("other", one(3), T0 + USAGE_WINDOW_MS + 2 * S);
+    recordUsage("other", one(3), T0 + USAGE_KEPT_MS + 2 * S);
     expect(__usageHistorySizeForTests()).toEqual({ clusters: 2, pods: 2 });
   });
 });
@@ -119,8 +159,8 @@ describe("usageHistory", () => {
     expect(usageHistory("dev", "shop/web-0", T0)).toEqual([]);
   });
 
-  it("shows only what is inside the window at the moment it is asked", () => {
+  it("shows only what is inside the hour at the moment it is asked", () => {
     recordUsage("dev", one(1), T0);
-    expect(usageHistory("dev", "shop/web-0", T0 + USAGE_WINDOW_MS + S)).toEqual([]);
+    expect(usageHistory("dev", "shop/web-0", T0 + USAGE_KEPT_MS + S)).toEqual([]);
   });
 });
