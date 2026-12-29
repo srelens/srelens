@@ -407,10 +407,6 @@ describe("pod columns", () => {
       const without = (draw(cpu, pod()).firstElementChild as HTMLElement).className;
       expect(withGraph).toBe(without);
       expect(withGraph).toMatch(/min-w-\[/);
-      // And cannot be dragged narrower than that room.
-      const nodeCpu = nodeColumns.find((c) => c.key === "cpu")!;
-      expect(cpu.minWidth).toBe(nodeCpu.minWidth);
-      expect(memory.minWidth).toBe(nodeCpu.minWidth);
     });
 
     it("still sorts by the amount in use, with no reading last", () => {
@@ -496,13 +492,20 @@ describe("pod columns", () => {
       expect((view.firstElementChild as HTMLElement).title).toBe("300 Mi, no request or limit set");
     });
 
-    it("asks for the same room with or without a bar, and as much as the CPU column", () => {
-      const withBar = (draw(limited).firstElementChild as HTMLElement).className;
-      cleanup();
-      const without = (draw(pod()).firstElementChild as HTMLElement).className;
-      expect(withBar).toBe(without);
-      expect(withBar).toMatch(/min-w-\[/);
-      expect(memory.minWidth).toBe(podColumns.find((c) => c.key === "cpu")!.minWidth);
+    it("asks for the same room with or without a reading, and can be dragged no narrower than that", () => {
+      const cpu = podColumns.find((c) => c.key === "cpu")!;
+      for (const column of [cpu, memory]) {
+        const cell = (row: PodRow) => (render(column.render!(row) as ReactElement).container.firstElementChild as HTMLElement).className;
+        const held = cell(limited);
+        cleanup();
+        expect(cell(pod())).toBe(held);
+        cleanup();
+        // Its own width, and 24px of padding.
+        const rem = Number(/min-w-\[([\d.]+)rem\]/.exec(held)![1]);
+        expect(column.minWidth).toBe(rem * 16 + 24);
+      }
+      // Together they leave Age on screen at 1440px, beside a 333px name.
+      expect(cpu.minWidth! + memory.minWidth!).toBeLessThanOrEqual(350);
     });
 
     it("still sorts by the amount in use, with no reading last", () => {
@@ -672,7 +675,7 @@ describe("pod columns", () => {
     const rows = container.querySelectorAll("tbody tr");
     expect(rows[0].textContent).toContain("worker-15-k8s.example.test");
     expect(rows[0].querySelector(".font-mono, .code")).toBeNull();
-    expect(rows[1].querySelectorAll("td")[2].textContent).toBe("—");
+    expect(rows[1].querySelectorAll("td")[podColumns.findIndex((c) => c.key === "node")].textContent).toBe("—");
   });
 
   it("keeps Node in the table contract so a Node detail can open this list prefiltered", () => {
@@ -688,9 +691,10 @@ describe("pod columns", () => {
     ).toEqual(["on-worker-2"]);
   });
 
-  it("keeps Image last, matching the design mock's row order", () => {
+  it("puts how a pod is doing first, and where it runs after", () => {
+    // Up to Age fits a laptop window; what comes after is a scroll away.
     expect(podColumns.map((c) => c.key)).toEqual([
-      "name", "namespace", "node", "podIp", "containers", "phase", "restarts", "cpu", "memory", "age", "image",
+      "name", "namespace", "phase", "restarts", "cpu", "memory", "age", "containers", "node", "podIp", "image",
     ]);
   });
 
