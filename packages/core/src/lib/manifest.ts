@@ -340,6 +340,9 @@ export async function applyManifest(
   /** Namespace to apply a document that names none in. Without it the backend
    *  falls back to `default` — see `apply_namespace` in crates/kube (#404). */
   namespace?: string,
+  /** Write only over this version of the object; if it has moved on, the answer
+   *  is a conflict. For a single document. */
+  resourceVersion?: string,
   invoke: Invoker = invokeCapability,
 ): Promise<{ documents?: ApplyDoc[]; applied?: boolean; error?: string }> {
   try {
@@ -348,6 +351,7 @@ export async function applyManifest(
       yaml,
       force,
       namespace,
+      resourceVersion,
     });
     return { documents: out.documents, applied: out.applied };
   } catch (e) {
