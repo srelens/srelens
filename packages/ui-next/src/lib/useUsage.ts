@@ -39,10 +39,11 @@ function usageKey({ kind, namespace, name }: UsageSubject): string {
 /** Read the cluster once, keep what it said, and report how that went. */
 async function readUsage(subject: UsageSubject): Promise<Outcome> {
   const { kind, context, namespace, name, selector } = subject;
+  const asked = Date.now();
   if (kind === "Node") {
     const { metrics, error } = await nodeMetrics(context);
     if (error) return { status: "error", error };
-    recordNodeUsage(context, metrics ?? []);
+    recordNodeUsage(context, metrics ?? [], Date.now(), asked);
     return { status: metrics?.some((m) => m.name === name) ? "ready" : "none" };
   }
   const [{ metrics = [], error }, own] = await Promise.all([
@@ -57,13 +58,12 @@ async function readUsage(subject: UsageSubject): Promise<Outcome> {
   const mine = metrics.filter((m) => names.has(m.name));
   const pods = kind === "Pod" ? undefined : { total: names.size, reporting: mine.length };
   if (mine.length === 0) return { status: "none", pods };
-  recordUsage(context, [
-    {
-      key: usageKey(subject),
-      cpu: mine.reduce((sum, m) => sum + m.cpuMillicores, 0),
-      memory: mine.reduce((sum, m) => sum + m.memoryMiB, 0),
-    },
-  ]);
+  const reading = {
+    key: usageKey(subject),
+    cpu: mine.reduce((sum, m) => sum + m.cpuMillicores, 0),
+    memory: mine.reduce((sum, m) => sum + m.memoryMiB, 0),
+  };
+  recordUsage(context, [reading], Date.now(), asked);
   return { status: "ready", pods };
 }
 

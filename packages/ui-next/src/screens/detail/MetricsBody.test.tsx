@@ -187,6 +187,26 @@ describe("a pod's Metrics tab", () => {
     expect(charts()).toHaveLength(2);
   });
 
+  it("says when usage is no longer reported, above the charts it has", async () => {
+    recordUsage("dev", [{ key: "shop/web-0", cpu: 200, memory: 90 }], Date.now() - 2 * MIN);
+    core.podMetrics.mockResolvedValue({ metrics: [] });
+    show(pod());
+    expect(await screen.findByText("No usage reported now. These are earlier readings.")).toBeDefined();
+    expect(charts()).toHaveLength(2);
+    expect(screen.queryByText("Could not read usage")).toBeNull();
+  });
+
+  it("keeps no reading that a later one has overtaken", async () => {
+    let answer!: (value: { metrics: PodMetric[] }) => void;
+    core.podMetrics.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    show(pod());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // The same pod, read by another screen since.
+    recordUsage("dev", [{ key: "shop/web-0", cpu: 200, memory: 90 }]);
+    answer({ metrics: [reading("web-0", 400, 100)] });
+    await waitFor(() => expect(stats()[0]).toContain(localized("latest 0.2 cores")));
+  });
+
   it("tells a pod with no reading yet from a read that failed", async () => {
     core.podMetrics.mockResolvedValue({ metrics: [] });
     show(pod());
@@ -211,6 +231,15 @@ describe("other kinds", () => {
     expect(stats()[1]).toContain("latest 150 MiB");
     expect(within(document.body).getByText(/The sum of 2 of its 3 pods; the others report no usage\./)).toBeDefined();
     expect(core.podsForSelector).toHaveBeenCalledWith("dev", "shop", { app: "web" }, []);
+  });
+
+  it("does not put its pods of now to readings from before it was scaled to zero", async () => {
+    recordUsage("dev", [{ key: "shop/Deployment/web", cpu: 500, memory: 150 }], Date.now() - 2 * MIN);
+    core.podsForSelector.mockResolvedValue({ pods: [] });
+    show({ kind: "Deployment", metadata: { name: "web", namespace: "shop" }, spec: { selector: { matchLabels: { app: "web" } } } } as K8sObject);
+    expect(await screen.findByText("It has no pods right now. These are earlier readings.")).toBeDefined();
+    expect(screen.queryByText(/The sum of/)).toBeNull();
+    expect(charts()).toHaveLength(2);
   });
 
   it("says a workload's pods could not be listed, rather than that they use nothing", async () => {

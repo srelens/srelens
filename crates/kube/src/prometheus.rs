@@ -56,6 +56,7 @@ use serde_json::Value;
 use srelens_capability::{Annotations, Capability, CapabilityError};
 
 use crate::client_cache::ClientCache;
+use crate::collections::{check_name, NameRule};
 use crate::connect::request_timeout;
 
 /// What is answering, when it can be told apart.
@@ -203,12 +204,33 @@ pub fn encode_query(value: &str) -> String {
     out
 }
 
+/// Where the API server proxies a Service's query API.
+///
+/// Checked, because it goes into a path as it is: these come from a caller that
+/// may be an agent, and a `/` in one would address something else altogether.
+fn proxy_path(namespace: &str, service: &str, port: i32) -> Result<String, String> {
+    check_name(namespace, NameRule::Label).map_err(|why| format!("not a namespace: {why}"))?;
+    check_name(service, NameRule::Label).map_err(|why| format!("not a service name: {why}"))?;
+    if !(1..=65_535).contains(&port) {
+        return Err(format!("{port} is not a port"));
+    }
+    Ok(format!(
+        "/api/v1/namespaces/{namespace}/services/{service}:{port}/proxy/api/v1"
+    ))
+}
+
 /// The API server path that proxies one instant query to a Service.
-pub fn instant_query_path(namespace: &str, service: &str, port: i32, query: &str) -> String {
-    format!(
-        "/api/v1/namespaces/{namespace}/services/{service}:{port}/proxy/api/v1/query?query={}",
+pub fn instant_query_path(
+    namespace: &str,
+    service: &str,
+    port: i32,
+    query: &str,
+) -> Result<String, String> {
+    Ok(format!(
+        "{}/query?query={}",
+        proxy_path(namespace, service, port)?,
         encode_query(query)
-    )
+    ))
 }
 
 /// One row of a query result: the labels that identify it, and its value.
@@ -372,7 +394,7 @@ pub async fn instant_query(
     port: i32,
     query: &str,
 ) -> Result<Vec<Sample>, String> {
-    parse_instant(&proxied(client, &instant_query_path(namespace, service, port, query)).await?)
+    parse_instant(&proxied(client, &instant_query_path(namespace, service, port, query)?).await?)
 }
 
 /// One GET through the API server's proxy.
@@ -473,17 +495,15 @@ fn check_range(start: i64, end: i64, step: i64) -> Result<(), String> {
 }
 
 /// The API server path that proxies one range query to a Service.
-fn range_query_path(input: &QueryRangeIn) -> String {
-    format!(
-        "/api/v1/namespaces/{}/services/{}:{}/proxy/api/v1/query_range?query={}&start={}&end={}&step={}",
-        input.namespace,
-        input.service,
-        input.port,
+fn range_query_path(input: &QueryRangeIn) -> Result<String, String> {
+    Ok(format!(
+        "{}/query_range?query={}&start={}&end={}&step={}",
+        proxy_path(&input.namespace, &input.service, input.port)?,
         encode_query(&input.query),
         input.start,
         input.end,
         input.step,
-    )
+    ))
 }
 
 /// Read a range-query response. Values that are no finite number are dropped,
@@ -530,11 +550,12 @@ pub fn prometheus_query_range_capability(cache: Arc<ClientCache>) -> Capability 
             let cache = cache.clone();
             async move {
                 check_range(input.start, input.end, input.step).map_err(CapabilityError::Handler)?;
+                let path = range_query_path(&input).map_err(CapabilityError::Handler)?;
                 let client = cache
                     .get(&input.context)
                     .await
                     .map_err(CapabilityError::Handler)?;
-                let body = proxied(&client, &range_query_path(&input))
+                let body = proxied(&client, &path)
                     .await
                     .map_err(CapabilityError::Handler)?;
                 Ok(QueryRangeOut {
@@ -704,7 +725,7 @@ mod tests {
     fn the_path_proxies_through_the_api_server() {
         // Not a port-forward: this runs on the connection and credentials
         // srelens already has, and leaves nothing behind.
-        let path = instant_query_path("monitoring", "prometheus", 9090, "up");
+        let path = instant_query_path("monitoring", "prometheus", 9090, "up").unwrap();
         assert_eq!(
             path,
             "/api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/query?query=up"
@@ -750,9 +771,26 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            range_query_path(&input),
+            range_query_path(&input).unwrap(),
             "/api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/query_range?query=up&start=1710000000&end=1710003600&step=30"
         );
+    }
+
+    #[test]
+    fn an_address_that_is_no_service_is_refused_before_it_reaches_a_path() {
+        // These arrive from agents too. A slash would leave the Service proxy
+        // for any other path of the API server, under the reader's own rights.
+        assert!(proxy_path("monitoring", "prometheus", 9090).is_ok());
+        for bad in ["", "a/b", "../secrets", "a?b", "a#b", "a%2Fb", "a:b", "A"] {
+            let namespace = proxy_path(bad, "prometheus", 9090).unwrap_err();
+            assert!(namespace.contains("namespace"), "{bad}: {namespace}");
+            let service = proxy_path("monitoring", bad, 9090).unwrap_err();
+            assert!(service.contains("service"), "{bad}: {service}");
+        }
+        for port in [0, -1, 65_536] {
+            assert!(proxy_path("monitoring", "prometheus", port).unwrap_err().contains("port"));
+        }
+        assert!(instant_query_path("a/b", "prometheus", 9090, "up").is_err());
     }
 
     #[test]

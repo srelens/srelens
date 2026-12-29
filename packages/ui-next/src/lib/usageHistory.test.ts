@@ -63,6 +63,17 @@ describe("recordUsage", () => {
     expect(usageHistory("dev", "shop/web-0", T0 + 60 * S).length).toBeGreaterThan(8);
   });
 
+  it("leaves out a reading asked for before the last one was taken, however late it arrives", () => {
+    recordUsage("dev", one(120), T0);
+    // Asked for at 10 s and answered at 11 s, while one asked for at 5 s is still out.
+    recordUsage("dev", one(150), T0 + 11 * S, T0 + 10 * S);
+    const out = recordUsage("dev", one(90), T0 + 40 * S, T0 + 5 * S);
+    expect(out.get("shop/web-0")?.map((s) => s.cpu)).toEqual([120, 150]);
+    // One that was only slow, with nothing taken since it was asked for, counts.
+    const slow = recordUsage("dev", one(80), T0 + 60 * S, T0 + 41 * S);
+    expect(slow.get("shop/web-0")?.map((s) => s.cpu)).toEqual([120, 150, 80]);
+  });
+
   it("keeps an hour, as one reading a minute once they are ten minutes old", () => {
     const MIN = 60 * S;
     for (let t = 0; t <= 90 * MIN; t += 10 * S) recordUsage("dev", one(t / S), T0 + t);
