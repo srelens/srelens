@@ -976,18 +976,26 @@ pub struct ApplyOut {
 /// Best-effort parse of an apiserver SSA conflict message into managers
 /// (quoted names) and field paths (leading-dot tokens).
 pub fn parse_conflict(message: &str) -> Conflict {
-    // Managers are the quoted names in the "conflict(s) with \"…\"" clause, up
-    // to the ':' that ends that clause (e.g. `conflicts with "kubectl" and
-    // "helm" using v1: .spec.replicas`). Scoping to this region avoids
-    // mislabeling a quoted resource name/value elsewhere in the message as a
-    // manager.
+    // Managers are the quoted names in each "conflict(s) with \"…\"" clause.
+    // There is one clause per manager
+    // (`conflicts with "kubectl" with subresource "scale" using apps/v1:`), so
+    // every clause is read, up to whichever comes first of what can follow the
+    // names: a subresource, which is quoted too, the API version, or the fields.
+    // Not up to a bare ':', which a manager may have in its name. Scoping to these regions avoids mislabeling a quoted resource
+    // name/value elsewhere in the message as a manager.
     let mut managers = Vec::new();
-    if let Some(w) = message.find("with \"") {
-        let region_end = message[w..]
-            .find(':')
-            .map(|i| w + i)
-            .unwrap_or(message.len());
-        let region = &message[w..region_end];
+    for (start, clause) in message
+        .match_indices("conflict with \"")
+        .chain(message.match_indices("conflicts with \""))
+    {
+        let w = start + clause.len() - 1;
+        let region = &message[w..];
+        let end = [" with subresource ", " using ", ":\n", ": "]
+            .iter()
+            .filter_map(|after| region.find(after))
+            .min()
+            .unwrap_or(region.len());
+        let region = &region[..end];
         let mut i = 0;
         while let Some(s) = region[i..].find('"') {
             let abs = i + s + 1;
@@ -2508,6 +2516,39 @@ metadata:
         assert!(!c.managers.contains(&"web".to_string()));
         assert!(!c.managers.contains(&"app".to_string()));
         assert_eq!(c.message, msg);
+    }
+
+    /// Both messages below are an API server's own words (v1.36.1).
+    #[test]
+    fn parse_conflict_does_not_read_a_subresource_as_a_manager() {
+        let msg = "Apply failed with 1 conflict: conflict with \"kubectl.exe\" with subresource \"scale\" using apps/v1: .spec.replicas";
+        let c = parse_conflict(msg);
+        assert_eq!(c.managers, ["kubectl.exe"]);
+        assert_eq!(c.fields, [".spec.replicas"]);
+    }
+
+    #[test]
+    fn parse_conflict_names_every_manager_when_each_has_its_own_clause() {
+        let msg = "Apply failed with 3 conflicts: conflicts with \"helm\" using apps/v1:\n- .metadata.labels.tier\nconflicts with \"kubectl-create\" using apps/v1:\n- .metadata.labels.app\nconflicts with \"kubectl.exe\" with subresource \"scale\" using apps/v1:\n- .spec.replicas";
+        let c = parse_conflict(msg);
+        assert_eq!(c.managers, ["helm", "kubectl-create", "kubectl.exe"]);
+        assert_eq!(
+            c.fields,
+            [
+                ".metadata.labels.tier",
+                ".metadata.labels.app",
+                ".spec.replicas"
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_conflict_keeps_a_manager_with_a_colon_in_its_name() {
+        let msg = "Apply failed with 2 conflicts: conflicts with \"kubectl-create\" using v1:\n- .data.a\nconflicts with \"acme:sync\":\n- .data.b";
+        assert_eq!(
+            parse_conflict(msg).managers,
+            ["kubectl-create", "acme:sync"]
+        );
     }
 
     #[test]

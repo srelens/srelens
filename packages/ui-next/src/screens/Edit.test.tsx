@@ -274,6 +274,72 @@ describe("EditResource", () => {
     await waitFor(() => expect(core.applyManifest).toHaveBeenLastCalledWith("prod-eu", EDITED, true));
   });
 
+  describe("a field that was last set with kubectl", () => {
+    const blockedBy = (...managers: string[]) => ({
+      documents: [
+        { kind: "ConfigMap", name: "web", applied: false, conflict: { managers, fields: [".data.key"], message: "conflict" } },
+      ],
+      applied: false,
+    });
+    const liveAt = (currentResourceVersion: string) => ({
+      documents: [
+        { kind: "ConfigMap", name: "web", namespace: "checkout", exists: true, changed: true, rows: [], currentResourceVersion },
+      ],
+    });
+    const applyEdited = async () => {
+      render(<EditResource route={ROUTE} />);
+      await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+      act(() => latestEditor().onChange(EDITED));
+      await userEvent.click(screen.getByRole("button", { name: "Apply" }));
+      await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Apply" }));
+    };
+
+    it("is said to be taken over before it is", async () => {
+      render(<EditResource route={ROUTE} />);
+      await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
+      act(() => latestEditor().onChange(EDITED));
+      await userEvent.click(screen.getByRole("button", { name: "Apply" }));
+      expect((await screen.findByRole("dialog")).textContent).toContain("Fields last set with kubectl are taken over");
+    });
+
+    it("is taken over by the one Apply, with no Force to press", async () => {
+      core.applyManifest.mockResolvedValueOnce(blockedBy("kubectl-create", "kubectl.exe"));
+      core.diffManifest.mockResolvedValue(liveAt("100"));
+      await applyEdited();
+      expect((await screen.findByRole("status")).textContent).toContain("Applied ConfigMap web");
+      expect(core.applyManifest.mock.calls).toEqual([
+        ["prod-eu", EDITED, false],
+        ["prod-eu", EDITED, true],
+      ]);
+      expect(screen.queryByRole("button", { name: "Force apply" })).toBeNull();
+    });
+
+    it("still asks when another tool owns one of the fields too", async () => {
+      core.applyManifest.mockResolvedValueOnce(blockedBy("kubectl-create", "helm"));
+      core.diffManifest.mockResolvedValue(liveAt("100"));
+      await applyEdited();
+      expect(await screen.findByRole("button", { name: "Force apply" })).toBeTruthy();
+      expect(core.applyManifest).toHaveBeenCalledTimes(1);
+    });
+
+    it("still asks when the object changed since the editor read it", async () => {
+      // Someone else's kubectl, a minute ago: theirs, not the reader's to lose.
+      core.applyManifest.mockResolvedValueOnce(blockedBy("kubectl-edit"));
+      core.diffManifest.mockResolvedValue(liveAt("101"));
+      await applyEdited();
+      expect(await screen.findByRole("button", { name: "Force apply" })).toBeTruthy();
+      expect(core.applyManifest).toHaveBeenCalledTimes(1);
+    });
+
+    it("still asks when whether it changed could not be read", async () => {
+      core.applyManifest.mockResolvedValueOnce(blockedBy("kubectl-edit"));
+      core.diffManifest.mockResolvedValue({ error: "connection refused" });
+      await applyEdited();
+      expect(await screen.findByRole("button", { name: "Force apply" })).toBeTruthy();
+      expect(core.applyManifest).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("deletes only after a confirmation that names the resource and the cluster", async () => {
     render(<EditResource route={ROUTE} />);
     await waitFor(() => expect(latestEditor()?.value).toBe(LIVE));
