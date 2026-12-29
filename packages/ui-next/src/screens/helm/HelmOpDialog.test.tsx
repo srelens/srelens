@@ -3,7 +3,8 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 /**
- * **The store is the only thing stubbed.** `helmArgv` stays real, because the
+ * **The store is stubbed, and so are the three calls that read or change helm's
+ * own repository list.** `helmArgv` stays real, because the
  * argv it builds is what the cluster will actually be told to do, and a test
  * that stubbed it would assert the dialog calls a stub. `helmStatus` stays real
  * for the same reason the rest of this migration keeps it real: the word in
@@ -15,6 +16,9 @@ vi.mock("../../lib/helmOps", async (orig) => ({
   startHelmOperation: store.startHelmOperation,
 }));
 
+const helm = vi.hoisted(() => ({ helmSearchRepo: vi.fn(), helmRepoAdd: vi.fn(), helmRepoUpdate: vi.fn(), isTauri: vi.fn(() => false) }));
+vi.mock("@srelens/core", async (orig) => ({ ...(await orig<typeof import("@srelens/core")>()), ...helm }));
+
 import type { ClusterContext, HelmRevision } from "@srelens/core";
 import { TabScope } from "../../lib/tabScope";
 import * as tabs from "../../lib/tabsStore";
@@ -23,6 +27,16 @@ import { HelmOpDialog, helmArgv, helmCommand, releaseNameError } from "./HelmOpD
 import { resetContexts, setContexts } from "../../lib/clusters";
 import { defaultState } from "../../lib/tabs";
 import { getState, setState, setWorkspaceProtected } from "../../lib/tabsStore";
+
+// jsdom has neither, and the chart picker's popover wants both.
+HTMLElement.prototype.scrollIntoView ??= () => {};
+if (!("ResizeObserver" in globalThis)) {
+  (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
 
 const CONTEXT = "prod-eu";
 const NAMESPACE = "checkout";
@@ -43,6 +57,9 @@ const HISTORY: HelmRevision[] = [
 beforeEach(() => {
   vi.clearAllMocks();
   store.startHelmOperation.mockResolvedValue(1);
+  helm.helmSearchRepo.mockResolvedValue({ entries: [] });
+  helm.helmRepoAdd.mockResolvedValue({ output: "" });
+  helm.helmRepoUpdate.mockResolvedValue({ output: "" });
 });
 
 /** The command the dialog is showing, exactly as the reader reads it. */
@@ -987,5 +1004,173 @@ describe("HelmOpDialog on a release that has moved on", () => {
     open({ kind: "upgrade", revision: 6, latestRevision: 6 });
     open({ kind: "upgrade", revision: 5 });
     expect(screen.queryByText(moved)).toBeNull();
+  });
+});
+
+describe("HelmOpDialog — finding a chart (#305)", () => {
+  const chart = (name: string, version: string) => ({ name, version, appVersion: "1", description: "" });
+  /** What helm holds: every chart once for no name, every version for a name. */
+  const CHARTS = [chart("bitnami/nginx", "18.3.0"), chart("jetstack/cert-manager", "1.18.0"), chart("other/nginx", "2.0.0")];
+  const VERSIONS: Record<string, unknown[]> = {
+    "": CHARTS,
+    nginx: [chart("bitnami/nginx", "18.3.0"), chart("bitnami/nginx", "18.2.0"), chart("other/nginx", "2.0.0")],
+    "cert-manager": [chart("jetstack/cert-manager", "1.18.0"), chart("jetstack/cert-manager", "1.17.0")],
+  };
+  const NO_REPOS = "Error: helm exited with code 1: Error: no repositories configured";
+
+  // The desktop, unless a test says otherwise.
+  beforeEach(() => void helm.isTauri.mockReturnValue(true));
+  afterEach(() => void helm.isTauri.mockReturnValue(false));
+
+  const answer = () => helm.helmSearchRepo.mockImplementation(async (_: string, name: string) => ({ entries: VERSIONS[name] ?? [] }));
+  const value = (label: string) => (field(label) as HTMLInputElement).value;
+  const choose = async (list: string, option: string) => {
+    await userEvent.click(await screen.findByRole("combobox", { name: list }));
+    await userEvent.click(await screen.findByRole("option", { name: option }));
+  };
+
+  it("finds a chart by part of its name, and puts its full reference in the command", async () => {
+    answer();
+    open({ chart: "" });
+    await userEvent.click(await screen.findByRole("combobox", { name: "Find a chart" }));
+    await userEvent.keyboard("cert");
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["jetstack/cert-manager"]);
+    await userEvent.click(screen.getByRole("option", { name: "jetstack/cert-manager" }));
+
+    expect(value("Chart")).toBe("jetstack/cert-manager");
+    expect(shown()).toContain(`helm install ${RELEASE} jetstack/cert-manager`);
+    expect(helm.helmSearchRepo).toHaveBeenCalledWith(CONTEXT, "");
+  });
+
+  it("offers the versions of the chart that was picked, and only that chart's", async () => {
+    answer();
+    open({ chart: "" });
+    await choose("Find a chart", "bitnami/nginx");
+    await userEvent.click(await screen.findByRole("combobox", { name: "Choose a version" }));
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["18.3.0", "18.2.0"]);
+    await userEvent.click(screen.getByRole("option", { name: "18.2.0" }));
+    expect(shown()).toContain("--version 18.2.0");
+
+    // A version belongs to its chart: another chart does not have it, not even
+    // one of the same name from another repository.
+    await choose("Find a chart", "bitnami/nginx");
+    expect(value("Chart version")).toBe("18.2.0");
+    await choose("Find a chart", "other/nginx");
+    expect(value("Chart version")).toBe("");
+  });
+
+  it("offers the full reference for the bare name an upgrade opens on, and keeps the version", async () => {
+    answer();
+    open({ kind: "upgrade", chart: "nginx", chartVersion: "18.2.0" });
+    expect(await screen.findByRole("button", { name: "Use other/nginx" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Use bitnami/nginx" }));
+    expect(value("Chart")).toBe("bitnami/nginx");
+    expect(value("Chart version")).toBe("18.2.0");
+    expect(screen.queryByRole("button", { name: "Use other/nginx" })).toBeNull();
+  });
+
+  it("leaves a reference no repository holds as it was typed", async () => {
+    answer();
+    open({ chart: "" });
+    await screen.findByRole("combobox", { name: "Find a chart" });
+    await userEvent.type(field("Chart"), "oci://ghcr.io/acme/app");
+    expect(shown()).toContain("oci://ghcr.io/acme/app");
+    expect(screen.queryByRole("combobox", { name: "Choose a version" })).toBeNull();
+    // Only the list of charts was asked for: there is no such chart to look up.
+    expect(helm.helmSearchRepo).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not show one chart's versions once another has been picked", async () => {
+    let late: (v: unknown) => void = () => {};
+    helm.helmSearchRepo.mockImplementation((_: string, name: string) =>
+      name === "nginx" ? new Promise((done) => (late = done)) : Promise.resolve({ entries: VERSIONS[name] }),
+    );
+    open({ chart: "" });
+    await choose("Find a chart", "bitnami/nginx");
+    await choose("Find a chart", "jetstack/cert-manager");
+    await screen.findByRole("combobox", { name: "Choose a version" });
+    late({ entries: VERSIONS.nginx });
+    await userEvent.click(screen.getByRole("combobox", { name: "Choose a version" }));
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["1.18.0", "1.17.0"]);
+  });
+
+  it("says when helm has no repositories, and finds charts once one is added", async () => {
+    helm.helmSearchRepo.mockResolvedValue({ error: NO_REPOS });
+    open({ chart: "" });
+    expect(await screen.findByText(/helm has no chart repositories yet/)).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Find a chart" })).toBeNull();
+
+    await userEvent.click(button("Add repository"));
+    expect(button("Add").disabled).toBe(true);
+    await userEvent.type(field("Repository name"), "jetstack");
+    await userEvent.type(field("Repository URL"), "https://charts.jetstack.io");
+    answer();
+    await userEvent.click(button("Add"));
+
+    expect(helm.helmRepoAdd).toHaveBeenCalledWith(CONTEXT, { name: "jetstack", url: "https://charts.jetstack.io" });
+    expect(await screen.findByRole("combobox", { name: "Find a chart" })).toBeTruthy();
+    expect(screen.queryByLabelText("Repository URL")).toBeNull();
+  });
+
+  it("keeps what was typed when helm refuses a repository, and says why", async () => {
+    answer();
+    helm.helmRepoAdd.mockResolvedValue({ error: "looks like that is not a valid chart repository" });
+    open();
+    await screen.findByRole("combobox", { name: "Find a chart" });
+    await userEvent.click(button("Add repository"));
+    await userEvent.type(field("Repository name"), "acme");
+    await userEvent.type(field("Repository URL"), "https://example.test");
+    await userEvent.click(button("Add"));
+    expect(await screen.findByText(/not a valid chart repository/)).toBeTruthy();
+    expect(value("Repository URL")).toBe("https://example.test");
+  });
+
+  it("fetches the repositories' newest charts on request", async () => {
+    answer();
+    open();
+    await screen.findByRole("combobox", { name: "Find a chart" });
+    helm.helmSearchRepo.mockClear();
+    await userEvent.click(button("Update repositories"));
+    expect(helm.helmRepoUpdate).toHaveBeenCalledWith(CONTEXT);
+    await waitFor(() => expect(helm.helmSearchRepo).toHaveBeenCalledWith(CONTEXT, ""));
+  });
+
+  it("says why charts cannot be found when helm is missing, and still takes a typed one", async () => {
+    helm.helmSearchRepo.mockResolvedValue({ error: "helm not found on PATH" });
+    open({ chart: "" });
+    expect(await screen.findByText(/helm not found on PATH/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add repository" })).toBeNull();
+    await userEvent.type(field("Chart"), "./chart");
+    expect(shown()).toContain("./chart");
+
+    answer();
+    await userEvent.click(button("Retry"));
+    expect(await screen.findByRole("combobox", { name: "Find a chart" })).toBeTruthy();
+    expect(screen.queryByText(/helm not found on PATH/)).toBeNull();
+  });
+
+  it("says why a chart's versions cannot be listed, rather than offering none", async () => {
+    helm.helmSearchRepo.mockImplementation(async (_: string, name: string) =>
+      name === "" ? { entries: CHARTS } : { error: "the index of bitnami is corrupt" },
+    );
+    open({ chart: "bitnami/nginx" });
+    expect(await screen.findByText(/could not list versions.*index of bitnami is corrupt/)).toBeTruthy();
+    answer();
+    await userEvent.click(button("Retry"));
+    expect(await screen.findByRole("combobox", { name: "Choose a version" })).toBeTruthy();
+  });
+
+  /** A server runs each user's helm with no repositories, and refuses to add any. */
+  it("offers no repository chart in the browser, where installing one would fail", async () => {
+    helm.isTauri.mockReturnValue(false);
+    open({ chart: "" });
+    expect(screen.getByText(/In the browser, enter an oci:\/\/ reference/)).toBeTruthy();
+    expect(helm.helmSearchRepo).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /repositor/ })).toBeNull();
+  });
+
+  it("asks nothing about charts to roll back or uninstall", () => {
+    open({ kind: "uninstall" });
+    expect(helm.helmSearchRepo).not.toHaveBeenCalled();
   });
 });
