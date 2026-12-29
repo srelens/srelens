@@ -87,9 +87,10 @@ function thinned(samples: UsageSample[], now: number): UsageSample[] {
  * reading carries a name and no identity. The row knows when its pod was
  * created, and draws only what is newer than that — see `PodUsageCell`.
  *
- * `asked` is when the read was sent. Several screens read on their own clocks,
- * so a slow read can come back after a later one: its figures are the older
- * ones, and are left out rather than drawn as the newest.
+ * `asked` is when the read was sent, and the time its readings are kept at.
+ * Several screens read on their own clocks, so a slow read can come back after
+ * a later one: its figures are the older ones, and are left out rather than
+ * drawn as the newest.
  */
 export function recordUsage(
   context: string,
@@ -107,12 +108,12 @@ export function recordUsage(
       out.set(key, inWindow(kept, now, USAGE_WINDOW_MS));
       continue;
     }
-    // `kept` holds nothing later than `now`, so the new reading is always the
-    // newest and the points stay in order.
+    // Nothing kept was asked for later, so the new reading is always the newest
+    // and the points stay in order.
     const next: UsageSample[] =
-      last && now - last.at < MIN_SPACING_MS
+      last && asked - last.at < MIN_SPACING_MS
         ? [...kept.slice(0, -1), { at: last.at, cpu, memory }]
-        : [...kept, { at: now, cpu, memory }];
+        : [...kept, { at: asked, cpu, memory }];
     pods.set(key, next);
     out.set(key, inWindow(next, now, USAGE_WINDOW_MS));
   }

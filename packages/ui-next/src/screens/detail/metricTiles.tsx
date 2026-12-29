@@ -60,12 +60,13 @@ function useUsage(kind: "Pod" | "Node" | null, context: string, namespace: strin
       timer = setTimeout(poll, USAGE_POLL_MS);
     };
     const poll = () => {
+      const asked = Date.now();
       const read = kind === "Node" ? nodeMetrics(context) : podMetrics(context, namespace);
       read.then((out) => {
         const mine = live ? out.metrics?.find((m) => m.name === name) : undefined;
         if (!mine) return settle([]);
-        if (kind === "Node") recordNodeUsage(context, out.metrics ?? []);
-        else recordUsage(context, [{ key, cpu: mine.cpuMillicores, memory: mine.memoryMiB }]);
+        if (kind === "Node") recordNodeUsage(context, out.metrics ?? [], Date.now(), asked);
+        else recordUsage(context, [{ key, cpu: mine.cpuMillicores, memory: mine.memoryMiB }], Date.now(), asked);
         settle(usageHistory(context, key));
       }, () => settle([]));
     };
