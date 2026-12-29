@@ -66,14 +66,15 @@ describe("usageQueries", () => {
 });
 
 describe("readPast", () => {
-  it("covers the range up to the last whole step", async () => {
+  it("covers the range up to now", async () => {
     core.prometheusQueryRange.mockResolvedValue(answer(1));
     const now = 1_710_000_012_345;
     const { past } = await readPast(at("Pod", "web-0"), hour, [source("a")], now);
-    const { start, end, step } = core.prometheusQueryRange.mock.calls[0][2];
+    const { start, end } = core.prometheusQueryRange.mock.calls[0][2];
     expect(end - start).toBe(3600);
-    expect(end % step).toBe(0);
-    expect(now / 1000 - end).toBeLessThan(step);
+    // Not rounded down to a step: on 7d that would leave out the newest half
+    // hour, which is all there is of a pod made since.
+    expect(end).toBe(1_710_000_012);
     expect(past).toMatchObject({ start: start * 1000, end: end * 1000, cpu: [{ at: 1000, value: 1 }], source: source("a") });
   });
 

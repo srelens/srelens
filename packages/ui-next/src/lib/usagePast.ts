@@ -104,8 +104,7 @@ export async function readPast(
   sources: PrometheusSource[],
   now = Date.now(),
 ): Promise<{ past?: Past; error?: string }> {
-  // On whole steps, so a later read draws the same points and not new ones between them.
-  const end = Math.floor(now / 1000 / range.step) * range.step;
+  const end = Math.floor(now / 1000);
   const over = { start: end - range.seconds, end, step: range.step };
   const queries = usageQueries(subject, range);
   let past: Past | undefined;
