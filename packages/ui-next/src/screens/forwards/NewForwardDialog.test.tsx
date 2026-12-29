@@ -803,6 +803,23 @@ describe("NewForwardDialog — the port the target declares", () => {
     await waitFor(() => expect(remote()).toBe("9153"));
   });
 
+  it("reads a sidecar's port, and not one of an init container that has finished", async () => {
+    core.getObject.mockResolvedValue({
+      object: {
+        kind: "Pod",
+        spec: {
+          initContainers: [
+            { ports: [{ containerPort: 1111 }] },
+            { restartPolicy: "Always", ports: [{ containerPort: 15090, name: "proxy" }] },
+          ],
+          containers: [{}],
+        },
+      },
+    });
+    openRow({ kind: "Pod", name: API });
+    await waitFor(() => expect(remote()).toBe("15090"));
+  });
+
   it("names the ports to choose from when there is more than one", async () => {
     core.getObject.mockResolvedValue(pod({ containerPort: 8080, name: "http" }, { containerPort: 9090 }));
     openRow({ kind: "Pod", name: API });
@@ -839,6 +856,26 @@ describe("NewForwardDialog — the port the target declares", () => {
     expect(remote()).toBe("443");
   });
 
+  it("says when the ports could not be read, and reads them again on Retry", async () => {
+    core.getObject.mockResolvedValueOnce({ error: "ApiError: pods is forbidden: Forbidden" });
+    openRow({ kind: "Pod", name: API });
+    expect(await screen.findByText(/^Could not read its ports\./)).toBeTruthy();
+    // The port can still be typed.
+    expect((field("Remote port") as HTMLInputElement).disabled).toBe(false);
+    core.getObject.mockResolvedValue(pod({ containerPort: 80 }));
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(remote()).toBe("80"));
+    expect(screen.queryByText(/^Could not read its ports\./)).toBeNull();
+  });
+
+  it("says nothing of the kind about a target that declares no port", async () => {
+    core.getObject.mockResolvedValue(pod());
+    openRow({ kind: "Pod", name: API });
+    await waitFor(() => expect(core.getObject).toHaveBeenCalled());
+    await listed();
+    expect(screen.queryByText(/Could not read/)).toBeNull();
+  });
+
   it("does not leave the last target's port on one that declares none, or cannot be read", async () => {
     core.getObject.mockImplementation((_c: string, _k: string, _n: string, name: string) =>
       Promise.resolve(name === API ? pod({ containerPort: 80 }) : { error: "ApiError: forbidden" }),
@@ -848,7 +885,5 @@ describe("NewForwardDialog — the port the target declares", () => {
     await listed();
     await userEvent.selectOptions(field("Target"), "svc/checkout-web");
     await waitFor(() => expect(remote()).toBe(""));
-    // It is only a suggestion: the field says what is missing, and nothing failed.
-    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
