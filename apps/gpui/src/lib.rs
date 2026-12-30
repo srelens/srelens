@@ -1,0 +1,13 @@
+//! srelens 1.5 on GPUI Kit (#1172): a native window that calls the crates
+//! directly, built beside the Tauri app until every screen on the epic's list
+//! works here.
+
+pub mod backend;
+pub mod components;
+#[cfg(test)]
+mod fixtures;
+pub mod marks;
+pub mod nav;
+pub mod settings;
+pub mod shell;
+pub mod theme;
