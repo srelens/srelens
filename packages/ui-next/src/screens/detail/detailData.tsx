@@ -33,7 +33,7 @@ import { gatewayStatusLine, isGatewayApi } from "../../lib/gatewayApi";
 import { GenericBody, identityFacts } from "./GenericBody";
 import { IngressDetailsBody } from "./IngressBody";
 import { JobDetailsBody } from "./JobBody";
-import { NodeDetailsBody } from "./NodeBody";
+import { NodeDetailsBody, nodeFacts } from "./NodeBody";
 import { PodContainersBody, PodContainersTable, PodDetailsBody, podFacts } from "./PodBody";
 import { AnnotationsSection, LabelsSection } from "./sections";
 import { useLockStateOwner } from "../../lib/tabState";
@@ -147,6 +147,7 @@ const DETAIL_FACTS: Record<string, FactsFor> = {
   Deployment: workloadFacts,
   StatefulSet: workloadFacts,
   ReplicaSet: workloadFacts,
+  Node: nodeFacts,
 };
 
 /** The facts a subject shows, whichever screen is showing them. */
