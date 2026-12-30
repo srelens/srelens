@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use serde_json::json;
-use srelens_capability::Registry;
+use serde_json::{json, Value};
+use srelens_capability::{Capability, CapabilityError, Registry};
 use srelens_kube::client_cache::ClientCache;
 use srelens_kube::contexts::ContextDto;
 
@@ -44,11 +44,50 @@ users:
 /// A backend over these kubeconfig files and nothing else on the machine:
 /// no managed folder, so a test never lists the developer's own clusters.
 pub fn backend_over(kubeconfigs: Vec<PathBuf>) -> Backend {
+    Backend::new(registry_over(kubeconfigs)).unwrap()
+}
+
+fn registry_over(kubeconfigs: Vec<PathBuf>) -> Registry {
     let mut registry = Registry::new();
     registry.register(srelens_kube::contexts::list_contexts_capability(
         ClientCache::new_many(kubeconfigs.clone()),
         kubeconfigs,
         None,
     ));
+    registry
+}
+
+/// [`backend_over`], with `answer` standing in for the clusters: it is given
+/// what `k8s.listPods` was asked and says what comes back. No test connects.
+pub fn backend_listing_pods(
+    kubeconfigs: Vec<PathBuf>,
+    answer: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+) -> Backend {
+    let mut registry = registry_over(kubeconfigs);
+    let answer = std::sync::Arc::new(answer);
+    registry.register(Capability::read_only(
+        "k8s.listPods",
+        "stands in for a cluster",
+        move |asked| {
+            let answer = answer.clone();
+            async move { answer(&asked).map_err(CapabilityError::Handler) }
+        },
+    ));
     Backend::new(registry).unwrap()
+}
+
+/// One pod as `k8s.listPods` describes it, with one container.
+pub fn pod(namespace: &str, name: &str, phase: &str, status: &str) -> Value {
+    json!({
+        "name": name, "namespace": namespace, "phase": phase, "status": status,
+        "ready": if status == "Running" { "1/1" } else { "0/1" },
+        "restarts": if status == "Running" { 0 } else { 7 },
+        "node": "node-1", "age": "3d", "createdAt": "2026-12-27T08:00:00Z",
+        "image": "acme/app:1", "waitingReason": "",
+    })
+}
+
+/// What `k8s.listPods` answers with these pods.
+pub fn pods(pods: &[Value]) -> Value {
+    json!({ "pods": pods })
 }

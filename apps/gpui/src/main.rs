@@ -7,12 +7,24 @@ use gpui_kit::{
     WindowBounds, WindowOptions,
 };
 use srelens_gpui::backend::Backend;
-use srelens_gpui::settings::{theme_mode, Mode};
+use srelens_gpui::settings::{request_timeout_secs, theme_mode, Mode};
 use srelens_gpui::shell::Shell;
 use srelens_gpui::theme;
 use srelens_kube::client_cache::ClientCache;
+use srelens_kube::connect;
 
 fn main() {
+    // What the Tauri app's `main` does before anything can reach a cluster,
+    // while the process is still one thread.
+    connect::init_timeout_from_env();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // A release build has no console, so on Windows every kubeconfig exec
+    // plugin (`aws eks get-token`) would open a window of its own (#775).
+    #[cfg(all(windows, not(debug_assertions)))]
+    if std::env::var_os(connect::HIDE_EXEC_PLUGIN_WINDOWS_ENV).is_none() {
+        std::env::set_var(connect::HIDE_EXEC_PLUGIN_WINDOWS_ENV, "1");
+    }
+
     // The desktop host's own registry, over this machine's kubeconfigs and the
     // settings file of the Tauri app: both apps read the same settings (#1172).
     let registry = srelens_registry::build_registry_with_paths_and_settings(
@@ -24,6 +36,10 @@ fn main() {
     // Read before the window opens, so it opens on the reader's own ground
     // and never repaints from one theme to the other. It is one local file.
     let settings = backend.wait(backend.settings());
+    // The timeout the reader chose in the current app, for every request.
+    if let Some(seconds) = settings.as_ref().ok().and_then(request_timeout_secs) {
+        connect::set_request_timeout_secs(seconds);
+    }
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use srelens_capability::{CapabilityError, Registry};
 use srelens_kube::contexts::{ContextDto, ListContextsOut};
+use srelens_kube::workloads::{ListPodsOut, PodSummary};
 
 /// The part of `settings.get`'s answer this app reads. The registry keeps its
 /// own type for it private, and the rest of the answer describes the file.
@@ -61,6 +62,21 @@ impl Backend {
         // the reader removed there stops being listed here too.
         let listed = self.call::<ListContextsOut>("k8s.listContexts", json!({ "paths": added }));
         async { listed.await.map(|out| out.contexts) }
+    }
+
+    /// The pods of `cluster` in `namespace`, or in every namespace when it
+    /// is empty. `cluster` is the name [`Backend::clusters`] listed it under,
+    /// which is what the current app's screens ask by.
+    pub fn pods(
+        &self,
+        cluster: &str,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<PodSummary>, String>> + Send + 'static {
+        let listed = self.call::<ListPodsOut>(
+            "k8s.listPods",
+            json!({ "context": cluster, "namespace": namespace }),
+        );
+        async { listed.await.map(|out| out.pods) }
     }
 
     /// The values of the settings document shared with the Tauri app.
@@ -110,9 +126,14 @@ mod tests {
     use std::future::Future;
     use std::path::Path;
 
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use srelens_capability::Registry;
     use srelens_kube::client_cache::ClientCache;
 
     use super::Backend;
+    use crate::fixtures::{backend_listing_pods, pod, pods};
     use srelens_kube::contexts::ContextDto;
 
     /// Ask the backend and wait for its answer, as startup does.
@@ -216,6 +237,107 @@ users:
         // What the capability said, without the wrapper its error type prints
         // in front of it: that prefix is the plumbing's, not news to a reader.
         assert_eq!(error, "no kubeconfig contexts could be read");
+    }
+
+    #[test]
+    fn pods_asks_by_cluster_name_and_namespace_and_reads_the_rows_back() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        let backend = backend_listing_pods(vec![], move |input| {
+            record.lock().unwrap().push(input.clone());
+            Ok(pods(&[
+                pod("payments", "api-7d9", "Running", "Running"),
+                pod("payments", "legacy-4wc", "Running", "CrashLoopBackOff"),
+            ]))
+        });
+
+        let rows = read(&backend, |b| b.pods("kind-demo", "payments")).unwrap();
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [json!({ "context": "kind-demo", "namespace": "payments" })]
+        );
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.status.as_str(),
+                    p.ready.as_str(),
+                    p.restarts,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("api-7d9", "Running", "1/1", 0),
+                ("legacy-4wc", "CrashLoopBackOff", "0/1", 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn pods_fails_in_the_clusters_own_words() {
+        let backend = backend_listing_pods(vec![], |_| {
+            Err("pods is forbidden: User \"dev\" cannot list resource \"pods\"".into())
+        });
+
+        let error = read(&backend, |b| b.pods("kind-demo", "")).unwrap_err();
+
+        assert_eq!(
+            error,
+            "pods is forbidden: User \"dev\" cannot list resource \"pods\""
+        );
+    }
+
+    /// The real capability over a stand-in API server: what this app sends is
+    /// input it accepts, and what it answers is a shape this app reads.
+    #[test]
+    fn pods_come_from_every_namespace_of_a_cluster_through_the_real_capability() {
+        let cache = ClientCache::new_many(vec![]);
+        let mut registry = Registry::new();
+        registry.register(srelens_kube::workloads::list_pods_capability(cache.clone()));
+        let backend = Backend::new(registry).unwrap();
+        let requests = backend.wait(async {
+            let (client, requests) = srelens_kube::test_support::fake_api(|_| {
+                json!({ "apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [{
+                    "metadata": { "name": "legacy-4wc", "namespace": "payments" },
+                    "spec": { "containers": [{ "name": "app", "image": "acme/legacy:1" }] },
+                    "status": { "phase": "Running", "containerStatuses": [{
+                        "name": "app", "image": "x", "imageID": "", "ready": false,
+                        "restartCount": 1123,
+                        "state": { "waiting": { "reason": "CrashLoopBackOff" } },
+                    }] },
+                }] })
+            });
+            cache.preload("kind-demo", client).await;
+            requests
+        });
+
+        let rows = read(&backend, |b| b.pods("kind-demo", "")).unwrap();
+
+        let asked: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(asked, ["/api/v1/pods"]);
+        assert_eq!(rows.len(), 1);
+        let pod = &rows[0];
+        assert_eq!(
+            (
+                pod.namespace.as_str(),
+                pod.name.as_str(),
+                pod.phase.as_str()
+            ),
+            ("payments", "legacy-4wc", "Running")
+        );
+        assert_eq!(
+            (pod.status.as_str(), pod.ready.as_str(), pod.restarts),
+            ("CrashLoopBackOff", "0/1", 1123)
+        );
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub struct ListPodsIn {
     pub namespace: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PodSummary {
     pub name: String,
     pub namespace: String,
@@ -126,7 +126,7 @@ pub struct PodSummary {
 }
 
 /// One container of a pod, as far as a list row needs it.
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PodContainer {
     pub name: String,
     /// `app`, `init`, or `sidecar` — an init container that restarts always,
@@ -148,7 +148,7 @@ pub struct PodContainer {
     pub image: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ListPodsOut {
     pub pods: Vec<PodSummary>,
 }

@@ -30,6 +30,9 @@ serde_json = "1"
 srelens-capability = { path = "../../crates/capability" }
 srelens-kube = { path = "../../crates/kube" }
 srelens-registry = { path = "../../crates/registry" }
+# The process's TLS provider, installed at startup as the other hosts do: the
+# registry's HTTP clients are built without one.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # kube-rs needs a tokio reactor and GPUI has its own executor: see `backend`.
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
@@ -37,4 +40,7 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # Headless windows, simulated input and accessibility snapshots for
 # `#[gpui_kit::test]`.
 gpui-kit = { version = "1.2", features = ["test-support"] }
+# A stand-in API server, so a read goes through the real capability without a
+# cluster.
+srelens-kube = { path = "../../crates/kube", features = ["test-support"] }
 tempfile = "3"

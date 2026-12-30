@@ -11096,6 +11096,7 @@ name = "srelens-gpui"
 version = "0.20.0"
 dependencies = [
  "gpui-kit",
+ "rustls",
  "serde",
  "serde_json",
  "srelens-capability",

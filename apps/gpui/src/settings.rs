@@ -50,6 +50,21 @@ pub fn theme_mode(values: &Map<String, Value>, system: Mode) -> Mode {
     }
 }
 
+/// Where the current app keeps how long one request to a cluster may take.
+pub const REQUEST_TIMEOUT_KEY: &str = "srelens.requestTimeoutSecs";
+
+/// The saved request timeout in whole seconds, or `None` when none is saved
+/// or it is not a number. The backend keeps it inside its own limits.
+pub fn request_timeout_secs(values: &Map<String, Value>) -> Option<u64> {
+    let seconds = match values.get(REQUEST_TIMEOUT_KEY)? {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse().ok()?,
+        _ => return None,
+    };
+    // A float cast saturates, so a negative number is 0 and not a wrap.
+    seconds.is_finite().then(|| seconds.round() as u64)
+}
+
 /// Where the current app keeps the kubeconfig files the reader added to the
 /// machine's own.
 pub const KUBECONFIG_FILES_KEY: &str = "srelens.kubeconfigFiles";
@@ -205,7 +220,9 @@ pub fn mark(values: &Map<String, Value>, cluster: &ContextDto, ground: Mode) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{in_saved_order, kubeconfig_files, mark, theme_mode, Mark, Mode};
+    use super::{
+        in_saved_order, kubeconfig_files, mark, request_timeout_secs, theme_mode, Mark, Mode,
+    };
     use srelens_kube::contexts::ContextDto;
 
     use crate::fixtures::cluster;
@@ -220,6 +237,31 @@ mod tests {
             cluster("/k/a", "beta"),
             cluster("/k/b", "gamma"),
         ]
+    }
+
+    #[test]
+    fn the_saved_request_timeout_is_read_in_whole_seconds() {
+        let saved = |value: Value| {
+            request_timeout_secs(&Map::from_iter([(
+                "srelens.requestTimeoutSecs".to_string(),
+                value,
+            )]))
+        };
+        assert_eq!(saved(json!(30)), Some(30));
+        assert_eq!(saved(json!(12.6)), Some(13));
+        // The current app reads a number written as text too.
+        assert_eq!(saved(json!("45")), Some(45));
+        // Below the least the backend allows: it lifts this to its minimum.
+        assert_eq!(saved(json!(-4)), Some(0));
+    }
+
+    #[test]
+    fn no_saved_request_timeout_and_one_that_is_no_number_are_both_none() {
+        assert_eq!(request_timeout_secs(&Map::new()), None);
+        for unreadable in [json!("soon"), json!(null), json!([30]), json!(true)] {
+            let saved = Map::from_iter([("srelens.requestTimeoutSecs".to_string(), unreadable)]);
+            assert_eq!(request_timeout_secs(&saved), None);
+        }
     }
 
     #[test]
