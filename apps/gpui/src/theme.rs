@@ -8,9 +8,20 @@
 use std::rc::Rc;
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeSet};
-use gpui_kit::{rgb, App, Hsla, Rgba};
+use gpui_kit::{rgb, App, Hsla, Rgba, WindowAppearance};
+use serde_json::{Map, Value};
 
-use crate::settings::Mode;
+use crate::settings::{theme_mode, Mode};
+
+/// Draw every window on the ground these settings name, following the
+/// computer's own light or dark where they say to.
+pub fn follow(values: &Map<String, Value>, cx: &mut App) {
+    let system = match cx.window_appearance() {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => Mode::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => Mode::Dark,
+    };
+    apply(theme_mode(values, system), cx);
+}
 
 /// Draw every window on the design's ground for `mode`.
 pub fn apply(mode: Mode, cx: &mut App) {

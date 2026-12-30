@@ -29,7 +29,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, ListState, Role, SharedString, Window};
@@ -45,6 +45,7 @@ use crate::components::{
 use crate::nav::{self, Screen};
 use crate::pods::PodsScreen;
 use crate::settings::{self, Mark, Mode};
+use crate::theme;
 
 /// How far a read of the kubeconfigs has got.
 enum Read {
@@ -113,18 +114,52 @@ impl Shell {
     }
 
     /// Ask the backend for the clusters and show them when they arrive.
+    ///
+    /// Settings that could not be read are read again first. They name
+    /// kubeconfig files of their own, so a read of the clusters without them
+    /// would leave those clusters out until the app was started again.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.read = Read::Reading;
         self.unread = None;
         cx.notify();
-        let added = settings::kubeconfig_files(&self.settings);
-        let clusters = cx.global::<Backend>().clusters(added);
+        let unread = self.settings_problem.is_some();
+        let again = unread.then(|| cx.global::<Backend>().settings());
         cx.spawn(async move |this, cx| {
+            if let Some(again) = again {
+                let read = again.await;
+                this.update(cx, |this, cx| this.settings_read(read, cx))
+                    .ok();
+            }
+            let Ok(clusters) = this.update(cx, |this, cx| {
+                let added = settings::kubeconfig_files(&this.settings);
+                cx.global::<Backend>().clusters(added)
+            }) else {
+                // The window closed while the settings were read.
+                return;
+            };
             let result = clusters.await;
             // The window may have closed while the kubeconfigs were read.
             this.update(cx, |this, cx| this.loaded(result, cx)).ok();
         })
         .detach();
+    }
+
+    /// Take what another read of the settings came back with: the settings
+    /// and the ground they name, or why they are still unread.
+    pub fn settings_read(
+        &mut self,
+        result: Result<Map<String, Value>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(values) => {
+                theme::follow(&values, cx);
+                self.settings = values;
+                self.settings_problem = None;
+            }
+            Err(reason) => self.settings_problem = Some(reason),
+        }
+        cx.notify();
     }
 
     /// Show what a read of the kubeconfigs came back with.
@@ -427,14 +462,24 @@ impl Shell {
             let text = SharedString::from(format!(
                 "Saved settings could not be read, so defaults are shown: {reason}"
             ));
-            bar = bar.right(
-                div()
-                    .id("settings-problem")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(text.clone())
-                    .child(Label::new(text).text_xs().text_color(cx.theme().warning)),
-            );
+            bar = bar
+                .right(
+                    div()
+                        .id("settings-problem")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .child(Label::new(text).text_xs().text_color(cx.theme().warning)),
+                )
+                // Reading again reads the settings first, then the clusters
+                // with the kubeconfig files the settings name.
+                .right(
+                    Button::new("settings-retry")
+                        .xsmall()
+                        .outline()
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                );
         }
         if let Read::Done(clusters) = &self.read {
             let count = match clusters.len() {
@@ -495,7 +540,12 @@ mod tests {
 
     use super::Shell;
     use crate::backend::Clusters;
-    use crate::fixtures::{backend_listing_pods, backend_over, cluster, pod, pods, TWO_CLUSTERS};
+    use crate::fixtures::{
+        backend_listing_pods, backend_over, backend_with_settings, cluster, pod, pods, TWO_CLUSTERS,
+    };
+    use crate::settings::Mode;
+    use crate::theme;
+    use gpui_kit::component::Theme;
 
     type Opened = (WindowHandle<Root>, Entity<Shell>);
 
@@ -1565,5 +1615,97 @@ mod tests {
         see(cx, &fine, |window, _| {
             assert!(window.try_find("settings-problem").is_none())
         });
+    }
+
+    #[gpui_kit::test]
+    fn settings_that_could_not_be_read_offer_to_read_them_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&settings, "{ not json").unwrap();
+        let opened = open(cx, Err("settings.json: expected value at line 1".into()));
+        cx.update(|cx| cx.set_global(backend_with_settings(vec![], settings)));
+        // The click asks the backend, which answers from threads of its own.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |shell, cx| shell.loaded(Ok(two().into()), cx))
+        });
+
+        see(cx, &opened, |window, cx| {
+            assert_eq!(window.find("settings-retry").label(), Some("Try again"));
+            // A button must not make the bar taller than the design's.
+            assert_eq!(window.find("status").bounds().size.height, px(28.));
+            window.click("settings-retry", cx);
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Reading the kubeconfigs")
+            );
+        });
+        let fine = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &fine, |window, _| {
+            assert!(window.try_find("settings-retry").is_none())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reading_again_reads_unread_settings_first_and_the_kubeconfig_files_they_name(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, added) = (dir.path().join("config"), dir.path().join("added.yaml"));
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&own, TWO_CLUSTERS).unwrap();
+        std::fs::write(
+            &added,
+            TWO_CLUSTERS
+                .replace("alpha", "gamma")
+                .replace("beta", "delta"),
+        )
+        .unwrap();
+        std::fs::write(&settings, "{ not json").unwrap();
+        let opened = open(cx, Err("what the first read said".into()));
+        cx.update(|cx| cx.set_global(backend_with_settings(vec![own], settings.clone())));
+        cx.executor().allow_parking();
+        let problem = |window: &mut Window| {
+            let notice = window.try_find("settings-problem")?;
+            Some(notice.label()?.to_string())
+        };
+
+        // Still unreadable: the clusters of the machine's own kubeconfigs
+        // show, and the reason is the one this read gave.
+        cx.update(|cx| opened.1.update(cx, |shell, cx| shell.load(cx)));
+        until(cx, &opened, |window| !marks(window).is_empty());
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            let said = problem(window).unwrap();
+            assert!(
+                said.contains("settings.json: key must be a string"),
+                "{said}"
+            );
+        });
+
+        // Repaired, as the current app does when it saves them again.
+        let saved = json!({ "srelens.kubeconfigFiles": [added.to_string_lossy()] });
+        std::fs::write(&settings, saved.to_string()).unwrap();
+        cx.update(|cx| opened.1.update(cx, |shell, cx| shell.load(cx)));
+        until(cx, &opened, |window| marks(window).len() == 4);
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta", "gamma", "delta"]);
+            assert_eq!(problem(window), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_read_at_a_second_try_put_the_window_on_the_ground_they_name(
+        cx: &mut TestAppContext,
+    ) {
+        let (_window, shell) = open(cx, Err("settings.json: expected value at line 1".into()));
+        cx.update(|cx| theme::apply(Mode::Dark, cx));
+        let light = Map::from_iter([("fl-theme-v2".to_string(), json!({ "mode": "light" }))]);
+
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.settings_read(Ok(light), cx)));
+
+        cx.update(|cx| assert!(!Theme::global(cx).mode.is_dark()));
     }
 }
