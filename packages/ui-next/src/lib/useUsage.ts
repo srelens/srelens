@@ -68,7 +68,7 @@ async function readUsage(subject: UsageSubject): Promise<Outcome> {
 }
 
 /** What is being drawn now, by subject, so that a detail's tiles and its Metrics tab read it once between them. */
-const shared = new Map<string, { users: number; asked: number; read?: Promise<Outcome> }>();
+const shared = new Map<string, { users: number; asked: number; pending: boolean; read?: Promise<Outcome> }>();
 
 /**
  * A subject's last hour of CPU and memory, kept moving while something draws
@@ -89,7 +89,7 @@ export function useUsage(subject: UsageSubject | null): Usage {
   useEffect(() => {
     if (!id) return;
     const [kind, context, namespace, name, selector] = JSON.parse(id);
-    const own = shared.get(id) ?? { users: 0, asked: 0 };
+    const own = shared.get(id) ?? { users: 0, asked: 0, pending: false };
     own.users += 1;
     shared.set(id, own);
     let live = true;
@@ -104,9 +104,12 @@ export function useUsage(subject: UsageSubject | null): Usage {
       timer = setTimeout(poll, USAGE_POLL_MS);
     };
     const poll = (fresh = false) => {
-      if (fresh || !own.read || Date.now() - own.asked >= USAGE_POLL_MS) {
+      if (!own.read || (!own.pending && (fresh || Date.now() - own.asked >= USAGE_POLL_MS))) {
         own.asked = Date.now();
-        own.read = readUsage({ kind, context, namespace, name, selector: selector ?? undefined }).catch((e) => ({ status: "error", error: String(e) }));
+        own.pending = true;
+        own.read = readUsage({ kind, context, namespace, name, selector: selector ?? undefined })
+          .catch((e): Outcome => ({ status: "error", error: String(e) }))
+          .finally(() => (own.pending = false));
       }
       void own.read.then(settle);
     };

@@ -53,3 +53,14 @@ it("keeps no answer once nothing draws the subject", async () => {
   await waitFor(() => expect(again.result.current.status).toBe("ready"));
   expect(core.podMetrics).toHaveBeenCalledTimes(2);
 });
+
+it("waits for a slow read with whoever else is waiting for it, however old it is", async () => {
+  let answer!: (value: { metrics: PodMetric[] }) => void;
+  core.podMetrics.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  const first = renderHook(() => useUsage(tiles));
+  await act(() => vi.advanceTimersByTimeAsync(USAGE_POLL_MS * 2));
+  const second = renderHook(() => useUsage(charts));
+  expect(core.podMetrics).toHaveBeenCalledTimes(1);
+  answer({ metrics: [{ name: "web-0", cpuMillicores: 5, memoryMiB: 9 } as PodMetric] });
+  await waitFor(() => expect([first, second].map((h) => h.result.current.status)).toEqual(["ready", "ready"]));
+});
