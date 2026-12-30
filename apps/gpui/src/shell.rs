@@ -22,22 +22,25 @@
 //! shown at once (#1172). Settings are saved by a cluster's id, which two
 //! clusters can share (#623); the key is what tells every one apart.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, IconName, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, AnyElement, App, Context, Role, SharedString, Window};
 use serde_json::{Map, Value};
 use srelens_kube::contexts::ContextDto;
+use std::collections::HashSet;
 
 use crate::backend::{Backend, Clusters};
-use crate::components::{ClusterMark, ErrorNotice, Facts, StateLine};
+use crate::components::{
+    nav_heading, nav_row, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, StateLine,
+};
 use crate::nav::{self, Screen};
 use crate::settings::{self, Mark, Mode};
 
@@ -64,6 +67,8 @@ pub struct Shell {
     current: Option<String>,
     /// The screen in the page; none is home.
     screen: Option<&'static Screen>,
+    /// The groups of the navigation that show their heading alone, by label.
+    closed: HashSet<&'static str>,
 }
 
 impl Shell {
@@ -81,7 +86,20 @@ impl Shell {
             unread: None,
             current: None,
             screen: None,
+            closed: nav::GROUPS
+                .iter()
+                .filter(|group| !group.open)
+                .map(|group| group.label)
+                .collect(),
         }
+    }
+
+    /// Open a group of the navigation that is closed, close one that is open.
+    fn toggle(&mut self, group: &'static str, cx: &mut Context<Self>) {
+        if !self.closed.remove(group) {
+            self.closed.insert(group);
+        }
+        cx.notify();
     }
 
     /// Ask the backend for the clusters and show them when they arrive.
@@ -209,7 +227,7 @@ impl Shell {
             .child(
                 Button::new("home")
                     .ghost()
-                    .icon(IconName::LayoutDashboard)
+                    .icon(IconName::House)
                     .accessibility_label("Home")
                     .tooltip("Home")
                     .on_click(cx.listener(|this, _, _, cx| this.open(None, cx))),
@@ -217,50 +235,50 @@ impl Shell {
     }
 
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.current().map(|cluster| {
-            let name = self.mark(cluster, cx).name;
-            v_flex()
-                .id("cluster-name")
-                .test_support()
-                .role(Role::Heading)
-                .aria_label(name.clone())
-                .w_full()
-                .px_2()
-                .child(Label::new(name).font_semibold().truncate())
-                .child(
-                    Label::new(cluster.server.clone())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .truncate(),
-                )
+        let title = self.current().map(|cluster| {
+            NavTitle::new(
+                "cluster-name",
+                self.mark(cluster, cx).name,
+                cluster.server.clone(),
+            )
         });
         // A cluster's screens are offered once there is a cluster to show.
-        let shown = header.is_some();
-        let groups = nav::GROUPS.iter().filter(|_| shown).map(|group| {
-            let items = group.screens.iter().map(|screen| {
-                SidebarMenuItem::new(screen.label)
+        let shown = title.is_some();
+        let mut rows = Vec::new();
+        for group in nav::GROUPS.iter().filter(|_| shown) {
+            let open = !self.closed.contains(group.label);
+            rows.push(
+                nav_heading(group.label, group.icon, open, group.screens.len())
+                    .id(SharedString::from(format!("nav-group-{}", group.label)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(group.label, cx))),
+            );
+            // A closed group keeps its screens to itself, the one in the
+            // page included: its tab still names it.
+            rows.extend(group.screens.iter().filter(|_| open).map(|screen| {
+                nav_row(screen.label)
                     .id(SharedString::from(format!("nav-{}", screen.id)))
                     .active(self.screen == Some(screen))
                     .on_click(cx.listener(move |this, _, _, cx| this.open(Some(screen), cx)))
-            });
-            SidebarGroup::new(group.label).child(SidebarMenu::new().children(items))
-        });
-        // The kit's sidebar is the tree and its keyboard. This wrapper is the
-        // region the frame lays out.
-        div()
+            }));
+        }
+        v_flex()
             .id("nav")
             .test_support()
             .w(px(236.))
             .flex_none()
             .h_full()
+            .children(title.map(|title| div().flex_none().px_2().pt_0p5().pb_2().child(title)))
+            // The rows scroll under the title when a window is too short for
+            // them, in the kit's scroll area so the arrow keys are followed.
             .child(
-                Sidebar::new("screens")
-                    .collapsible(false)
-                    .w_full()
-                    .h_full()
-                    .border_0()
-                    .when_some(header, |sidebar, header| sidebar.header(header))
-                    .children(groups),
+                div().flex_1().min_h_0().child(
+                    v_flex()
+                        .size_full()
+                        .pr_2()
+                        .pb_2p5()
+                        .child(NavList::new("screens", rows))
+                        .overflow_y_scrollbar(),
+                ),
             )
     }
 
@@ -550,15 +568,34 @@ mod tests {
         window.within("nav").find_by_label(label)
     }
 
+    /// Press the row of the navigation a screen reader calls `label`.
     fn open_screen(window: &mut Window, label: &str, cx: &mut App) {
         let at = screen(window, label).bounds().center();
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     }
 
+    /// A group's heading says whether it is open, which no screen's row does.
+    fn is_heading(label: &str) -> bool {
+        label.ends_with(", open") || label.ends_with(", closed")
+    }
+
+    fn rows(window: &mut Window) -> Vec<String> {
+        labels(window.within("nav").find_all_by_role(Role::TreeItem))
+    }
+
     /// The screens the navigation offers.
     fn screens(window: &mut Window) -> Vec<String> {
-        labels(window.within("nav").find_all_by_role(Role::TreeItem))
+        let mut rows = rows(window);
+        rows.retain(|label| !is_heading(label));
+        rows
+    }
+
+    /// The groups of the navigation, as a screen reader hears their headings.
+    fn headings(window: &mut Window) -> Vec<String> {
+        let mut rows = rows(window);
+        rows.retain(|label| is_heading(label));
+        rows
     }
 
     fn marks(window: &Window) -> Vec<ElementSnapshot> {
@@ -1092,12 +1129,30 @@ mod tests {
     #[gpui_kit::test]
     fn the_navigation_lists_the_designs_groups_and_opens_on_none_of_them(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
-        see(cx, &opened, |window, cx| {
-            let groups =
-                |window: &mut Window| labels(window.within("nav").find_all_by_role(Role::Group));
+        see(cx, &opened, |window, _| {
+            // The design opens on the everyday groups and keeps three closed,
+            // each saying how many kinds it holds.
             assert_eq!(
-                groups(window)[..5],
-                ["Cluster", "Workloads", "Config", "Network", "Storage"]
+                headings(window),
+                [
+                    "Cluster, open",
+                    "Workloads, open",
+                    "Config, open",
+                    "Network, 4 kinds, closed",
+                    "Storage, 3 kinds, closed",
+                    "Access control, 5 kinds, closed",
+                    "Investigate and operate, open"
+                ]
+            );
+            assert_eq!(
+                drawn(window, "nav"),
+                [
+                    "beta",
+                    "https://beta.example.test:6443",
+                    "4 kinds",
+                    "3 kinds",
+                    "5 kinds"
+                ]
             );
             assert_eq!(
                 screens(window)[..6],
@@ -1110,18 +1165,113 @@ mod tests {
                     "Pods"
                 ]
             );
+            assert!(screens(window).iter().all(|screen| screen != "Services"));
             let pods = screen(window, "Pods");
             assert_eq!(pods.role(), Some(Role::TreeItem));
             assert_eq!(pods.label(), Some("Pods"));
             assert_eq!(pods.selected(), Some(false));
 
-            // There are more screens than the window is tall: the rest are a scroll away.
-            window.scroll("nav", ScrollDelta::Pixels(point(px(0.), px(-4000.))), cx);
+            // As the design draws it, all of this fits its window: the last
+            // screen is on show without scrolling.
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(last.bottom() <= nav.bottom(), "{last:?} {nav:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_group_opens_on_its_heading_and_closes_on_it_again(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Network, 4 kinds, closed", cx)
+        });
+        see(cx, &opened, |window, cx| {
+            assert_eq!(headings(window)[3], "Network, open");
+            // Its screens come under it, after the group before.
+            let screens = screens(window);
+            let secrets = screens.iter().position(|s| s == "Secrets").unwrap();
             assert_eq!(
-                groups(window).last().map(String::as_str),
-                Some("Investigate and operate")
+                screens[secrets + 1..secrets + 5],
+                ["Services", "Ingresses", "EndpointSlices", "NetworkPolicies"]
             );
-            assert_eq!(screen(window, "Toolbox").role(), Some(Role::TreeItem));
+            // An open group has no count to show.
+            assert!(!drawn(window, "nav").contains(&"4 kinds".to_string()));
+            // Opening a group opens no screen.
+            assert_eq!(tabs(window), ["Home"]);
+            open_screen(window, "Network, open", cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(headings(window)[3], "Network, 4 kinds, closed");
+            assert!(screens(window).iter().all(|screen| screen != "Services"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn with_every_group_open_the_last_screens_are_a_scroll_away(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        for closed in [
+            "Network, 4 kinds, closed",
+            "Storage, 3 kinds, closed",
+            "Access control, 5 kinds, closed",
+        ] {
+            see(cx, &opened, |window, cx| open_screen(window, closed, cx));
+        }
+        see(cx, &opened, |window, cx| {
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(last.bottom() > nav.bottom(), "{last:?} {nav:?}");
+            window.scroll("nav", ScrollDelta::Pixels(point(px(0.), px(-4000.))), cx);
+        });
+        see(cx, &opened, |window, _| {
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(last.bottom() <= nav.bottom(), "{last:?} {nav:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_opens_a_closed_group_from_its_heading(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let mut key = |key: &'static str| {
+            let key = Keystroke::parse(key).unwrap();
+            see(cx, &opened, |window, cx| {
+                window.dispatch_keystroke(key, cx);
+            })
+        };
+        // Past both clusters and Home to the navigation, which is one stop.
+        for _ in 0..4 {
+            key("tab");
+        }
+        key("home");
+        // Three headings and twelve screens lie above Network's heading.
+        for _ in 0..15 {
+            key("down");
+        }
+        key("enter");
+        see(cx, &opened, |window, _| {
+            assert_eq!(headings(window)[3], "Network, open");
+            assert!(screens(window).iter().any(|screen| screen == "Services"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_rows_of_the_navigation_are_as_close_as_the_design_draws_them(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            let nav = window.find("nav").bounds();
+            let overview = screen(window, "Overview").bounds();
+            let problems = screen(window, "Problems").bounds();
+            assert_eq!(overview.size.height, px(24.));
+            assert_eq!(problems.top() - overview.bottom(), px(1.));
+            // A row runs from the navigation's edge to 8px short of the page.
+            assert_eq!(
+                (overview.left(), overview.right()),
+                (nav.left(), nav.right() - px(8.))
+            );
+            // A heading stands a little clear of the group above it.
+            let heading = screen(window, "Workloads, open").bounds();
+            let above = screen(window, "Events").bounds();
+            assert_eq!(heading.top() - above.bottom(), px(7.));
         });
     }
 

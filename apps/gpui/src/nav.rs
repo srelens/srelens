@@ -4,8 +4,14 @@
 //! Custom resources are not here. They are the cluster's own list, so they
 //! arrive with the screen that asks a cluster for it.
 
+use gpui_kit::assets::IconName;
+
 pub struct Group {
     pub label: &'static str,
+    pub icon: IconName,
+    /// Whether the design opens on this group's screens or on its heading
+    /// alone.
+    pub open: bool,
     pub screens: &'static [Screen],
 }
 
@@ -23,6 +29,8 @@ const fn screen(id: &'static str, label: &'static str) -> Screen {
 pub const GROUPS: &[Group] = &[
     Group {
         label: "Cluster",
+        icon: IconName::Server,
+        open: true,
         screens: &[
             screen("overview", "Overview"),
             screen("problems", "Problems"),
@@ -33,6 +41,8 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Workloads",
+        icon: IconName::Layers,
+        open: true,
         screens: &[
             screen("pods", "Pods"),
             screen("deployments", "Deployments"),
@@ -43,6 +53,8 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Config",
+        icon: IconName::File,
+        open: true,
         screens: &[
             screen("configmaps", "ConfigMaps"),
             screen("secrets", "Secrets"),
@@ -50,6 +62,8 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Network",
+        icon: IconName::Network,
+        open: false,
         screens: &[
             screen("services", "Services"),
             screen("ingresses", "Ingresses"),
@@ -59,6 +73,8 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Storage",
+        icon: IconName::Database,
+        open: false,
         screens: &[
             screen("persistentvolumeclaims", "PersistentVolumeClaims"),
             screen("persistentvolumes", "PersistentVolumes"),
@@ -67,6 +83,8 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Access control",
+        icon: IconName::Shield,
+        open: false,
         screens: &[
             screen("serviceaccounts", "ServiceAccounts"),
             screen("roles", "Roles"),
@@ -77,6 +95,8 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Investigate and operate",
+        icon: IconName::Compass,
+        open: true,
         screens: &[
             screen("incidents", "Incidents"),
             screen("topology", "Topology"),
