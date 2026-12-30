@@ -29,7 +29,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, AnyElement, App, Context, ListState, Role, SharedString, Window};
@@ -446,12 +446,15 @@ impl Shell {
                         .child(Label::new(text).text_xs().text_color(cx.theme().warning)),
                 )
                 // Reading again reads the settings first, then the clusters
-                // with the kubeconfig files the settings name.
+                // with the kubeconfig files the settings name. One read at a
+                // time: of two side by side, the older can finish last and
+                // put back the clusters it knew of.
                 .right(
                     Button::new("settings-retry")
                         .xsmall()
                         .outline()
                         .label("Try again")
+                        .disabled(matches!(self.read, Read::Reading))
                         .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
                 );
         }
@@ -1465,6 +1468,29 @@ mod tests {
         let fine = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &fine, |window, _| {
             assert!(window.try_find("settings-retry").is_none())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_are_not_read_again_while_a_read_is_under_way(cx: &mut TestAppContext) {
+        // Two reads side by side can finish in either order, and the older
+        // one would put back the clusters it knew of.
+        let opened = open(cx, Err("settings.json: expected value at line 1".into()));
+        let retry_is_off = |window: &mut Window| window.find("settings-retry").disabled();
+
+        // Opened, and still reading.
+        see(cx, &opened, |window, cx| {
+            assert_eq!(retry_is_off(window), Some(true));
+            // There is no backend here, so a click that got through panics.
+            window.click("settings-retry", cx);
+        });
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |shell, cx| shell.loaded(Ok(two().into()), cx))
+        });
+        see(cx, &opened, |window, _| {
+            assert_ne!(retry_is_off(window), Some(true))
         });
     }
 
