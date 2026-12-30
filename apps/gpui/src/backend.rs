@@ -24,6 +24,25 @@ struct SettingsDocument {
     values: Map<String, Value>,
 }
 
+/// What a read of the kubeconfigs came back with.
+#[derive(Debug, Default)]
+pub struct Clusters {
+    /// In the order the kubeconfigs declare them.
+    pub listed: Vec<ContextDto>,
+    /// Why some kubeconfigs could not be read, when the rest could. The
+    /// clusters listed are then not known to be all there are.
+    pub unread: Option<String>,
+}
+
+impl From<Vec<ContextDto>> for Clusters {
+    fn from(listed: Vec<ContextDto>) -> Self {
+        Self {
+            listed,
+            unread: None,
+        }
+    }
+}
+
 pub struct Backend {
     runtime: tokio::runtime::Runtime,
     registry: Arc<Registry>,
@@ -57,11 +76,16 @@ impl Backend {
     pub fn clusters(
         &self,
         added: Vec<String>,
-    ) -> impl Future<Output = Result<Vec<ContextDto>, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<Clusters, String>> + Send + 'static {
         // The current app's own call: its files are named every time, so one
         // the reader removed there stops being listed here too.
         let listed = self.call::<ListContextsOut>("k8s.listContexts", json!({ "paths": added }));
-        async { listed.await.map(|out| out.contexts) }
+        async {
+            listed.await.map(|out| Clusters {
+                listed: out.contexts,
+                unread: out.error,
+            })
+        }
     }
 
     /// The pods of `cluster` in `namespace`, or in every namespace when it
@@ -159,7 +183,9 @@ mod tests {
         let path = dir.path().join("config");
         std::fs::write(&path, TWO_CLUSTERS).unwrap();
 
-        let clusters = read(&over_kubeconfigs(vec![path]), |b| b.clusters(vec![])).unwrap();
+        let clusters = read(&over_kubeconfigs(vec![path]), |b| b.clusters(vec![]))
+            .unwrap()
+            .listed;
 
         let seen: Vec<_> = clusters
             .iter()
@@ -217,14 +243,38 @@ users:
         };
 
         assert_eq!(
-            names(read(&backend, |b| b.clusters(vec![added.clone()])).unwrap()),
+            names(
+                read(&backend, |b| b.clusters(vec![added.clone()]))
+                    .unwrap()
+                    .listed
+            ),
             ["alpha", "beta", "gamma"]
         );
         // A file the reader has since removed in the current app is gone here.
         assert_eq!(
-            names(read(&backend, |b| b.clusters(vec![])).unwrap()),
+            names(read(&backend, |b| b.clusters(vec![])).unwrap().listed),
             ["alpha", "beta"]
         );
+    }
+
+    #[test]
+    fn clusters_keeps_the_reason_when_only_some_kubeconfigs_could_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (good, broken) = (dir.path().join("config"), dir.path().join("broken.yaml"));
+        std::fs::write(&good, TWO_CLUSTERS).unwrap();
+        std::fs::write(&broken, "contexts: [ this is not a kubeconfig").unwrap();
+
+        let read = read(&over_kubeconfigs(vec![good, broken]), |b| {
+            b.clusters(vec![])
+        })
+        .unwrap();
+
+        // The clusters that could be read are still listed, and the read
+        // says it is not known to be all of them, in the backend's words.
+        let names: Vec<_> = read.listed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        let unread = read.unread.expect("the reason is kept");
+        assert!(unread.contains("broken.yaml"), "{unread}");
     }
 
     #[test]

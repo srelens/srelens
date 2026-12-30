@@ -10,18 +10,22 @@
 //!   it draws no health or connection it has not measured.
 //! - **States.** Reading the kubeconfigs; a read that failed, in the
 //!   backend's words, with a way to try again; kubeconfigs that name no
-//!   cluster, which is an absence and not a failure; clusters.
+//!   cluster, which is an absence and not a failure; clusters; and clusters
+//!   from a read that could not open every kubeconfig, which says on every
+//!   page that some may be missing, why, and offers to read again.
 //! - **Keyboard path.** The rail's marks and the home button are kit buttons
 //!   and the navigation is the kit's tree, so Tab reaches each and the tree
 //!   takes the arrow keys.
 //!
-//! What is shown is keyed by a cluster's id, never its name or its place on
+//! What is shown is keyed by a cluster's key, never its name or its place on
 //! the rail: a name can change in the kubeconfig and several clusters will be
-//! shown at once (#1172).
+//! shown at once (#1172). Settings are saved by a cluster's id, which two
+//! clusters can share (#623); the key is what tells every one apart.
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -32,8 +36,8 @@ use gpui_kit::{div, px, AnyElement, App, Context, Entity, Role, SharedString, Wi
 use serde_json::{Map, Value};
 use srelens_kube::contexts::ContextDto;
 
-use crate::backend::Backend;
-use crate::components::{ClusterMark, Facts, ReadFailure, StateLine};
+use crate::backend::{Backend, Clusters};
+use crate::components::{ClusterMark, ErrorNotice, Facts, ReadFailure, StateLine};
 use crate::nav::{self, Screen};
 use crate::pods::PodsScreen;
 use crate::settings::{self, Mark, Mode};
@@ -53,7 +57,11 @@ pub struct Shell {
     /// Why they could not be read, when they could not.
     settings_problem: Option<String>,
     read: Read,
-    /// The id of the cluster being shown.
+    /// Why some kubeconfigs could not be read, when the rest could: the
+    /// clusters on the rail are then not known to be all there are.
+    unread: Option<String>,
+    /// The key of the cluster being shown: what the backend's list tells
+    /// its clusters apart by. Two can share an id (#623).
     current: Option<String>,
     /// The screen in the page; none is home.
     screen: Option<&'static Screen>,
@@ -75,6 +83,7 @@ impl Shell {
             settings,
             settings_problem,
             read: Read::Reading,
+            unread: None,
             current: None,
             screen: None,
             pods: None,
@@ -84,6 +93,7 @@ impl Shell {
     /// Ask the backend for the clusters and show them when they arrive.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.read = Read::Reading;
+        self.unread = None;
         cx.notify();
         let added = settings::kubeconfig_files(&self.settings);
         let clusters = cx.global::<Backend>().clusters(added);
@@ -96,19 +106,20 @@ impl Shell {
     }
 
     /// Show what a read of the kubeconfigs came back with.
-    pub fn loaded(&mut self, result: Result<Vec<ContextDto>, String>, cx: &mut Context<Self>) {
+    pub fn loaded(&mut self, result: Result<Clusters, String>, cx: &mut Context<Self>) {
         self.read = match result {
-            Ok(clusters) => {
-                let clusters = settings::in_saved_order(&self.settings, clusters);
+            Ok(Clusters { listed, unread }) => {
+                self.unread = unread;
+                let clusters = settings::in_saved_order(&self.settings, listed);
                 // Stay on the cluster being shown if it is still there, else
                 // the kubeconfig's current one, else the first on the rail.
                 let shown = clusters
                     .iter()
-                    .find(|c| Some(&c.stable_id) == self.current.as_ref());
+                    .find(|c| Some(&c.key) == self.current.as_ref());
                 let opens_on = shown
                     .or_else(|| clusters.iter().find(|c| c.is_current))
                     .or(clusters.first());
-                self.current = opens_on.map(|c| c.stable_id.clone());
+                self.current = opens_on.map(|c| c.key.clone());
                 Read::Done(clusters)
             }
             Err(reason) => Read::Failed(reason),
@@ -157,7 +168,7 @@ impl Shell {
     fn current(&self) -> Option<&ContextDto> {
         self.clusters()
             .iter()
-            .find(|c| Some(&c.stable_id) == self.current.as_ref())
+            .find(|c| Some(&c.key) == self.current.as_ref())
     }
 
     fn mark(&self, cluster: &ContextDto, cx: &App) -> Mark {
@@ -166,14 +177,14 @@ impl Shell {
             true => Mode::Dark,
             false => Mode::Light,
         };
-        settings::mark(&self.settings, cluster, ground)
+        settings::mark(&self.settings, cluster, ground, self.unread.is_none())
     }
 
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let marks = self.clusters().iter().enumerate().map(|(ix, cluster)| {
             let mark = self.mark(cluster, cx);
-            let is_current = Some(&cluster.stable_id) == self.current.as_ref();
-            let id = cluster.stable_id.clone();
+            let is_current = Some(&cluster.key) == self.current.as_ref();
+            let id = cluster.key.clone();
             Button::new(SharedString::from(format!("rail-{ix}")))
                 .ghost()
                 .compact()
@@ -181,6 +192,7 @@ impl Shell {
                 .tooltip(mark.name)
                 .aria_selected(is_current)
                 .size(px(40.))
+                .flex_none()
                 .p_0()
                 .rounded(px(12.))
                 // The ring on the mark is the design's sign of the cluster
@@ -200,8 +212,27 @@ impl Shell {
             .gap_1p5()
             .pt_1()
             .pb_2p5()
-            .children(marks)
-            .child(div().flex_1())
+            // The marks scroll in a region of their own, so a machine with
+            // more clusters than the window is tall still reaches each of
+            // them, and home below them stays where it is.
+            .child(
+                div()
+                    .id("rail-marks")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .gap_1p5()
+                            .children(marks)
+                            // The kit's scroll area, not the plain one: it
+                            // follows the keyboard to a mark below the fold.
+                            .overflow_y_scrollbar(),
+                    ),
+            )
             .child(
                 Button::new("home")
                     .ghost()
@@ -278,9 +309,14 @@ impl Shell {
                         cx.listener(|this, _, _, cx| this.load(cx)),
                     ))
             }
-            (Read::Done(_), None, _) => body.child(heading("Clusters".into())).child(Self::state(
-                "The kubeconfigs on this machine name no clusters.",
-            )),
+            // With a kubeconfig unread, no cluster here is not yet none.
+            (Read::Done(_), None, _) => {
+                body.child(heading("Clusters".into()))
+                    .child(Self::state(match self.unread {
+                        Some(_) => "The kubeconfigs that could be read name no clusters.",
+                        None => "The kubeconfigs on this machine name no clusters.",
+                    }))
+            }
             // A screen is the page's region and sets its own text in.
             (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() => v_flex()
                 .flex_1()
@@ -315,6 +351,29 @@ impl Shell {
         .into_any_element()
     }
 
+    /// Said above every page while a kubeconfig is unread: the rail is then
+    /// not known to hold every cluster.
+    fn render_unread(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let reason = self.unread.clone()?;
+        let again = Button::new("partial-read-retry")
+            .outline()
+            .label("Try again")
+            .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
+        Some(
+            v_flex()
+                .flex_none()
+                .px_5()
+                .pt_4()
+                .gap_2()
+                .child(StateLine::new(
+                    "partial-read",
+                    "Some kubeconfigs could not be read, so clusters may be missing.",
+                ))
+                .child(ErrorNotice::new("partial-read-error", reason))
+                .child(h_flex().child(again)),
+        )
+    }
+
     fn render_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.screen.map_or("Home", |screen| screen.label);
         v_flex()
@@ -334,6 +393,7 @@ impl Shell {
                     .selected_index(0)
                     .child(Tab::new().label(title)),
             )
+            .children(self.render_unread(cx))
             .child(self.render_body(cx))
     }
 
@@ -410,13 +470,14 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::test::{ElementSnapshot, TestEventExt, TestQueryExt, TestWindowExt};
     use gpui_kit::{
-        point, px, size, App, AppContext, Entity, KeyUpEvent, Keystroke, MouseButton,
-        PlatformInput, Role, ScrollDelta, TestAppContext, Window, WindowHandle,
+        point, px, size, App, AppContext, Bounds, Entity, KeyUpEvent, Keystroke, MouseButton,
+        Pixels, PlatformInput, Role, ScrollDelta, TestAppContext, Window, WindowHandle,
     };
     use serde_json::{json, Map, Value};
     use srelens_kube::contexts::ContextDto;
 
     use super::Shell;
+    use crate::backend::Clusters;
     use crate::fixtures::{backend_listing_pods, backend_over, cluster, pod, pods, TWO_CLUSTERS};
 
     type Opened = (WindowHandle<Root>, Entity<Shell>);
@@ -448,7 +509,24 @@ mod tests {
         result: Result<Vec<ContextDto>, String>,
     ) -> Opened {
         let (window, shell) = open(cx, Ok(settings));
+        let result = result.map(Clusters::from);
         cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(result, cx)));
+        (window, shell)
+    }
+
+    /// The frame after a read that came back with `listed` and could not
+    /// open one kubeconfig.
+    fn opened_partly(
+        cx: &mut TestAppContext,
+        settings: Map<String, Value>,
+        listed: Vec<ContextDto>,
+    ) -> Opened {
+        let (window, shell) = open(cx, Ok(settings));
+        let read = Clusters {
+            listed,
+            unread: Some("/k/broken.yaml: did not find expected node content".into()),
+        };
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(Ok(read), cx)));
         (window, shell)
     }
 
@@ -744,6 +822,173 @@ mod tests {
             assert!(window.try_find("load-error").is_none());
             assert!(marks(window).is_empty());
             assert_eq!(screens(window), [] as [&str; 0]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_read_that_missed_a_kubeconfig_shows_its_clusters_and_says_some_may_be_missing(
+        cx: &mut TestAppContext,
+    ) {
+        // A name saved before clusters had ids, which is not known to be
+        // this cluster's while a kubeconfig is unread.
+        let mut saved = Map::new();
+        saved.insert(
+            "srelens.contextProfiles".into(),
+            json!({ "alpha": { "displayName": "Production" } }),
+        );
+        let opened = opened_partly(cx, saved, two());
+        see(cx, &opened, |window, cx| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            let said = window.find("partial-read");
+            assert_eq!(said.role(), Some(Role::Status));
+            assert_eq!(
+                said.label(),
+                Some("Some kubeconfigs could not be read, so clusters may be missing.")
+            );
+            let why = window.find("partial-read-error");
+            assert_eq!(why.role(), Some(Role::Alert));
+            assert!(
+                drawn(window, "page")
+                    .iter()
+                    .any(|text| text.contains("/k/broken.yaml: did not find expected node")),
+                "{:?}",
+                drawn(window, "page")
+            );
+            assert_eq!(window.find("partial-read-retry").label(), Some("Try again"));
+            // It is said on every page, not only the one the frame opens on.
+            open_screen(window, "Nodes", cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("partial-read").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_read_of_every_kubeconfig_says_nothing_is_missing(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("partial-read").is_none());
+            assert!(window.try_find("partial-read-retry").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn no_cluster_is_not_called_an_absence_while_a_kubeconfig_is_unread(cx: &mut TestAppContext) {
+        let opened = opened_partly(cx, Map::new(), vec![]);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("The kubeconfigs that could be read name no clusters.")
+            );
+            assert!(window.try_find("partial-read").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn trying_again_after_a_partial_read_reads_the_kubeconfigs_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(&config, TWO_CLUSTERS).unwrap();
+        let opened = opened_partly(cx, Map::new(), vec![cluster("/k/config", "old")]);
+        cx.update(|cx| cx.set_global(backend_over(vec![config])));
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| {
+            window.click("partial-read-retry", cx)
+        });
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, &opened, |window, _| {
+                mark_names(window) == ["alpha", "beta"]
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Every kubeconfig opened this time, so nothing is said to be missing.
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            assert!(window.try_find("partial-read").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_rail_longer_than_the_window_scrolls_its_marks_and_keeps_home_in_reach(
+        cx: &mut TestAppContext,
+    ) {
+        let many = (0..40)
+            .map(|ix| cluster("/k/config", &format!("cluster-{ix:02}")))
+            .collect();
+        let opened = opened_with(cx, Map::new(), Ok(many));
+        let inside = |inner: Bounds<Pixels>, outer: Bounds<Pixels>| {
+            inner.top() >= outer.top() && inner.bottom() <= outer.bottom()
+        };
+        see(cx, &opened, |window, cx| {
+            let rail = window.find("rail").bounds();
+            let home = window.find("home").bounds();
+            assert!(inside(home, rail), "{home:?} {rail:?}");
+            // No mark is squeezed to make room for the others.
+            let sizes: Vec<_> = marks(window).iter().map(|m| m.bounds().size).collect();
+            assert_eq!(sizes, vec![size(px(40.), px(40.)); 40]);
+            // The marks have a region of their own, which ends above home,
+            // and the last of them is below its fold until it is scrolled to.
+            let list = window.find("rail-marks").bounds();
+            assert!(list.bottom() <= home.top(), "{list:?} {home:?}");
+            assert!(!inside(window.find("rail-39").bounds(), list));
+            window.scroll(
+                "rail-marks",
+                ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                cx,
+            );
+        });
+        see(cx, &opened, |window, _| {
+            let list = window.find("rail-marks").bounds();
+            assert!(inside(window.find("rail-39").bounds(), list));
+            assert!(!inside(window.find("rail-0").bounds(), list));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_brings_a_mark_below_the_fold_into_view(cx: &mut TestAppContext) {
+        let many = (0..40)
+            .map(|ix| cluster("/k/config", &format!("cluster-{ix:02}")))
+            .collect();
+        let opened = opened_with(cx, Map::new(), Ok(many));
+        // The rail is first in the Tab order, a mark at a time.
+        for _ in 0..40 {
+            see(cx, &opened, |window, cx| {
+                window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+            });
+        }
+        see(cx, &opened, |window, _| {
+            let last = window.find("rail-39");
+            assert_eq!(last.focused(), Some(true));
+            let (last, list) = (last.bounds(), window.find("rail-marks").bounds());
+            assert!(
+                last.top() >= list.top() && last.bottom() <= list.bottom(),
+                "{last:?} {list:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn two_clusters_that_share_an_id_are_chosen_apart(cx: &mut TestAppContext) {
+        // A kubeconfig `a` declaring `b#c` and a kubeconfig `a#b` declaring
+        // `c` have one id between them (#623). Their keys differ.
+        let mut first = cluster("a", "b#c");
+        let mut second = cluster("a#b", "c");
+        (first.key, second.key) = ("a#b%23c".into(), "a%23b#c".into());
+        assert_eq!(first.stable_id, second.stable_id);
+        let opened = opened_with(cx, Map::new(), Ok(vec![first, second]));
+
+        see(cx, &opened, |window, cx| window.click("rail-1", cx));
+        see(cx, &opened, |window, _| {
+            let chosen = [0, 1].map(|ix| window.find(format!("rail-{ix}")).selected());
+            assert_eq!(chosen, [Some(false), Some(true)]);
+            assert_eq!(
+                drawn(window, "cluster-name"),
+                ["c", "https://c.example.test:6443"]
+            );
         });
     }
 
@@ -1089,7 +1334,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (window, shell) = open(cx, Err("settings.json: expected value at line 1".into()));
-        cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(Ok(two()), cx)));
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(Ok(two().into()), cx)));
         see(cx, &(window, shell), |window, _| {
             let problem = window.find("settings-problem");
             assert_eq!(problem.role(), Some(Role::Status));
