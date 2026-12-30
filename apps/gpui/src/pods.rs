@@ -142,8 +142,10 @@ impl TableDelegate for Rows {
 }
 
 pub struct PodsScreen {
-    /// The name the backend lists the cluster under: what it is asked by.
+    /// The name the cluster is listed under: what the reader is told.
     cluster: SharedString,
+    /// What the backend is asked by, which is the cluster and no other.
+    asks: String,
     read: Read,
     table: Entity<TableState<Rows>>,
 }
@@ -151,8 +153,10 @@ pub struct PodsScreen {
 impl PodsScreen {
     /// The screen for `cluster`, saying its pods are being read. Reading them
     /// is [`PodsScreen::load`], so a test can show a state without a backend.
+    /// `asks` is what the backend is asked by.
     pub fn new(
         cluster: impl Into<SharedString>,
+        asks: impl Into<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -164,6 +168,7 @@ impl PodsScreen {
         };
         Self {
             cluster,
+            asks: asks.into(),
             read: Read::Reading,
             table: cx.new(|cx| TableState::new(rows, window, cx)),
         }
@@ -173,7 +178,7 @@ impl PodsScreen {
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.show(Read::Reading, Vec::new(), cx);
         // Every namespace: choosing some of them comes with the picker.
-        let pods = cx.global::<Backend>().pods(&self.cluster, "");
+        let pods = cx.global::<Backend>().pods(&self.asks, "");
         cx.spawn(async move |this, cx| {
             let result = pods.await;
             // The reader may have left the screen, or chosen another cluster,
@@ -297,7 +302,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let mut screen = None;
         let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
-            let view = cx.new(|cx| PodsScreen::new("kind-demo", window, cx));
+            let view = cx.new(|cx| PodsScreen::new("kind-demo", "kind-demo", window, cx));
             screen = Some(view.clone());
             Root::new(view, window, cx)
         });

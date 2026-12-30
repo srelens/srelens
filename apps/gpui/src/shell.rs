@@ -70,10 +70,11 @@ pub struct Shell {
     current: Option<String>,
     /// The screen in the page; none is home.
     screen: Option<&'static Screen>,
-    /// The Pods screen while it is the page, with the name of the cluster it
-    /// reads. Another cluster gets a screen of its own, so an answer that
-    /// arrives late has nowhere to show but the screen that asked.
-    pods: Option<(String, Entity<PodsScreen>)>,
+    /// The Pods screen while it is the page, with what the cluster it reads
+    /// is asked by and its name. Another cluster gets a screen of its own, so
+    /// an answer that arrives late has nowhere to show but the screen that
+    /// asked.
+    pods: Option<((String, String), Entity<PodsScreen>)>,
     /// The groups of the navigation that show their heading alone, by label.
     closed: HashSet<&'static str>,
     /// Where the navigation is scrolled to.
@@ -154,6 +155,9 @@ impl Shell {
         match result {
             Ok(values) => {
                 theme::follow(&values, cx);
+                if let Some(seconds) = settings::request_timeout_secs(&values) {
+                    srelens_kube::connect::set_request_timeout_secs(seconds);
+                }
                 self.settings = values;
                 self.settings_problem = None;
             }
@@ -205,7 +209,14 @@ impl Shell {
     /// while Pods is chosen for a cluster, and reads that cluster.
     fn keep_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = match (self.screen, self.current()) {
-            (Some(screen), Some(cluster)) if screen.id == "pods" => Some(cluster.name.clone()),
+            (Some(screen), Some(cluster)) if screen.id == "pods" => {
+                // By its pinned ID: the name can mean another cluster once
+                // the kubeconfig files change, and the backend refuses a
+                // pinned ID whose cluster is gone. One that has none (a path
+                // that could not be made absolute) is asked by name.
+                let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
+                Some((asks.clone(), cluster.name.clone()))
+            }
             _ => None,
         };
         let open = self.pods.as_ref().map(|(cluster, _)| cluster);
@@ -213,8 +224,9 @@ impl Shell {
             return;
         }
         self.pods = wanted.map(|cluster| {
+            let (asks, name) = cluster.clone();
             let screen = cx.new(|cx| {
-                let mut screen = PodsScreen::new(cluster.clone(), window, cx);
+                let mut screen = PodsScreen::new(name, asks, window, cx);
                 screen.load(cx);
                 screen
             });
@@ -1707,5 +1719,49 @@ mod tests {
         cx.update(|cx| shell.update(cx, |shell, cx| shell.settings_read(Ok(light), cx)));
 
         cx.update(|cx| assert!(!Theme::global(cx).mode.is_dark()));
+    }
+
+    #[gpui_kit::test]
+    fn settings_read_at_a_second_try_set_the_request_timeout_they_name(cx: &mut TestAppContext) {
+        let (_window, shell) = open(cx, Err("settings.json: expected value at line 1".into()));
+        let saved = Map::from_iter([("srelens.requestTimeoutSecs".to_string(), json!(42))]);
+
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.settings_read(Ok(saved), cx)));
+
+        // No other test sets or reads it, so this one may look at the
+        // process's own.
+        assert_eq!(srelens_kube::connect::request_timeout_secs(), 42);
+    }
+
+    #[gpui_kit::test]
+    fn pods_are_asked_for_by_the_identity_of_the_cluster_and_shown_under_its_name(
+        cx: &mut TestAppContext,
+    ) {
+        // The name a cluster is listed under can mean another cluster once
+        // the kubeconfig files change; its pinned ID cannot.
+        let mut clusters = two();
+        clusters[1].pinned_id = Some("srelens-context:/k/config#beta".into());
+        let opened = opened_with(cx, Map::new(), Ok(clusters));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_pods(vec![], move |input| {
+                record.lock().unwrap().push(input.clone());
+                Ok(pods(&[]))
+            }))
+        });
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| {
+            window
+                .try_find("page-state")
+                .is_some_and(|state| state.label() == Some("No pods in any namespace of beta."))
+        });
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [json!({ "context": "srelens-context:/k/config#beta", "namespace": "" })]
+        );
     }
 }

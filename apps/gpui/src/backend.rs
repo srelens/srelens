@@ -89,8 +89,9 @@ impl Backend {
     }
 
     /// The pods of `cluster` in `namespace`, or in every namespace when it
-    /// is empty. `cluster` is the name [`Backend::clusters`] listed it under,
-    /// which is what the current app's screens ask by.
+    /// is empty. `cluster` is the pinned ID [`Backend::clusters`] listed it
+    /// with, which names that cluster and no other; the name it is listed
+    /// under also reads, but can come to mean another cluster.
     pub fn pods(
         &self,
         cluster: &str,
