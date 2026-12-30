@@ -18,9 +18,7 @@
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, rgb, App, ClickEvent, ElementId, Hsla, Role, SharedString, Window};
@@ -200,17 +198,18 @@ impl RenderOnce for ReadFailure {
     }
 }
 
-/// A status word on the colour of what it means.
+/// A status word after a dot in the colour of what it means, as the design
+/// draws a status in a list.
 ///
-/// The word says everything; the colour only repeats it, so nothing is lost
-/// to a reader who cannot tell the colours apart or hears the word read.
+/// The word says everything; the dot only repeats it, so nothing is lost to
+/// a reader who cannot tell the colours apart or hears the word read.
 #[derive(IntoElement)]
-pub struct StatusTag {
+pub struct StatusMark {
     word: SharedString,
     tone: Tone,
 }
 
-impl StatusTag {
+impl StatusMark {
     pub fn new(word: impl Into<SharedString>, tone: Tone) -> Self {
         Self {
             word: word.into(),
@@ -218,23 +217,32 @@ impl StatusTag {
         }
     }
 
-    /// The kit's tag colours for a tone.
-    fn variant(tone: Tone) -> TagVariant {
+    /// The theme's colour for a tone.
+    fn dot(tone: Tone, cx: &App) -> Hsla {
+        let theme = cx.theme();
         match tone {
-            Tone::Success => TagVariant::Success,
-            Tone::Warning => TagVariant::Warning,
-            Tone::Danger => TagVariant::Danger,
-            Tone::Neutral => TagVariant::Secondary,
+            Tone::Success => theme.success,
+            Tone::Warning => theme.warning,
+            Tone::Danger => theme.danger,
+            Tone::Neutral => theme.muted_foreground,
         }
     }
 }
 
-impl RenderOnce for StatusTag {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        Tag::new()
-            .with_variant(Self::variant(self.tone))
-            .small()
-            .child(Label::new(self.word))
+impl RenderOnce for StatusMark {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        h_flex()
+            .gap(px(7.))
+            .child(
+                div()
+                    .id("status-dot")
+                    .test_support()
+                    .flex_none()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(Self::dot(self.tone, cx)),
+            )
+            .child(Label::new(self.word).whitespace_nowrap())
     }
 }
 
@@ -287,7 +295,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use gpui_kit::component::tag::TagVariant;
+    use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::TestSupportExt as _;
     use gpui_kit::{
@@ -295,7 +303,7 @@ mod tests {
         WindowHandle,
     };
 
-    use super::{ClusterMark, ErrorNotice, Facts, ReadFailure, StateLine, StatusTag};
+    use super::{ClusterMark, ErrorNotice, Facts, ReadFailure, StateLine, StatusMark};
     use crate::status::Tone;
 
     /// A window that draws whatever a test hands it, and nothing else: no
@@ -439,28 +447,42 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_status_tag_draws_its_word(cx: &mut TestAppContext) {
+    fn a_status_mark_draws_a_dot_and_then_its_word(cx: &mut TestAppContext) {
         let window = alone(cx, || {
-            StatusTag::new("CrashLoopBackOff", Tone::Danger).into_any_element()
+            StatusMark::new("CrashLoopBackOff", Tone::Danger).into_any_element()
         });
         see(cx, window, |window, _| {
             assert_eq!(drawn(window), ["CrashLoopBackOff"]);
+            let dot = window.find("status-dot").bounds();
+            assert_eq!(dot.size, size(px(7.), px(7.)));
+            let word = texts(window)[0].bounds();
+            assert!(dot.right() < word.left(), "{dot:?} {word:?}");
+            // The dot sits in the middle of the word's line.
+            assert!(dot.top() > word.top() && dot.bottom() < word.bottom());
         });
     }
 
-    #[test]
-    fn a_status_tag_takes_the_kits_colours_for_its_tone() {
-        let variants =
-            [Tone::Success, Tone::Warning, Tone::Danger, Tone::Neutral].map(StatusTag::variant);
-        assert_eq!(
-            variants,
-            [
-                TagVariant::Success,
-                TagVariant::Warning,
-                TagVariant::Danger,
-                TagVariant::Secondary
-            ]
-        );
+    #[gpui_kit::test]
+    fn a_status_marks_dot_takes_the_themes_colour_for_its_tone(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let colours = [Tone::Success, Tone::Warning, Tone::Danger, Tone::Neutral]
+                .map(|tone| StatusMark::dot(tone, cx));
+            let theme = cx.theme();
+            assert_eq!(
+                colours,
+                [
+                    theme.success,
+                    theme.warning,
+                    theme.danger,
+                    theme.muted_foreground
+                ]
+            );
+            // Four tones, four colours: none stands in for another.
+            for (ix, colour) in colours.iter().enumerate() {
+                assert!(!colours[..ix].contains(colour), "{colours:?}");
+            }
+        });
     }
 
     #[gpui_kit::test]

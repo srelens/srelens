@@ -23,7 +23,7 @@ use gpui_kit::{div, px, AnyElement, App, Context, Entity, SharedString, Window};
 use srelens_kube::workloads::PodSummary;
 
 use crate::backend::Backend;
-use crate::components::{ReadFailure, StateLine, StatusTag};
+use crate::components::{ReadFailure, StateLine, StatusMark};
 use crate::status::{pod_status, Tone};
 
 /// How far a read of the pods has got. The rows themselves are the table's.
@@ -108,7 +108,7 @@ impl TableDelegate for Rows {
         let row = &self.rows[row_ix];
         let text = row.cells[col_ix].clone();
         if col_ix == STATUS {
-            StatusTag::new(text, row.tone).into_any_element()
+            StatusMark::new(text, row.tone).into_any_element()
         } else {
             div().truncate().child(text).into_any_element()
         }
@@ -212,6 +212,9 @@ impl Render for PodsScreen {
             n => format!("{n} pods"),
         };
         let head = h_flex()
+            // As tall as the refresh button, so nothing moves when it arrives.
+            .h(px(32.))
+            .flex_none()
             .gap_3()
             .child(Label::new("Pods").text_xl().font_semibold())
             .children(listed.then(|| StateLine::new("pods-count", count)))
@@ -392,7 +395,7 @@ mod tests {
                 columns,
                 ["Name", "Namespace", "Status", "Ready", "Restarts", "Age"]
             );
-            // The status is drawn as its word, on a tag.
+            // The status is drawn as its word, after its dot.
             let words = drawn(window);
             for word in ["Running", "CrashLoopBackOff", "ContainerCreating"] {
                 assert!(words.iter().any(|drawn| drawn == word), "{word}: {words:?}");
@@ -405,6 +408,23 @@ mod tests {
             assert!(window.try_find("page-state").is_none());
             assert_eq!(label(window, "refresh").as_deref(), Some("Refresh"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_heading_stays_where_it_is_when_the_pods_arrive(cx: &mut TestAppContext) {
+        let scope = |cx: &mut TestAppContext, opened: &Opened| {
+            see(cx, opened, |window, _| window.find("pods-scope").bounds())
+        };
+        let reading = open(cx);
+        let before = scope(cx, &reading);
+        let listed = showing(
+            cx,
+            Ok(vec![pod("payments", "api-7d9", "Running", "Running")]),
+        );
+        let after = scope(cx, &listed);
+        // The refresh button arrives beside it and is taller than the text.
+        assert_eq!(before.top(), after.top());
+        assert!(before.right() > after.right());
     }
 
     #[gpui_kit::test]
