@@ -166,9 +166,18 @@ fn color(saved: &str, ground: Mode) -> Option<u32> {
 ///
 /// Each part falls back on its own, so one unreadable part does not cost the
 /// cluster the rest of what was saved for it.
+///
+/// `complete` is whether every kubeconfig could be read. A profile saved by
+/// name, from before clusters had ids, is a cluster's own only then: a
+/// kubeconfig that did not open may hold another cluster of that name.
 // ponytail: a saved icon or picture is drawn as its letters. They arrive
 // with the screen that edits a cluster's mark.
-pub fn mark(values: &Map<String, Value>, cluster: &ContextDto, ground: Mode) -> Mark {
+pub fn mark(
+    values: &Map<String, Value>,
+    cluster: &ContextDto,
+    ground: Mode,
+    complete: bool,
+) -> Mark {
     let entry = |key: &str, of: &str| values.get(key)?.get(of).filter(|saved| !saved.is_null());
     let shared_name = values
         .get(SHARED_NAMES_KEY)
@@ -179,7 +188,7 @@ pub fn mark(values: &Map<String, Value>, cluster: &ContextDto, ground: Mode) -> 
                 .any(|name| name.as_str() == Some(&cluster.name))
         });
     let profile = entry(PROFILES_KEY, &cluster.stable_id)
-        .or_else(|| entry(PROFILES_KEY, &cluster.name).filter(|_| !shared_name))
+        .or_else(|| entry(PROFILES_KEY, &cluster.name).filter(|_| complete && !shared_name))
         .filter(|profile| profile.is_object());
     let (saved, name, short) = match profile {
         Some(profile) => (Some(profile), "displayName", "shortName"),
@@ -294,7 +303,7 @@ mod tests {
     #[test]
     fn a_cluster_nobody_customised_gets_its_names_initials_and_colour() {
         assert_eq!(
-            mark(&Map::new(), &cluster("/k/a", "prod-eu-1"), Mode::Dark),
+            mark(&Map::new(), &cluster("/k/a", "prod-eu-1"), Mode::Dark, true),
             Mark {
                 name: "prod-eu-1".into(),
                 short: "PE1".into(),
@@ -310,7 +319,7 @@ mod tests {
             json!({ "/k/a#prod-eu-1": { "name": "Production", "short": "PR", "color": "#E85555", "mark": "text", "withText": true } }),
         )]);
         assert_eq!(
-            mark(&saved, &cluster("/k/a", "prod-eu-1"), Mode::Dark),
+            mark(&saved, &cluster("/k/a", "prod-eu-1"), Mode::Dark, true),
             Mark {
                 name: "Production".into(),
                 short: "PR".into(),
@@ -319,7 +328,7 @@ mod tests {
         );
         // Saved for that cluster, not for another one of the same name.
         assert_eq!(
-            mark(&saved, &cluster("/k/b", "prod-eu-1"), Mode::Dark).name,
+            mark(&saved, &cluster("/k/b", "prod-eu-1"), Mode::Dark, true).name,
             "prod-eu-1"
         );
     }
@@ -334,7 +343,7 @@ mod tests {
             }),
         )]);
         assert_eq!(
-            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark),
+            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark, true),
             Mark {
                 name: "alpha".into(),
                 short: "AL".into(),
@@ -342,7 +351,7 @@ mod tests {
             }
         );
         assert_eq!(
-            mark(&saved, &cluster("/k/a", "beta"), Mode::Dark).short,
+            mark(&saved, &cluster("/k/a", "beta"), Mode::Dark, true).short,
             "BE"
         );
     }
@@ -359,8 +368,8 @@ mod tests {
             json!({ "/k/a#alpha": { "name": "alpha", "short": "AL", "color": "var(--mark-green)", "mark": "text" } }),
         )]);
         let alpha = cluster("/k/a", "alpha");
-        assert_eq!(mark(&saved, &alpha, Mode::Light).color, 0x1f7a52);
-        assert_eq!(mark(&saved, &alpha, Mode::Dark).color, 0x55cd97);
+        assert_eq!(mark(&saved, &alpha, Mode::Light, true).color, 0x1f7a52);
+        assert_eq!(mark(&saved, &alpha, Mode::Dark, true).color, 0x55cd97);
     }
 
     #[test]
@@ -370,7 +379,7 @@ mod tests {
             "/k/a#alpha": { "displayName": "Production", "shortName": "PR", "color": "var(--mark-green)", "logo": "initials" },
         }));
         assert_eq!(
-            mark(&saved, &cluster("/k/a", "alpha"), Mode::Light),
+            mark(&saved, &cluster("/k/a", "alpha"), Mode::Light, true),
             Mark {
                 name: "Production".into(),
                 short: "PR".into(),
@@ -380,7 +389,7 @@ mod tests {
         // A profile that only sets a colour leaves the name and letters alone.
         let colour_only = profiles(json!({ "/k/a#alpha": { "color": "#e85555" } }));
         assert_eq!(
-            mark(&colour_only, &cluster("/k/a", "alpha"), Mode::Dark),
+            mark(&colour_only, &cluster("/k/a", "alpha"), Mode::Dark, true),
             Mark {
                 name: "alpha".into(),
                 short: "AL".into(),
@@ -394,7 +403,7 @@ mod tests {
         let by_name =
             profiles(json!({ "alpha": { "displayName": "Old name", "color": "#e85555" } }));
         assert_eq!(
-            mark(&by_name, &cluster("/k/a", "alpha"), Mode::Dark).name,
+            mark(&by_name, &cluster("/k/a", "alpha"), Mode::Dark, true).name,
             "Old name"
         );
         // The current app lists the names it could not give to one cluster.
@@ -404,8 +413,8 @@ mod tests {
             json!(["alpha"]),
         );
         assert_eq!(
-            mark(&shared, &cluster("/k/a", "alpha"), Mode::Dark),
-            mark(&Map::new(), &cluster("/k/a", "alpha"), Mode::Dark)
+            mark(&shared, &cluster("/k/a", "alpha"), Mode::Dark, true),
+            mark(&Map::new(), &cluster("/k/a", "alpha"), Mode::Dark, true)
         );
         // A profile under the cluster's own id is never in doubt.
         shared.insert(
@@ -413,7 +422,29 @@ mod tests {
             json!({ "alpha": { "displayName": "Old name" }, "/k/a#alpha": { "displayName": "Mine" } }),
         );
         assert_eq!(
-            mark(&shared, &cluster("/k/a", "alpha"), Mode::Dark).name,
+            mark(&shared, &cluster("/k/a", "alpha"), Mode::Dark, true).name,
+            "Mine"
+        );
+    }
+
+    #[test]
+    fn a_profile_saved_by_name_waits_for_a_read_of_every_kubeconfig() {
+        let saved = profiles(json!({
+            "alpha": { "displayName": "Old name" },
+            "/k/a#beta": { "displayName": "Mine" },
+        }));
+        // With a kubeconfig unread, another cluster of that name may be in it.
+        assert_eq!(
+            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark, false).name,
+            "alpha"
+        );
+        assert_eq!(
+            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark, true).name,
+            "Old name"
+        );
+        // A profile under the cluster's own id is its own either way.
+        assert_eq!(
+            mark(&saved, &cluster("/k/a", "beta"), Mode::Dark, false).name,
             "Mine"
         );
     }
@@ -426,7 +457,7 @@ mod tests {
             json!({ "/k/a#alpha": { "name": "Earlier", "short": "EA", "color": "#3d90ce", "mark": "text" } }),
         );
         assert_eq!(
-            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark),
+            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark, true),
             Mark {
                 name: "alpha".into(),
                 short: "AL".into(),
@@ -439,7 +470,7 @@ mod tests {
             json!({ "/k/a#alpha": "red" }),
         );
         assert_eq!(
-            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark).name,
+            mark(&saved, &cluster("/k/a", "alpha"), Mode::Dark, true).name,
             "Earlier"
         );
     }
