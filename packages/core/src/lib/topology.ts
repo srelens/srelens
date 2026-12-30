@@ -157,8 +157,37 @@ export interface PrometheusSource {
   port: number;
 }
 
+/** One moment of a series, in Unix milliseconds. */
+export interface PrometheusPoint {
+  at: number;
+  value: number;
+}
+
+export interface PrometheusSeries {
+  labels: Record<string, string>;
+  points: PrometheusPoint[];
+}
+
 export interface PrometheusCandidate extends PrometheusSource {
   flavour: "prometheus" | "thanos" | "mimir" | "victoria-metrics";
+}
+
+/**
+ * One PromQL query over a stretch of time, via `k8s.prometheusQueryRange`.
+ * `start`, `end` and `step` are whole seconds.
+ */
+export async function prometheusQueryRange(
+  context: string,
+  { namespace, service, port }: PrometheusSource,
+  ask: { query: string; start: number; end: number; step: number },
+  invoke: Invoker = invokeCapability,
+): Promise<{ series?: PrometheusSeries[]; error?: string }> {
+  try {
+    const out = await invoke<{ series: PrometheusSeries[] }>("k8s.prometheusQueryRange", { context, namespace, service, port, ...ask });
+    return { series: out.series };
+  } catch (e) {
+    return { error: String(e) };
+  }
 }
 
 /**

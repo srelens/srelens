@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { prometheusDiscover, topologyGraph } from "./topology";
+import { prometheusDiscover, prometheusQueryRange, topologyGraph } from "./topology";
 
 describe("topologyGraph", () => {
   it("passes the namespaces and returns the graph", async () => {
@@ -90,6 +90,29 @@ describe("topologyGraph", () => {
     const invoke = vi.fn().mockResolvedValue({ nodes: [], edges: [], unread });
     const out = await topologyGraph("c", ["shop"], undefined, false, invoke);
     expect(out.graph?.unread).toEqual(unread);
+  });
+});
+
+describe("prometheusQueryRange", () => {
+  const source = { namespace: "monitoring", service: "prometheus", port: 9090, flavour: "prometheus" as const };
+
+  it("sends the payload the capability reads, and returns its series", async () => {
+    // The same field names as `a_range_is_read_from_the_payload_the_window_sends`
+    // in crates/kube/src/prometheus.rs.
+    const series = [{ labels: {}, points: [{ at: 1_710_000_000_000, value: 0.5 }] }];
+    const invoke = vi.fn().mockResolvedValue({ series });
+    const out = await prometheusQueryRange("dev", source, { query: "up", start: 1_710_000_000, end: 1_710_003_600, step: 30 }, invoke);
+    expect(invoke).toHaveBeenCalledWith("k8s.prometheusQueryRange", {
+      context: "dev", namespace: "monitoring", service: "prometheus", port: 9090,
+      query: "up", start: 1_710_000_000, end: 1_710_003_600, step: 30,
+    });
+    expect(out).toEqual({ series });
+  });
+
+  it("normalises a refusal rather than throwing", async () => {
+    const out = await prometheusQueryRange("dev", source, { query: "up", start: 1, end: 2, step: 1 }, () => Promise.reject(new Error("forbidden")));
+    expect(out.series).toBeUndefined();
+    expect(out.error).toContain("forbidden");
   });
 });
 

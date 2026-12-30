@@ -2124,6 +2124,22 @@ async fn run_suite() {
         )
         .await;
     assert!(!msg.is_empty());
+    let msg = h
+        .err(
+            "k8s.prometheusQueryRange",
+            json!({
+                "context": ctx,
+                "namespace": NS,
+                "service": "no-such-prometheus",
+                "port": 9090,
+                "query": "up",
+                "start": 1_710_000_000,
+                "end": 1_710_003_600,
+                "step": 30
+            }),
+        )
+        .await;
+    assert!(!msg.is_empty());
     // The socket table of a fixture pod, over exec. busybox has `cat`, so the
     // pod reads; what it reports is whatever the pod has open, which the test
     // cannot know — the assertion is that the pod is accounted for, in one
