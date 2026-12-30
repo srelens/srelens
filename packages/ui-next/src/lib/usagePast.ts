@@ -50,7 +50,10 @@ function podNames({ kind, name, indexed }: UsageSubject): string {
       // characters. kube_pod_owner would settle it, where kube-state-metrics runs.
       return name.length + 12 > GENERATED_FROM ? `${cut(name)}[-${HASH}]+` : `${cut(name)}-[${HASH}]{6,10}-[${HASH}]{5}`;
     case "Job":
-      return `${cut(`${name}-`)}${indexed ? "[0-9]+-" : ""}[${HASH}]{5}`;
+      if (!indexed) return `${cut(`${name}-`)}[${HASH}]{5}`;
+      if (name.length + 12 <= GENERATED_FROM) return `${cut(name)}-[0-9]+-[${HASH}]{5}`;
+      // The name is cut to leave room for the number, so by how many digits that has.
+      return `(${Array.from({ length: 10 }, (_, i) => `${cut(name.slice(0, GENERATED_FROM - 3 - i))}-[0-9]{${i + 1}}`).join("|")})-[${HASH}]{5}`;
     default:
       return `${cut(`${name}-`)}[${HASH}]{5}`;
   }

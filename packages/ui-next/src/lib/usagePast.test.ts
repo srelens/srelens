@@ -54,6 +54,11 @@ describe("usageQueries", () => {
     const name = "a".repeat(63);
     expect(pattern("DaemonSet", name).test(`${"a".repeat(58)}x2x4z`)).toBe(true);
     expect(pattern("Deployment", name).test(`${"a".repeat(58)}x2x4z`)).toBe(true);
+    // An indexed Job's name makes room for the number, however many digits it has.
+    const job = pattern("Job", "c".repeat(56), true);
+    expect(job.test(`${"c".repeat(55)}-0-x2x4z`)).toBe(true);
+    expect(job.test(`${"c".repeat(53)}-120-x2x4z`)).toBe(true);
+    expect(job.test(`${"c".repeat(55)}-120-x2x4z`)).toBe(false);
     const fifty = "b".repeat(50);
     expect(pattern("Deployment", fifty).test(`${`${fifty}-7d9f8c6b5d-`.slice(0, 58)}x2x4z`)).toBe(true);
   });
