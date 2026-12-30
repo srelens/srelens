@@ -21,7 +21,7 @@ pub struct ListContextsIn {
     pub paths: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContextDto {
     pub name: String,
     /// Identity that survives a rename: the declaring file plus the context's
@@ -89,7 +89,7 @@ pub struct ContextDto {
     pub auth_kind: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ListContextsOut {
     pub contexts: Vec<ContextDto>,
     /// A partial inventory is usable, but cannot establish legacy ownership.
