@@ -281,9 +281,11 @@ impl Shell {
             (Read::Done(_), None, _) => body.child(heading("Clusters".into())).child(Self::state(
                 "The kubeconfigs on this machine name no clusters.",
             )),
-            (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() => {
-                body.children(self.pods.as_ref().map(|(_, screen)| screen.clone()))
-            }
+            // A screen is the page's region and sets its own text in.
+            (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() => v_flex()
+                .flex_1()
+                .min_h_0()
+                .children(self.pods.as_ref().map(|(_, screen)| screen.clone())),
             (Read::Done(_), Some(_), Some(screen)) => body
                 .child(heading(screen.label.into()))
                 .child(Self::state(format!(
@@ -963,6 +965,29 @@ mod tests {
             *asked.lock().unwrap(),
             [beta, json!({ "context": "alpha", "namespace": "" })]
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_pods_table_reaches_the_edges_of_the_page(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        cx.update(|cx| cx.set_global(backend_listing_pods(vec![], |input| Ok(its_pod(input)))));
+        cx.executor().allow_parking();
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| {
+            let page = window.find("page").bounds();
+            let screen = window.find("pods").bounds();
+            // The one pixel is the page's own outline.
+            let edge = px(1.);
+            assert_eq!(
+                (screen.left(), screen.right(), screen.bottom()),
+                (
+                    page.left() + edge,
+                    page.right() - edge,
+                    page.bottom() - edge
+                )
+            );
+        });
     }
 
     #[gpui_kit::test]

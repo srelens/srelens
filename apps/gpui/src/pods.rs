@@ -17,6 +17,7 @@ use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, SharedString, Window};
@@ -134,7 +135,7 @@ impl TableDelegate for Rows {
         }
         let empty = format!("No pods in any namespace of {}.", self.cluster);
         div()
-            .p_4()
+            .p_5()
             .child(StateLine::new("page-state", empty))
             .into_any_element()
     }
@@ -215,6 +216,8 @@ impl Render for PodsScreen {
             // As tall as the refresh button, so nothing moves when it arrives.
             .h(px(32.))
             .flex_none()
+            .mx_5()
+            .mt_4()
             .gap_3()
             .child(Label::new("Pods").text_xl().font_semibold())
             .children(listed.then(|| StateLine::new("pods-count", count)))
@@ -227,22 +230,38 @@ impl Render for PodsScreen {
                     .on_click(cx.listener(|this, _, _, cx| this.load(cx)))
             }));
         let body: AnyElement = match &self.read {
-            Read::Failed(reason) => ReadFailure::new(
-                format!("The pods of {cluster} could not be listed."),
-                reason.clone(),
-                cx.listener(|this, _, _, cx| this.load(cx)),
-            )
-            .into_any_element(),
+            Read::Failed(reason) => div()
+                .px_5()
+                .child(ReadFailure::new(
+                    format!("The pods of {cluster} could not be listed."),
+                    reason.clone(),
+                    cx.listener(|this, _, _, cx| this.load(cx)),
+                ))
+                .into_any_element(),
             read => v_flex()
                 .flex_1()
                 .min_h_0()
                 .gap_3()
                 .children(matches!(read, Read::Reading).then(|| {
-                    StateLine::new("page-state", format!("Reading the pods of {cluster}"))
+                    div().px_5().child(StateLine::new(
+                        "page-state",
+                        format!("Reading the pods of {cluster}"),
+                    ))
                 }))
-                .child(div().flex_1().min_h_0().child(
-                    DataTable::new(&self.table).accessibility_label(format!("Pods of {cluster}")),
-                ))
+                // The table is the page's region, not a card on it: it runs
+                // to the edges, under one hairline.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            DataTable::new(&self.table)
+                                .bordered(false)
+                                .accessibility_label(format!("Pods of {cluster}")),
+                        ),
+                )
                 .into_any_element(),
         };
         v_flex()
@@ -425,6 +444,25 @@ mod tests {
         // The refresh button arrives beside it and is taller than the text.
         assert_eq!(before.top(), after.top());
         assert!(before.right() > after.right());
+    }
+
+    #[gpui_kit::test]
+    fn the_table_fills_the_screen_and_only_the_heading_is_set_in(cx: &mut TestAppContext) {
+        let listed = showing(
+            cx,
+            Ok(vec![pod("payments", "api-7d9", "Running", "Running")]),
+        );
+        see(cx, &listed, |window, _| {
+            let screen = window.find("pods").bounds();
+            let rows = window.find_all_by_role(Role::Row);
+            for row in [rows.first().unwrap(), rows.last().unwrap()] {
+                let row = row.bounds();
+                assert_eq!((row.left(), row.right()), (screen.left(), screen.right()));
+            }
+            let count = window.find("pods-count").bounds();
+            assert!(count.left() - screen.left() >= px(16.), "{count:?}");
+            assert!(count.top() - screen.top() >= px(12.), "{count:?}");
+        });
     }
 
     #[gpui_kit::test]
