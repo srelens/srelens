@@ -18,6 +18,7 @@
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
@@ -113,10 +114,15 @@ impl RenderOnce for StateLine {
     }
 }
 
+/// About five lines of a reason, with its padding.
+const REASON_MAX_HEIGHT: f32 = 132.;
+
 /// Why something failed, in the words of whatever failed.
 ///
 /// Not the kit's `Alert`: a reason from a backend can be long, so it is
-/// drawn as plain text that wraps inside whatever holds it.
+/// drawn as plain text that wraps inside whatever holds it. A very long one,
+/// such as a list of files, keeps to a few lines and scrolls the rest, so it
+/// never pushes what follows it (a "Try again") off the page.
 #[derive(IntoElement)]
 pub struct ErrorNotice {
     id: ElementId,
@@ -140,12 +146,20 @@ impl RenderOnce for ErrorNotice {
             .test_support()
             .role(Role::Alert)
             .aria_label(self.reason.clone())
-            .p_3()
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(danger)
             .bg(danger.opacity(0.12))
-            .child(Label::new(self.reason))
+            // ponytail: the rest is reached by the wheel only (a screen reader
+            // has it all in the label). Give it a tab stop and arrow keys if
+            // reasons this long turn out to be common.
+            .child(
+                div()
+                    .max_h(px(REASON_MAX_HEIGHT))
+                    .p_3()
+                    .child(Label::new(self.reason))
+                    .overflow_y_scrollbar(),
+            )
     }
 }
 
@@ -299,8 +313,8 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::TestSupportExt as _;
     use gpui_kit::{
-        div, px, size, AnyElement, App, AppContext, Context, Role, TestAppContext, Window,
-        WindowHandle,
+        div, point, px, size, AnyElement, App, AppContext, Context, Role, ScrollDelta,
+        TestAppContext, Window, WindowHandle,
     };
 
     use super::{ClusterMark, ErrorNotice, Facts, ReadFailure, StateLine, StatusMark};
@@ -482,6 +496,42 @@ mod tests {
             for (ix, colour) in colours.iter().enumerate() {
                 assert!(!colours[..ix].contains(colour), "{colours:?}");
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_error_notice_keeps_a_very_long_reason_to_a_few_lines_and_scrolls_the_rest(
+        cx: &mut TestAppContext,
+    ) {
+        let reason = (1..=60)
+            .map(|n| format!("/home/dev/.kube/cluster-{n}.yaml"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let said = reason.clone();
+        let window = alone(cx, move || {
+            ErrorNotice::new("pods-error", said.clone()).into_any_element()
+        });
+        let text_bottom = |window: &Window| texts(window)[0].bounds().bottom();
+        see(cx, window, |window, cx| {
+            let notice = window.find("pods-error");
+            // A screen reader is still told all of it.
+            assert_eq!(notice.label(), Some(reason.as_str()));
+            let bounds = notice.bounds();
+            assert!(bounds.size.height <= px(160.), "{bounds:?}");
+            assert!(text_bottom(window) > bounds.bottom());
+            window.scroll(
+                "pods-error",
+                ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                cx,
+            );
+        });
+        see(cx, window, |window, _| {
+            let bounds = window.find("pods-error").bounds();
+            assert!(
+                text_bottom(window) <= bounds.bottom(),
+                "{:?} {bounds:?}",
+                text_bottom(window)
+            );
         });
     }
 
