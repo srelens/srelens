@@ -13,6 +13,8 @@ export interface UsageSubject {
   name: string;
   /** Which pods are a workload's. */
   selector?: WorkloadSelector;
+  /** A Job that numbers its pods, which puts the number in their names. */
+  indexed?: boolean;
 }
 
 export interface Usage {

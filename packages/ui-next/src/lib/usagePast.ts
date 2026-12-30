@@ -39,7 +39,7 @@ const GENERATED_FROM = 58;
  * The names a workload's pods have, the ones already gone included: those are
  * in no list any more, and Prometheus keeps no owner beside a pod's usage.
  */
-function podNames(kind: string, name: string): string {
+function podNames({ kind, name, indexed }: UsageSubject): string {
   const cut = (text: string) => text.slice(0, GENERATED_FROM).replaceAll(".", "[.]");
   switch (kind) {
     case "StatefulSet":
@@ -50,14 +50,15 @@ function podNames(kind: string, name: string): string {
       // characters. kube_pod_owner would settle it, where kube-state-metrics runs.
       return name.length + 12 > GENERATED_FROM ? `${cut(name)}[-${HASH}]+` : `${cut(name)}-[${HASH}]{6,10}-[${HASH}]{5}`;
     case "Job":
-      return `${cut(`${name}-`)}([0-9]+-)?[${HASH}]{5}`;
+      return `${cut(`${name}-`)}${indexed ? "[0-9]+-" : ""}[${HASH}]{5}`;
     default:
       return `${cut(`${name}-`)}[${HASH}]{5}`;
   }
 }
 
 /** The PromQL for a subject's CPU, in cores, and memory, in bytes. */
-export function usageQueries({ kind, namespace, name }: UsageSubject, { step }: PastRange): { cpu: string; memory: string } {
+export function usageQueries(subject: UsageSubject, { step }: PastRange): { cpu: string; memory: string } {
+  const { kind, namespace, name } = subject;
   // Never shorter than the step, or a long range would show one moment in
   // every step; never shorter than five minutes, or a slow scrape has no rate.
   const rate = (selector: string) => `rate(${selector}[${Math.max(300, step)}s])`;
@@ -83,7 +84,7 @@ export function usageQueries({ kind, namespace, name }: UsageSubject, { step }: 
       ].join(" or "),
     };
   }
-  const pods = kind === "Pod" ? `pod="${name}"` : `pod=~"${podNames(kind, name)}"`;
+  const pods = kind === "Pod" ? `pod="${name}"` : `pod=~"${podNames(subject)}"`;
   // container!="" leaves out the pod's own total, which the containers add up to.
   const containers = `{namespace="${namespace}",${pods},container!="",container!="POD"}`;
   // One of each container first: two scrapers, or a replica pair, would double it.

@@ -78,6 +78,12 @@ describe("history from Prometheus", () => {
     await waitFor(() => expect(stats()[0]).toContain(localized("latest 0.4 cores")));
   });
 
+  it.each([[undefined, "web-["], ["Indexed", "web-[0-9]+-["]])("looks for a Job's pods by the names its completion mode (%s) gives them", async (completionMode, start) => {
+    show({ kind: "Job", apiVersion: "batch/v1", metadata: { name: "web", namespace: "shop" }, spec: { completionMode } });
+    await screen.findByText(/^The last hour, from Prometheus/);
+    expect(core.prometheusQueryRange.mock.calls[0][2].query).toContain(`pod=~"${start}bcdf`);
+  });
+
   it("keeps the charts drawn while another range is read", async () => {
     show(pod());
     await screen.findByText(/^The last hour, from Prometheus/);

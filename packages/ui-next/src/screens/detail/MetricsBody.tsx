@@ -124,6 +124,7 @@ export function MetricsBody({ kind, object, context }: { kind: string; object: K
     namespace: str(metadata.namespace),
     name: str(metadata.name),
     ...(workload ? { selector: selectorOf(object) } : {}),
+    ...(kind === "Job" ? { indexed: asRecord(object.spec).completionMode === "Indexed" } : {}),
   };
   const [choice, setChoice] = useState(PAST_RANGES[0].id);
   const range = PAST_RANGES.find((r) => r.id === choice) ?? null;

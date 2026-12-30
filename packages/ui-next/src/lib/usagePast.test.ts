@@ -9,8 +9,8 @@ import { PAST_RANGES, readPast, usageQueries } from "./usagePast";
 const hour = PAST_RANGES[0];
 const at = (kind: string, name: string) => ({ kind, context: "dev", namespace: kind === "Node" ? "" : "shop", name });
 /** The pod-name pattern a workload's query carries, anchored as PromQL anchors it. */
-const pattern = (kind: string, name: string) => {
-  const { cpu } = usageQueries(at(kind, name), hour);
+const pattern = (kind: string, name: string, indexed?: boolean) => {
+  const { cpu } = usageQueries({ ...at(kind, name), indexed }, hour);
   return new RegExp(`^(?:${JSON.parse(cpu.match(/pod=~("[^"]*")/)![1])})$`);
 };
 const source = (service: string): PrometheusSource => ({ namespace: "monitoring", service, port: 9090 });
@@ -42,7 +42,10 @@ describe("usageQueries", () => {
     expect(pattern("DaemonSet", "web").test("web-x2x4z")).toBe(true);
     expect(pattern("DaemonSet", "web").test("web-0")).toBe(false);
     expect(pattern("Job", "web").test("web-x2x4z")).toBe(true);
-    expect(pattern("Job", "web").test("web-3-x2x4z")).toBe(true);
+    // One of a Job called web-3, unless this Job numbers its own.
+    expect(pattern("Job", "web").test("web-3-x2x4z")).toBe(false);
+    expect(pattern("Job", "web", true).test("web-3-x2x4z")).toBe(true);
+    expect(pattern("Job", "web", true).test("web-x2x4z")).toBe(false);
     // A dot in a name is a dot.
     expect(pattern("StatefulSet", "a.b").test("axb-0")).toBe(false);
   });
