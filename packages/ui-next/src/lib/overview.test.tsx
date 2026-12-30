@@ -10,6 +10,8 @@ import type {
   StatefulSetSummary,
 } from "@srelens/core";
 
+import { nodeUsageKey, recordNodeUsage, usageHistory } from "./usageHistory";
+
 // `vi.hoisted` because `vi.mock` is hoisted above every declaration in this
 // file — the same pattern resourceList.test.tsx uses. Only the six capability
 // wrappers are replaced; `nodeUsage`, `clusterCapacity` and `K8S_KIND` stay
@@ -156,6 +158,20 @@ describe("useOverviewNodes", () => {
     allQuiet();
   });
 
+  it("keeps no reading that another screen's later one has overtaken (#154)", async () => {
+    core.listNodes.mockResolvedValue({ nodes: [aNode("late")] });
+    let answer!: (value: unknown) => void;
+    core.nodeMetrics.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const { result } = renderHook(() => useOverviewNodes("overtaken", undefined));
+    await waitFor(() => expect(core.nodeMetrics).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const metrics = (cpuMillicores: number) => [{ name: "late", cpuMillicores, memoryMiB: 1 }];
+    recordNodeUsage("overtaken", metrics(200));
+    answer({ metrics: metrics(100) });
+    await waitFor(() => expect(result.current.nodes[0]?.usage.cpuPercent).not.toBeNull());
+    expect(usageHistory("overtaken", nodeUsageKey("late")).map((s) => s.cpu)).toEqual([200]);
+  });
+
   it("pairs each node with its usage against its own allocatable", async () => {
     core.listNodes.mockResolvedValue({ nodes: [aNode("a1"), aNode("b2", { allocatableCpuMillicores: 8000 })] });
     core.nodeMetrics.mockResolvedValue({
@@ -172,6 +188,8 @@ describe("useOverviewNodes", () => {
     expect(result.current.nodes[0].usage.cpuPercent).toBe(50);
     expect(result.current.nodes[1].usage.cpuPercent).toBe(25);
     expect(result.current.nodes[1].usage.memoryPercent).toBe(25);
+    // Kept, so a node opened from here has a past to draw (#154).
+    expect(usageHistory("prod", nodeUsageKey("a1")).map((s) => s.cpu)).toEqual([2000]);
     expect(result.current.capacity).toEqual({
       cpu: { usedMillicores: 4000, allocatableMillicores: 12000 },
       memory: { usedMiB: 12000, allocatableMiB: 32000 },

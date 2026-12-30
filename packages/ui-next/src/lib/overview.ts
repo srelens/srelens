@@ -26,6 +26,7 @@ import {
 import { useNow } from "./ageCell";
 import { readCached, useCachedResource } from "./cachedResource";
 import type { EventRow } from "./kinds/events";
+import { recordNodeUsage } from "./usageHistory";
 import { deriveProblems, HIGH_RESTART_COUNT } from "./problems";
 import type { ResourceStatus } from "./useResource";
 
@@ -128,9 +129,14 @@ export function useOverviewNodes(
   const nodes = useCachedResource(key("nodes", context), () =>
     listNodes(context).then((o) => unwrap(o.nodes, o.error, "listNodes")),
   );
-  const metrics = useCachedResource(key("nodeMetrics", context), () =>
-    nodeMetrics(context).then((o) => unwrap(o.metrics, o.error, "nodeMetrics")),
-  );
+  const metrics = useCachedResource(key("nodeMetrics", context), () => {
+    const asked = Date.now();
+    return nodeMetrics(context).then((o) => {
+      // Kept for the graphs in the Nodes list and on a node's own page.
+      recordNodeUsage(context, o.metrics ?? [], Date.now(), asked);
+      return unwrap(o.metrics, o.error, "nodeMetrics");
+    });
+  });
 
   const list = nodes.data;
   const readings = metrics.data;

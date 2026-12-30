@@ -1,5 +1,5 @@
 import { K8S_KIND, WATCHABLE_KINDS, listNamespaces, listNodes, listResource, nodeMetrics, podMetrics, type ResourceKind } from "@srelens/core";
-import { recordUsage, USAGE_POLL_MS } from "../usageHistory";
+import { nodeUsageKey, recordNodeUsage, recordUsage, USAGE_POLL_MS } from "../usageHistory";
 import type { Column } from "@srelens/ui-kit";
 import {
   clusterRoleBindingColumns,
@@ -65,15 +65,18 @@ const isClusterScoped = (kind: string) => (CLUSTER_SCOPED as readonly string[]).
  * Merges `listNodes` with `nodeMetrics` by name. Best-effort on the metrics
  * half: a cluster with no metrics-server (so `nodeMetrics` errors) must still
  * list its nodes, just without CPU/memory readings — only `list.error`
- * propagates.
+ * propagates. Each reading is kept for the row's graph, as a pod's is.
  */
 const loadNodes = async (context: string) => {
+  const asked = Date.now();
   const [list, metrics] = await Promise.all([listNodes(context), nodeMetrics(context)]);
   const byName = new Map((metrics.metrics ?? []).map((m) => [m.name, m]));
+  const past = recordNodeUsage(context, metrics.metrics ?? [], Date.now(), asked);
   const rows: NodeRow[] = (list.nodes ?? []).map((n) => ({
     ...n,
     cpu: byName.get(n.name)?.cpuMillicores,
     memory: byName.get(n.name)?.memoryMiB,
+    usageHistory: past.get(nodeUsageKey(n.name)),
   }));
   return { rows, error: list.error };
 };
@@ -90,6 +93,7 @@ const loadNamespaces = async (context: string) => {
  * reading. Only rows the metrics mention are touched.
  */
 const podEnrich = async (context: string, namespace: string): Promise<Map<RowKey, Partial<PodRow>>> => {
+  const asked = Date.now();
   const out = await podMetrics(context, namespace);
   // Keyed by the pod's WHOLE identity, through the one encoding: on "all
   // namespaces" this list spans every namespace, and two of them each running
@@ -104,7 +108,7 @@ const podEnrich = async (context: string, namespace: string): Promise<Map<RowKey
   // Each reading is also kept, so the row can draw where the figure has been
   // (#864). metrics-server has no past of its own; this window's is the
   // readings it has been handed, per cluster — see `lib/usageHistory`.
-  const past = recordUsage(context, readings);
+  const past = recordUsage(context, readings, Date.now(), asked);
   return new Map(
     readings.map(({ key, cpu, memory }) => [key, { cpu, memory, usageHistory: past.get(key) ?? [] }]),
   );
