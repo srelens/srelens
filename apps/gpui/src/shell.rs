@@ -6,8 +6,8 @@
 //! - **Primary task.** See which clusters this machine knows, choose one, and
 //!   reach any screen of it from the navigation.
 //! - **What it knows.** The kubeconfigs and the settings shared with the
-//!   Tauri app. Nothing here connects to a cluster, and the frame says so
-//!   rather than drawing a health it has not measured.
+//!   Tauri app. The frame itself connects to no cluster, a screen does, so
+//!   it draws no health or connection it has not measured.
 //! - **States.** Reading the kubeconfigs; a read that failed, in the
 //!   backend's words, with a way to try again; kubeconfigs that name no
 //!   cluster, which is an absence and not a failure; clusters.
@@ -28,13 +28,14 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, IconName, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, AnyElement, App, Context, Role, SharedString, Window};
+use gpui_kit::{div, px, AnyElement, App, Context, Entity, Role, SharedString, Window};
 use serde_json::{Map, Value};
 use srelens_kube::contexts::ContextDto;
 
 use crate::backend::Backend;
-use crate::components::{ClusterMark, ErrorNotice, Facts, StateLine};
+use crate::components::{ClusterMark, Facts, ReadFailure, StateLine};
 use crate::nav::{self, Screen};
+use crate::pods::PodsScreen;
 use crate::settings::{self, Mark, Mode};
 
 /// How far a read of the kubeconfigs has got.
@@ -56,6 +57,10 @@ pub struct Shell {
     current: Option<String>,
     /// The screen in the page; none is home.
     screen: Option<&'static Screen>,
+    /// The Pods screen while it is the page, with the name of the cluster it
+    /// reads. Another cluster gets a screen of its own, so an answer that
+    /// arrives late has nowhere to show but the screen that asked.
+    pods: Option<(String, Entity<PodsScreen>)>,
 }
 
 impl Shell {
@@ -72,6 +77,7 @@ impl Shell {
             read: Read::Reading,
             current: None,
             screen: None,
+            pods: None,
         }
     }
 
@@ -125,6 +131,27 @@ impl Shell {
             Read::Done(clusters) => clusters,
             _ => &[],
         }
+    }
+
+    /// Open, keep or close the Pods screen, so that it is the page exactly
+    /// while Pods is chosen for a cluster, and reads that cluster.
+    fn keep_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = match (self.screen, self.current()) {
+            (Some(screen), Some(cluster)) if screen.id == "pods" => Some(cluster.name.clone()),
+            _ => None,
+        };
+        let open = self.pods.as_ref().map(|(cluster, _)| cluster);
+        if open == wanted.as_ref() {
+            return;
+        }
+        self.pods = wanted.map(|cluster| {
+            let screen = cx.new(|cx| {
+                let mut screen = PodsScreen::new(cluster.clone(), window, cx);
+                screen.load(cx);
+                screen
+            });
+            (cluster, screen)
+        });
     }
 
     fn current(&self) -> Option<&ContextDto> {
@@ -243,21 +270,20 @@ impl Shell {
         let heading = |text: SharedString| Label::new(text).text_xl().font_semibold();
         match (&self.read, self.current(), self.screen) {
             (Read::Reading, ..) => body.child(Self::state("Reading the kubeconfigs")),
-            (Read::Failed(reason), ..) => body
-                .child(heading("Clusters".into()))
-                .child(Self::state("The kubeconfigs could not be read."))
-                .child(ErrorNotice::new("load-error", reason.clone()))
-                .child(
-                    h_flex().child(
-                        Button::new("retry")
-                            .outline()
-                            .label("Try again")
-                            .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
-                    ),
-                ),
+            (Read::Failed(reason), ..) => {
+                body.child(heading("Clusters".into()))
+                    .child(ReadFailure::new(
+                        "The kubeconfigs could not be read.",
+                        reason.clone(),
+                        cx.listener(|this, _, _, cx| this.load(cx)),
+                    ))
+            }
             (Read::Done(_), None, _) => body.child(heading("Clusters".into())).child(Self::state(
                 "The kubeconfigs on this machine name no clusters.",
             )),
+            (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() => {
+                body.children(self.pods.as_ref().map(|(_, screen)| screen.clone()))
+            }
             (Read::Done(_), Some(_), Some(screen)) => body
                 .child(heading(screen.label.into()))
                 .child(Self::state(format!(
@@ -280,9 +306,7 @@ impl Shell {
                     .fact("Kubeconfig", cluster.source_file.clone())
                     .fact("Authentication", cluster.auth_kind.clone());
                 body.child(heading(self.mark(cluster, cx).name.into()))
-                    .child(Self::state(
-                        "Read from the kubeconfig. Nothing has connected to this cluster yet.",
-                    ))
+                    .child(Self::state("Read from the kubeconfig."))
                     .child(div().pt_2().child(facts))
             }
         }
@@ -316,10 +340,9 @@ impl Shell {
         let quiet = |text: SharedString| Label::new(text).text_xs().text_color(muted);
         let mut bar = StatusBar::new().h(px(28.));
         if let Some(cluster) = self.current() {
-            bar = bar
-                .left(Label::new(self.mark(cluster, cx).name).text_xs())
-                // True of every cluster: this build reads kubeconfigs only.
-                .left(quiet("Not connected".into()));
+            // The cluster's name and no word about a connection: nothing
+            // holds one open yet, so there is none to report.
+            bar = bar.left(Label::new(self.mark(cluster, cx).name).text_xs());
         }
         if let Some(reason) = &self.settings_problem {
             let text = SharedString::from(format!(
@@ -346,7 +369,10 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Here and not where a cluster or a screen is chosen: a table needs
+        // the window, and this is the one place every such change passes.
+        self.keep_page(window, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().title_bar)
@@ -374,6 +400,8 @@ impl Render for Shell {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
 
     use gpui_kit::base::test_support::texts;
@@ -387,7 +415,7 @@ mod tests {
     use srelens_kube::contexts::ContextDto;
 
     use super::Shell;
-    use crate::fixtures::{backend_over, cluster, TWO_CLUSTERS};
+    use crate::fixtures::{backend_listing_pods, backend_over, cluster, pod, pods, TWO_CLUSTERS};
 
     type Opened = (WindowHandle<Root>, Entity<Shell>);
 
@@ -645,9 +673,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn home_shows_what_the_kubeconfig_says_about_the_cluster_and_that_nothing_connected(
-        cx: &mut TestAppContext,
-    ) {
+    fn home_shows_what_the_kubeconfig_says_about_the_cluster(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, _| {
             let page = drawn(window, "page");
@@ -670,7 +696,7 @@ mod tests {
             assert!(page.contains(&"beta".to_string()), "{page:?}");
             assert_eq!(
                 window.find("page-state").label(),
-                Some("Read from the kubeconfig. Nothing has connected to this cluster yet.")
+                Some("Read from the kubeconfig.")
             );
             assert_eq!(tabs(window), ["Home"]);
         });
@@ -854,15 +880,139 @@ mod tests {
     fn a_screen_that_is_not_built_yet_opens_and_says_so(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, cx| {
-            open_screen(window, "Pods", cx);
-            assert_eq!(screen(window, "Pods").selected(), Some(true));
-            assert_eq!(tabs(window), ["Pods"]);
+            open_screen(window, "Nodes", cx);
+            assert_eq!(screen(window, "Nodes").selected(), Some(true));
+            assert_eq!(tabs(window), ["Nodes"]);
             assert_eq!(
                 window.find("page-state").label(),
-                Some("Pods is not in this build yet.")
+                Some("Nodes is not in this build yet.")
             );
             // The cluster it would show is still named.
             assert_eq!(window.find("cluster-name").label(), Some("beta"));
+        });
+    }
+
+    /// Wait for an answer from the backend's own threads, in real time.
+    fn until(cx: &mut TestAppContext, opened: &Opened, done: impl Fn(&mut Window) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, opened, |window, _| done(window)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the window never got there");
+    }
+
+    /// The pods on the page, each row as a screen reader reads it.
+    fn pod_rows(window: &mut Window) -> Vec<String> {
+        labels(window.within("page").find_all_by_role(Role::Row))
+            .into_iter()
+            .filter(|row| !row.is_empty())
+            .collect()
+    }
+
+    /// What a stand-in cluster answers: one pod, named after the cluster.
+    fn its_pod(asked: &Value) -> Value {
+        let cluster = asked["context"].as_str().unwrap();
+        pods(&[pod(
+            "payments",
+            &format!("api-of-{cluster}"),
+            "Running",
+            "Running",
+        )])
+    }
+
+    #[gpui_kit::test]
+    fn opening_pods_lists_the_pods_of_the_cluster_being_shown(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_pods(vec![], move |input| {
+                record.lock().unwrap().push(input.clone());
+                Ok(its_pod(input))
+            }))
+        });
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                pod_rows(window),
+                ["api-of-beta, payments, Running, 1/1, 0, 3d"]
+            );
+            assert_eq!(tabs(window), ["Pods"]);
+            assert_eq!(screen(window, "Pods").selected(), Some(true));
+        });
+        // By the name the backend lists the cluster under, in every
+        // namespace, and once: drawing the page again reads nothing again.
+        let beta = json!({ "context": "beta", "namespace": "" });
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            std::slice::from_ref(&beta)
+        );
+
+        // Another cluster's pods are another read.
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        until(cx, &opened, |window| {
+            pod_rows(window) == ["api-of-alpha, payments, Running, 1/1, 0, 3d"]
+        });
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [beta, json!({ "context": "alpha", "namespace": "" })]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_that_arrives_after_another_cluster_was_chosen_is_never_shown(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        // `beta` does not answer until the test lets it.
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let answered = Arc::new(AtomicUsize::new(0));
+        let counted = answered.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_pods(vec![], move |input| {
+                if input["context"] == "beta" {
+                    held.lock().unwrap().recv().ok();
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(its_pod(input))
+            }))
+        });
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Pods", cx);
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Reading the pods of beta")
+            );
+            window.click("rail-0", cx);
+        });
+        let alphas = ["api-of-alpha, payments, Running, 1/1, 0, 3d"];
+        until(cx, &opened, |window| pod_rows(window) == alphas);
+
+        // Now `beta` answers, and its answer gets every chance to land.
+        release.send(()).unwrap();
+        for _ in 0..500 {
+            if answered.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(answered.load(Ordering::SeqCst), 2);
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        see(cx, &opened, |window, _| {
+            assert_eq!(pod_rows(window), alphas);
+            assert_eq!(window.find("cluster-name").label(), Some("alpha"));
         });
     }
 
@@ -870,10 +1020,10 @@ mod tests {
     fn home_on_the_rail_returns_from_a_screen(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, cx| {
-            open_screen(window, "Pods", cx);
+            open_screen(window, "Nodes", cx);
             window.click("home", cx);
             assert_eq!(tabs(window), ["Home"]);
-            assert_eq!(screen(window, "Pods").selected(), Some(false));
+            assert_eq!(screen(window, "Nodes").selected(), Some(false));
             assert_eq!(window.find("home").label(), Some("Home"));
         });
     }
@@ -882,27 +1032,29 @@ mod tests {
     fn choosing_another_cluster_keeps_the_screen_that_was_open(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, cx| {
-            open_screen(window, "Pods", cx);
+            open_screen(window, "Nodes", cx);
             window.click("rail-0", cx);
-            assert_eq!(tabs(window), ["Pods"]);
+            assert_eq!(tabs(window), ["Nodes"]);
             assert_eq!(window.find("cluster-name").label(), Some("alpha"));
         });
     }
 
     #[gpui_kit::test]
-    fn the_status_bar_counts_the_clusters_and_claims_no_connection(cx: &mut TestAppContext) {
+    fn the_status_bar_names_the_cluster_and_counts_them_and_claims_nothing_it_has_not_measured(
+        cx: &mut TestAppContext,
+    ) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, _| {
             assert_eq!(
                 drawn(window, "status"),
-                ["beta", "Not connected", "2 clusters in the kubeconfigs"]
+                ["beta", "2 clusters in the kubeconfigs"]
             );
         });
         let one = opened_with(cx, Map::new(), Ok(vec![cluster("/k/config", "alpha")]));
         see(cx, &one, |window, _| {
             assert_eq!(
                 drawn(window, "status"),
-                ["alpha", "Not connected", "1 cluster in the kubeconfigs"]
+                ["alpha", "1 cluster in the kubeconfigs"]
             );
         });
     }

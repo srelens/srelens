@@ -8,6 +8,7 @@ pub mod components;
 mod fixtures;
 pub mod marks;
 pub mod nav;
+pub mod pods;
 pub mod settings;
 pub mod shell;
 pub mod status;

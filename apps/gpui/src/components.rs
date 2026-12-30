@@ -16,12 +16,16 @@
 //! component for it, or has one that cannot do what the design asks.
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, rgb, App, ElementId, Hsla, Role, SharedString, Window};
+use gpui_kit::{div, px, rgb, App, ClickEvent, ElementId, Hsla, Role, SharedString, Window};
 
+use crate::status::Tone;
 use crate::theme::ink_on;
 
 /// A cluster's mark: its letters on its colour, with a ring when it is the
@@ -147,6 +151,93 @@ impl RenderOnce for ErrorNotice {
     }
 }
 
+/// A read that failed: what could not be read, why in the words of whatever
+/// failed, and a way to try again.
+///
+/// A page shows one of these at a time, in place of what it could not read,
+/// so its parts carry the ids every page's tests look for: `page-state`,
+/// `load-error` and `retry`.
+#[derive(IntoElement)]
+pub struct ReadFailure {
+    said: SharedString,
+    reason: SharedString,
+    retry: OnClick,
+}
+
+/// What a press does, as the kit's button takes it.
+type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+impl ReadFailure {
+    /// `said` is the page's own sentence, such as "The pods could not be
+    /// listed."; `reason` is the backend's.
+    pub fn new(
+        said: impl Into<SharedString>,
+        reason: impl Into<SharedString>,
+        retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            said: said.into(),
+            reason: reason.into(),
+            retry: Box::new(retry),
+        }
+    }
+}
+
+impl RenderOnce for ReadFailure {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        v_flex()
+            .gap_3()
+            .child(StateLine::new("page-state", self.said))
+            .child(ErrorNotice::new("load-error", self.reason))
+            .child(
+                h_flex().child(
+                    Button::new("retry")
+                        .outline()
+                        .label("Try again")
+                        .on_click(self.retry),
+                ),
+            )
+    }
+}
+
+/// A status word on the colour of what it means.
+///
+/// The word says everything; the colour only repeats it, so nothing is lost
+/// to a reader who cannot tell the colours apart or hears the word read.
+#[derive(IntoElement)]
+pub struct StatusTag {
+    word: SharedString,
+    tone: Tone,
+}
+
+impl StatusTag {
+    pub fn new(word: impl Into<SharedString>, tone: Tone) -> Self {
+        Self {
+            word: word.into(),
+            tone,
+        }
+    }
+
+    /// The kit's tag colours for a tone.
+    fn variant(tone: Tone) -> TagVariant {
+        match tone {
+            Tone::Success => TagVariant::Success,
+            Tone::Warning => TagVariant::Warning,
+            Tone::Danger => TagVariant::Danger,
+            Tone::Neutral => TagVariant::Secondary,
+        }
+    }
+}
+
+impl RenderOnce for StatusTag {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        Tag::new()
+            .with_variant(Self::variant(self.tone))
+            .small()
+            .child(Label::new(self.word))
+    }
+}
+
 /// Named facts about one thing, each name beside its value.
 ///
 /// A value such as a server address or a path is one long word: it runs on
@@ -193,6 +284,10 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::base::Root;
     use gpui_kit::prelude::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::component::tag::TagVariant;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::TestSupportExt as _;
     use gpui_kit::{
@@ -200,7 +295,8 @@ mod tests {
         WindowHandle,
     };
 
-    use super::{ClusterMark, ErrorNotice, Facts, StateLine};
+    use super::{ClusterMark, ErrorNotice, Facts, ReadFailure, StateLine, StatusTag};
+    use crate::status::Tone;
 
     /// A window that draws whatever a test hands it, and nothing else: no
     /// frame, no settings, no backend.
@@ -305,6 +401,66 @@ mod tests {
                 "{bounds:?}"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_read_failure_says_what_failed_and_why_and_its_button_tries_again(cx: &mut TestAppContext) {
+        let tries = Rc::new(Cell::new(0));
+        let counted = tries.clone();
+        let window = alone(cx, move || {
+            let counted = counted.clone();
+            ReadFailure::new(
+                "The pods could not be listed.",
+                "list pods timed out",
+                move |_, _, _| counted.set(counted.get() + 1),
+            )
+            .into_any_element()
+        });
+        see(cx, window, |window, cx| {
+            assert_eq!(
+                drawn(window),
+                ["The pods could not be listed.", "list pods timed out"]
+            );
+            let said = window.find("page-state");
+            assert_eq!(said.role(), Some(Role::Status));
+            assert_eq!(said.label(), Some("The pods could not be listed."));
+            let reason = window.find("load-error");
+            assert_eq!(reason.role(), Some(Role::Alert));
+            assert_eq!(reason.label(), Some("list pods timed out"));
+            // Read top to bottom: what, why, what to do about it.
+            let retry = window.find("retry");
+            assert_eq!(retry.label(), Some("Try again"));
+            assert!(said.bounds().bottom() <= reason.bounds().top());
+            assert!(reason.bounds().bottom() <= retry.bounds().top());
+
+            window.click("retry", cx);
+        });
+        assert_eq!(tries.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_status_tag_draws_its_word(cx: &mut TestAppContext) {
+        let window = alone(cx, || {
+            StatusTag::new("CrashLoopBackOff", Tone::Danger).into_any_element()
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(drawn(window), ["CrashLoopBackOff"]);
+        });
+    }
+
+    #[test]
+    fn a_status_tag_takes_the_kits_colours_for_its_tone() {
+        let variants =
+            [Tone::Success, Tone::Warning, Tone::Danger, Tone::Neutral].map(StatusTag::variant);
+        assert_eq!(
+            variants,
+            [
+                TagVariant::Success,
+                TagVariant::Warning,
+                TagVariant::Danger,
+                TagVariant::Secondary
+            ]
+        );
     }
 
     #[gpui_kit::test]
