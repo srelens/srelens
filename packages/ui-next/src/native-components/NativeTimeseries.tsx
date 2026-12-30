@@ -1,7 +1,8 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { Badge, Button } from "@srelens/ui-kit";
 import type { NativeTimeseriesData, NativeTimeseriesThreshold } from "@srelens/core/lib/nativeComponents";
 import { NativeRows } from "./NativeRows";
+import "./native-components.css";
 import { breached, breaches, downsample, formatValue, MAX_DRAWN_POINTS, MONTH, stepTicks, timeTicks, unitName, YEAR, yTicks, type Segment } from "./timeseries";
 
 /*
@@ -161,7 +162,11 @@ function breachText(threshold: NativeTimeseriesThreshold, count: number, total: 
 }
 
 /** The drawing. Its text equivalent is the legend, threshold list and values table. */
-function Plot({ data, width, summary }: { data: NativeTimeseriesData; width: number; summary: string }) {
+function Plot({ data, width, summary, pointed, onPoint }: {
+  data: NativeTimeseriesData; width: number; summary: string;
+  /** The sample under the pointer, by index into `times`; null when there is none. */
+  pointed: number | null; onPoint: (index: number | null) => void;
+}) {
   const { range, unit, thresholds = [] } = data;
   const ticks = yTicks(data.series.map(entry => entry.values), thresholds, unit);
   const lo = ticks[0], hi = ticks[ticks.length - 1];
@@ -187,7 +192,19 @@ function Plot({ data, width, summary }: { data: NativeTimeseriesData; width: num
     return x(time) - half < 0 ? "start" : x(time) + half > width ? "end" : "middle";
   };
   const right = left + plotWidth;
-  return <svg className="native-timeseries-plot" width={width} height={HEIGHT} role="img" aria-label={summary}>
+  // The nearest sample in time: a reader aims at a moment, never at a 1.5px line.
+  const point = (event: PointerEvent<SVGSVGElement>) => {
+    const at = event.clientX - event.currentTarget.getBoundingClientRect().left;
+    let nearest: number | null = null;
+    data.times.forEach((time, index) => {
+      if (nearest === null || Math.abs(x(time) - at) < Math.abs(x(data.times[nearest]) - at)) nearest = index;
+    });
+    onPoint(nearest);
+  };
+  return <svg className="native-timeseries-plot" width={width} height={HEIGHT} role="img" aria-label={summary}
+    onPointerMove={point} onPointerLeave={() => onPoint(null)}>
+    {pointed !== null && pointed < data.times.length && <line className="native-timeseries-crosshair"
+      x1={x(data.times[pointed])} x2={x(data.times[pointed])} y1={MARGIN.top} y2={MARGIN.top + plotHeight}/>}
     {ticks.map((tick, index) => <g key={tick}>
       <line x1={left} x2={right} y1={y(tick)} y2={y(tick)} className="native-timeseries-grid"/>
       <text x={left - 6} y={y(tick)} dy="0.32em" textAnchor="end" data-axis="value" className="native-timeseries-tick">{labels[index]}</text>
@@ -252,6 +269,8 @@ function Legend({ data }: { data: NativeTimeseriesData }) {
   </>;
 }
 
+const reading = (value: number | null, unit: NativeTimeseriesData["unit"]) => value === null ? "No sample" : formatValue(value, unit);
+
 function cell(value: number | null, data: NativeTimeseriesData): string {
   if (value === null) return "No sample";
   const crossed = (data.thresholds ?? []).filter(threshold => breached(value, threshold))
@@ -280,6 +299,10 @@ function Values({ data, id }: { data: NativeTimeseriesData; id: string }) {
 export function NativeTimeseries({ data }: { data: NativeTimeseriesData }) {
   const [ref, width] = useWidth(640);
   const [open, setOpen] = useState(false);
+  // By time, not index: new data moves the samples, and an index with them.
+  const [at, setAt] = useState<number | null>(null);
+  const found = at === null ? -1 : data.times.indexOf(at);
+  const pointed = found < 0 ? null : found;
   const id = useId();
   const unit = unitName(data.unit);
   const title = `${data.label}${unit && ` (${unit})`}`;
@@ -290,8 +313,15 @@ export function NativeTimeseries({ data }: { data: NativeTimeseriesData }) {
     + " Exact values are in the values table.";
   const reduced = data.times.length > MAX_DRAWN_POINTS;
   return <div className="native-timeseries">
-    <div className="native-timeseries-title">{title}</div>
-    <div className="native-timeseries-frame" ref={ref}><Plot data={data} width={width} summary={summary}/></div>
+    <div className="native-timeseries-title">
+      <span>{title}</span>
+      {/* The pointer's shortcut to what the values table says in full. */}
+      {pointed !== null && <span className="native-timeseries-readout" aria-hidden="true">
+        {sampleFormat(data.times).format(data.times[pointed])}
+        {data.series.map(entry => <span key={entry.name}>{"  "}{entry.name} <strong>{reading(entry.values[pointed], data.unit)}</strong></span>)}
+      </span>}
+    </div>
+    <div className="native-timeseries-frame" ref={ref}><Plot data={data} width={width} summary={summary} pointed={pointed} onPoint={index => setAt(index === null ? null : data.times[index])}/></div>
     <Legend data={data}/>
     {reduced && <p className="native-timeseries-note">
       Drawn from {data.times.length.toLocaleString()} samples per series, reduced to at most {MAX_DRAWN_POINTS} points each;

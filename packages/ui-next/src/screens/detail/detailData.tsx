@@ -33,6 +33,7 @@ import { gatewayStatusLine, isGatewayApi } from "../../lib/gatewayApi";
 import { GenericBody, identityFacts } from "./GenericBody";
 import { IngressDetailsBody } from "./IngressBody";
 import { JobDetailsBody } from "./JobBody";
+import { MetricsBody } from "./MetricsBody";
 import { NodeDetailsBody, nodeFacts } from "./NodeBody";
 import { PodContainersBody, PodContainersTable, PodDetailsBody, podFacts } from "./PodBody";
 import { AnnotationsSection, LabelsSection } from "./sections";
@@ -164,7 +165,14 @@ const CONTAINERS_BODY: Record<string, PaneBody> = {
 
 /** Same seam, for the Metrics pane a kind's descriptor opts into via
  *  `panes.metrics`. */
-const METRICS_BODY: Record<string, PaneBody> = {};
+const METRICS_BODY: Record<string, PaneBody> = {
+  Pod: MetricsBody,
+  Node: MetricsBody,
+  Deployment: MetricsBody,
+  StatefulSet: MetricsBody,
+  DaemonSet: MetricsBody,
+  Job: MetricsBody,
+};
 
 /**
  * The full tab's INLINE containers table — the same kinds as

@@ -31,6 +31,49 @@ describe("Timeseries", () => {
     expect(screen.getByText("CPU usage (cores)")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
+  it("reads out the samples under the pointer, and nothing once it leaves", () => {
+    const { container } = render(<NativeComponent label="Pod CPU" payload={chart()}/>);
+    const plot = screen.getByRole("img");
+    const readout = () => container.querySelector(".native-timeseries-readout")?.textContent ?? "";
+    expect(readout()).toBe("");
+    // Every tick mark sits on its own instant, which gives the plot's scale without the margins.
+    const label = plot.querySelector("[data-axis='time']")!;
+    const at = Number(label.previousElementSibling!.getAttribute("x1"));
+    expect(label.getAttribute("data-time")).toBe(new Date(start).toISOString());
+    fireEvent.pointerMove(plot, { clientX: at + 3 });
+    expect(readout()).toContain(localized("web 0.2 cores"));
+    expect(readout()).toContain(localized("api 0 cores"));
+    expect(plot.querySelector(".native-timeseries-crosshair")!.getAttribute("x1")).toBe(String(at));
+    // The far right is past the last sample, which is the nearest one there.
+    fireEvent.pointerMove(plot, { clientX: 2000 });
+    expect(readout()).toContain(localized("api 0.6 cores"));
+    fireEvent.pointerLeave(plot);
+    expect(readout()).toBe("");
+    expect(plot.querySelector(".native-timeseries-crosshair")).toBeNull();
+  });
+  it("keeps to the time pointed at when older samples drop out of the data", () => {
+    const { container, rerender } = render(<NativeComponent label="Pod CPU" payload={chart()}/>);
+    const readout = () => container.querySelector(".native-timeseries-readout")?.textContent ?? "";
+    fireEvent.pointerMove(screen.getByRole("img"), { clientX: 2000 });
+    expect(readout()).toContain(localized("api 0.6 cores"));
+    const rolled = (from: number) => chart({
+      times: [2, 3, 4, 5].slice(from).map(n => start + n * minute), range: { start: start + 2 * minute, end: start + 5 * minute },
+      series: [{ name: "api", values: [0.3, 0.6, 0.8, 0.9].slice(from) }],
+    });
+    rerender(<NativeComponent label="Pod CPU" payload={rolled(0)}/>);
+    expect(readout()).toContain(localized("api 0.6 cores"));
+    // The sample itself is gone, so there is nothing to read out.
+    rerender(<NativeComponent label="Pod CPU" payload={rolled(2)}/>);
+    expect(readout()).toBe("");
+  });
+  it("reads out a figure as short as the legend's, and leaves every digit to the values table", () => {
+    const long = 0.08617136269741163;
+    const { container } = render(<NativeComponent label="Pod CPU" payload={chart({ series: [{ name: "web", values: [long, long, long, long] }] })}/>);
+    fireEvent.pointerMove(screen.getByRole("img"), { clientX: 2000 });
+    const readout = container.querySelector(".native-timeseries-readout")!.textContent;
+    expect(readout).toContain(localized("0.08617 cores"));
+    expect(readout).not.toContain("08617136");
+  });
   it("names each series with a pattern as well as a colour", () => {
     const { container } = render(<NativeComponent label="Pod CPU" payload={chart()}/>);
     const legend = screen.getByRole("list", { name: "Series" });

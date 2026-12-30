@@ -1,12 +1,9 @@
-import { useEffect, useState } from "react";
 import {
   ageFromTimestamp,
   asRecord,
-  nodeMetrics,
   parseQuantity,
   podBounds,
   podContainerStatuses,
-  podMetrics,
   podUsage,
   restartTotal,
   str,
@@ -16,73 +13,14 @@ import {
 } from "@srelens/core";
 import { Sparkline, StatusPill, statusTone } from "@srelens/ui-kit";
 import { formatCpu, formatMemory, formatNodeCpu, ownHistory, spanWords, usageTone } from "../../lib/kinds/columns";
-import { rowKey } from "../../lib/kinds/types";
-import { recordNodeUsage, recordUsage, usageHistory, USAGE_POLL_MS, type UsageSample } from "../../lib/usageHistory";
+import type { UsageSample } from "../../lib/usageHistory";
+import { useUsage } from "../../lib/useUsage";
 import type { DetailSubject } from "./detailData";
 import type { DetailFact } from "./facts";
 import type { Tile } from "./ResourceFrame";
 
-/**
- * A pod's or node's last hour of CPU and memory, kept moving while a detail of
- * it is open (#1074, #154).
- *
- * The past is the list's own (`lib/usageHistory`), so a peek opened from
- * the list starts with what the list has already read rather than with one
- * point. From there the detail reads for itself, on the list's cadence: a full
- * tab is often open with no list behind it, and a figure fetched once and
- * labelled "current" stops being current ten seconds later.
- *
- * Best-effort, as the list treats the same call: a cluster with no
- * metrics-server costs the reader two tiles, not the page. A read that fails,
- * or no longer mentions the subject, takes the tiles away until one succeeds, as
- * a failed poll takes a list row's figures away: the last good reading is not
- * "current" once the next one has failed. The past stays in the store, so the
- * graph comes back whole. Keyed by the subject, so a tile never shows the
- * previous subject's usage while the next one's first reading is on its way.
- */
-function useUsage(kind: "Pod" | "Node" | null, context: string, namespace: string, name: string): UsageSample[] {
-  // A node has no namespace, which makes this the key its readings are kept by.
-  const key = rowKey({ name, namespace });
-  const subject = `${context} ${key}`;
-  const [read, setRead] = useState<{ subject: string; samples: UsageSample[] } | null>(null);
-
-  useEffect(() => {
-    if (!kind) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    // One read out at a time: the next is asked for only once this one has
-    // settled. Overlapping reads (a request timeout can be far longer than
-    // the cadence) could settle out of order, and a slow old failure would
-    // then hide the newer reading that beat it back.
-    const settle = (samples: UsageSample[]) => {
-      if (!live) return;
-      setRead({ subject, samples });
-      timer = setTimeout(poll, USAGE_POLL_MS);
-    };
-    const poll = () => {
-      const asked = Date.now();
-      const read = kind === "Node" ? nodeMetrics(context) : podMetrics(context, namespace);
-      read.then((out) => {
-        const mine = live ? out.metrics?.find((m) => m.name === name) : undefined;
-        if (!mine) return settle([]);
-        if (kind === "Node") recordNodeUsage(context, out.metrics ?? [], Date.now(), asked);
-        else recordUsage(context, [{ key, cpu: mine.cpuMillicores, memory: mine.memoryMiB }], Date.now(), asked);
-        settle(usageHistory(context, key));
-      }, () => settle([]));
-    };
-    poll();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [kind, context, namespace, name, key, subject]);
-
-  if (!kind) return [];
-  return read?.subject === subject ? read.samples : usageHistory(context, key);
-}
-
 /** What a figure is measured against: core's for a pod, and a node's own capacity. */
-type Bound = { percent: number; of: PodBound | "allocatable"; bound: number };
+export type Bound = { percent: number; of: PodBound | "allocatable"; bound: number };
 
 /** A node's reading against its allocatable, read off the object; null where it states none. */
 function nodeShare(object: K8sObject, latest: UsageSample): { cpu: Bound | null; memory: Bound | null } {
@@ -95,6 +33,13 @@ function nodeShare(object: K8sObject, latest: UsageSample): { cpu: Bound | null;
     cpu: share(latest.cpu, allocatable.cpu, 1000),
     memory: share(latest.memory, allocatable.memory, 1 / 2 ** 20),
   };
+}
+
+/** One reading of a pod or node against what it has. Null for a workload, whose pods each have their own. */
+export function usageBounds(kind: string, object: K8sObject, latest: UsageSample): { cpu: Bound | null; memory: Bound | null } {
+  if (kind === "Node") return nodeShare(object, latest);
+  if (kind === "Pod") return podUsage(podBounds(object), { cpuMillicores: latest.cpu, memoryMiB: latest.memory });
+  return { cpu: null, memory: null };
 }
 
 /**
@@ -113,10 +58,7 @@ function usageTiles(kind: string, object: K8sObject, samples: UsageSample[]): Ti
   const own = ownHistory({ created: created || undefined, usageHistory: samples });
   const latest = own[own.length - 1];
   if (!latest) return [];
-  const node = kind === "Node";
-  const usage: { cpu: Bound | null; memory: Bound | null } = node
-    ? nodeShare(object, latest)
-    : podUsage(podBounds(object), { cpuMillicores: latest.cpu, memoryMiB: latest.memory });
+  const usage = usageBounds(kind, object, latest);
   const elapsed = latest.at - own[0].at;
   const tile = (
     key: string,
@@ -145,7 +87,7 @@ function usageTiles(kind: string, object: K8sObject, samples: UsageSample[]): Ti
     ),
   });
   return [
-    tile("cpu", "CPU", (node ? formatNodeCpu : formatCpu)(latest.cpu), (s) => s.cpu, usage.cpu, "current"),
+    tile("cpu", "CPU", (kind === "Node" ? formatNodeCpu : formatCpu)(latest.cpu), (s) => s.cpu, usage.cpu, "current"),
     tile("memory", "Memory", formatMemory(latest.memory), (s) => s.memory, usage.memory, "working set"),
   ];
 }
@@ -212,11 +154,16 @@ export function useMetricTiles(
   subject: DetailSubject,
   { context, kind, namespace, name }: { context: string; kind: string; namespace: string | null; name: string },
 ): Tile[] {
-  // Only what metrics-server reports on: a workload's usage would be the sum of
-  // its pods', a different question. Never for a custom kind called Pod or
+  // Only what metrics-server reports on itself: a workload's usage is the sum of
+  // its pods', which its Metrics tab draws. Never for a custom kind called Pod or
   // Node, whose usage would be the built-in one's (#919).
   const reported = !subject.custom && (kind === "Node" || (kind === "Pod" && namespace !== null));
-  const samples = useUsage(reported ? (kind as "Pod" | "Node") : null, context, namespace ?? "", name);
+  const read = useUsage(reported ? { kind, context, namespace: namespace ?? "", name } : null);
+  // A read that fails, or no longer mentions the subject, takes the tiles away
+  // until one succeeds, as a failed poll takes a list row's figures away: the
+  // last good reading is not "current" once the next one has failed. A cluster
+  // with no metrics-server so costs the reader two tiles, not the page.
+  const samples = read.status === "ready" || read.status === "loading" ? read.samples : [];
   const { object, statusLine } = subject;
   return object ? metricTiles(statusLine, object, usageTiles(kind, object, samples)) : [];
 }
