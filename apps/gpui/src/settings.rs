@@ -50,6 +50,24 @@ pub fn theme_mode(values: &Map<String, Value>, system: Mode) -> Mode {
     }
 }
 
+/// Where the current app keeps the kubeconfig files the reader added to the
+/// machine's own.
+pub const KUBECONFIG_FILES_KEY: &str = "srelens.kubeconfigFiles";
+
+/// The kubeconfig files the reader added in the current app, each once, in
+/// the order they were added. The current app lists its clusters with these,
+/// so this app must too, or a cluster added there is missing here.
+pub fn kubeconfig_files(values: &Map<String, Value>) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    let saved = values.get(KUBECONFIG_FILES_KEY).and_then(Value::as_array);
+    for file in saved.into_iter().flatten().filter_map(Value::as_str) {
+        if !file.trim().is_empty() && !files.iter().any(|seen| seen == file) {
+            files.push(file.to_string());
+        }
+    }
+    files
+}
+
 /// Where the current app keeps the order the reader dragged the clusters into.
 pub const CLUSTER_ORDER_KEY: &str = "srelens.contextOrder";
 
@@ -187,7 +205,7 @@ pub fn mark(values: &Map<String, Value>, cluster: &ContextDto, ground: Mode) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{in_saved_order, mark, theme_mode, Mark, Mode};
+    use super::{in_saved_order, kubeconfig_files, mark, theme_mode, Mark, Mode};
     use srelens_kube::contexts::ContextDto;
 
     use crate::fixtures::cluster;
@@ -202,6 +220,25 @@ mod tests {
             cluster("/k/a", "beta"),
             cluster("/k/b", "gamma"),
         ]
+    }
+
+    #[test]
+    fn the_kubeconfig_files_the_reader_added_are_read_each_once_in_order() {
+        let saved = Map::from_iter([(
+            "srelens.kubeconfigFiles".to_string(),
+            json!(["/k/extra.yaml", "  ", 7, "/k/other", "/k/extra.yaml"]),
+        )]);
+        assert_eq!(kubeconfig_files(&saved), ["/k/extra.yaml", "/k/other"]);
+    }
+
+    #[test]
+    fn no_added_kubeconfig_files_and_an_unreadable_list_are_both_none() {
+        assert_eq!(kubeconfig_files(&Map::new()), [] as [&str; 0]);
+        let unreadable = Map::from_iter([(
+            "srelens.kubeconfigFiles".to_string(),
+            json!("/k/extra.yaml"),
+        )]);
+        assert_eq!(kubeconfig_files(&unreadable), [] as [&str; 0]);
     }
 
     #[test]

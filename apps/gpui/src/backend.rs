@@ -12,7 +12,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use srelens_capability::{CapabilityError, Registry};
 use srelens_kube::contexts::{ContextDto, ListContextsOut};
 
@@ -50,11 +50,16 @@ impl Backend {
         self.runtime.block_on(work)
     }
 
-    /// Every cluster the kubeconfigs name, in the order they declare them.
+    /// Every cluster the kubeconfigs name, in the order they declare them:
+    /// the machine's own kubeconfigs, then `added`, the files the reader
+    /// added in the current app.
     pub fn clusters(
         &self,
+        added: Vec<String>,
     ) -> impl Future<Output = Result<Vec<ContextDto>, String>> + Send + 'static {
-        let listed = self.call::<ListContextsOut>("k8s.listContexts");
+        // The current app's own call: its files are named every time, so one
+        // the reader removed there stops being listed here too.
+        let listed = self.call::<ListContextsOut>("k8s.listContexts", json!({ "paths": added }));
         async { listed.await.map(|out| out.contexts) }
     }
 
@@ -62,23 +67,27 @@ impl Backend {
     pub fn settings(
         &self,
     ) -> impl Future<Output = Result<Map<String, Value>, String>> + Send + 'static {
-        let read = self.call::<SettingsDocument>("settings.get");
+        let read = self.call::<SettingsDocument>("settings.get", json!({}));
         async { read.await.map(|document| document.values) }
     }
 
-    /// Call a capability that takes no input and read its answer as `T`.
+    /// Call a capability and read its answer as `T`.
     ///
     /// Every failure arrives as one sentence a screen can show: the
     /// capability's own words, an answer of another shape, or a call that was
     /// cut short. A screen has nothing different to do about the three.
-    fn call<T>(&self, id: &'static str) -> impl Future<Output = Result<T, String>> + Send + 'static
+    fn call<T>(
+        &self,
+        id: &'static str,
+        input: Value,
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static
     where
         T: serde::de::DeserializeOwned + Send + 'static,
     {
         let registry = self.registry.clone();
         let join = self
             .runtime
-            .spawn(async move { registry.invoke(id, Value::Object(Map::new())).await });
+            .spawn(async move { registry.invoke(id, input).await });
         async move {
             let answer = join
                 .await
@@ -104,6 +113,7 @@ mod tests {
     use srelens_kube::client_cache::ClientCache;
 
     use super::Backend;
+    use srelens_kube::contexts::ContextDto;
 
     /// Ask the backend and wait for its answer, as startup does.
     fn read<T, F: Future<Output = T>>(backend: &Backend, ask: impl FnOnce(&Backend) -> F) -> T {
@@ -128,7 +138,7 @@ mod tests {
         let path = dir.path().join("config");
         std::fs::write(&path, TWO_CLUSTERS).unwrap();
 
-        let clusters = read(&over_kubeconfigs(vec![path]), Backend::clusters).unwrap();
+        let clusters = read(&over_kubeconfigs(vec![path]), |b| b.clusters(vec![])).unwrap();
 
         let seen: Vec<_> = clusters
             .iter()
@@ -157,12 +167,51 @@ mod tests {
         );
     }
 
+    /// One cluster, `gamma`, in a kubeconfig of its own.
+    const ONE_MORE: &str = "\
+apiVersion: v1
+kind: Config
+clusters:
+- name: gamma
+  cluster: { server: https://gamma.example.test:6443 }
+contexts:
+- name: gamma
+  context: { cluster: gamma, user: nobody }
+users:
+- name: nobody
+  user: {}
+";
+
+    #[test]
+    fn clusters_lists_the_kubeconfig_files_the_reader_added_after_the_machines_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, added) = (dir.path().join("config"), dir.path().join("added.yaml"));
+        std::fs::write(&own, TWO_CLUSTERS).unwrap();
+        std::fs::write(&added, ONE_MORE).unwrap();
+        let added = added.to_string_lossy().into_owned();
+
+        let backend = over_kubeconfigs(vec![own]);
+        let names = |clusters: Vec<ContextDto>| -> Vec<String> {
+            clusters.into_iter().map(|c| c.name).collect()
+        };
+
+        assert_eq!(
+            names(read(&backend, |b| b.clusters(vec![added.clone()])).unwrap()),
+            ["alpha", "beta", "gamma"]
+        );
+        // A file the reader has since removed in the current app is gone here.
+        assert_eq!(
+            names(read(&backend, |b| b.clusters(vec![])).unwrap()),
+            ["alpha", "beta"]
+        );
+    }
+
     #[test]
     fn clusters_fails_in_the_backends_words_when_no_kubeconfig_can_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("not-there");
 
-        let error = read(&over_kubeconfigs(vec![missing]), Backend::clusters).unwrap_err();
+        let error = read(&over_kubeconfigs(vec![missing]), |b| b.clusters(vec![])).unwrap_err();
 
         // What the capability said, without the wrapper its error type prints
         // in front of it: that prefix is the plumbing's, not news to a reader.

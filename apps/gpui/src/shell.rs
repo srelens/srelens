@@ -79,7 +79,8 @@ impl Shell {
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.read = Read::Reading;
         cx.notify();
-        let clusters = cx.global::<Backend>().clusters();
+        let added = settings::kubeconfig_files(&self.settings);
+        let clusters = cx.global::<Backend>().clusters(added);
         cx.spawn(async move |this, cx| {
             let result = clusters.await;
             // The window may have closed while the kubeconfigs were read.
@@ -740,6 +741,42 @@ mod tests {
             assert_eq!(window.find("retry").label(), Some("Try again"));
             assert!(marks(window).is_empty());
             assert_eq!(screens(window), [] as [&str; 0]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_kubeconfig_file_added_in_the_current_app_puts_its_clusters_on_the_rail(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, added) = (dir.path().join("config"), dir.path().join("added.yaml"));
+        std::fs::write(&own, TWO_CLUSTERS).unwrap();
+        // The same clusters under other names, in a file of the reader's own.
+        std::fs::write(
+            &added,
+            TWO_CLUSTERS
+                .replace("alpha", "gamma")
+                .replace("beta", "delta"),
+        )
+        .unwrap();
+        let saved = Map::from_iter([(
+            "srelens.kubeconfigFiles".to_string(),
+            json!([added.to_string_lossy()]),
+        )]);
+        let opened = open(cx, Ok(saved));
+        cx.update(|cx| cx.set_global(backend_over(vec![own])));
+        cx.executor().allow_parking();
+
+        cx.update(|cx| opened.1.update(cx, |shell, cx| shell.load(cx)));
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, &opened, |window, _| !marks(window).is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta", "gamma", "delta"]);
         });
     }
 
