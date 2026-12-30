@@ -6,7 +6,7 @@ import { Icons } from "../lib/icons";
 import { openSettings } from "../lib/settingsRequest";
 import { hint } from "../lib/shortcuts";
 import { workspaceTabCount } from "../lib/tabs";
-import { openTab, removeWorkspace, switchWorkspace, useTabs } from "../lib/tabsStore";
+import { goBack, goForward, openTab, removeWorkspace, switchWorkspace, useTabHistory, useTabs } from "../lib/tabsStore";
 import { useCanLockWorkspace, useWorkspaceSealed } from "./LockGate";
 import { StarButton } from "./StarButton";
 
@@ -115,6 +115,7 @@ export function Chrome({ controls, clusterName, onToggleTheme, onNewWorkspace, o
    */
   const lockable = useCanLockWorkspace();
   const chord = hint("lock", isApplePlatform());
+  const history = useTabHistory();
   const [removing, setRemoving] = useState<string | null>(null);
   // Found rather than held, so the dialog reads the live workspace: the count
   // in its message would otherwise be whatever it was when the dialog opened.
@@ -191,6 +192,12 @@ export function Chrome({ controls, clusterName, onToggleTheme, onNewWorkspace, o
                 onCreate={onNewWorkspace}
                 onManage={() => openSettings("workspaces")}
               />
+            )}
+            {!sealed && (
+              <span className="inline-flex items-center">
+                <IconButton icon={Icons.back} label="Back" title={`Back  ${hint("back", isApplePlatform())}`} disabled={!history.back} onClick={goBack} />
+                <IconButton icon={Icons.forward} label="Forward" title={`Forward  ${hint("forward", isApplePlatform())}`} disabled={!history.forward} onClick={goForward} />
+              </span>
             )}
           </>
         }

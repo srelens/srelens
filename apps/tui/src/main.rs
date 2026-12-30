@@ -621,7 +621,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         // copy the invalidation reads is taken first. One
                                         // result comes back per document, in order.
                                         let applied_from = docs.clone();
-                                        let results = srelens_kube::manifest::apply_documents(&client, docs, fallback_ns, true).await;
+                                        let results = srelens_kube::manifest::apply_documents(&client, docs, fallback_ns, true, None).await;
                                         let applied_docs: Vec<_> = results.iter().filter(|d| d.applied).collect();
                                         let failed_docs: Vec<_> = results.iter().filter(|d| !d.applied).collect();
 

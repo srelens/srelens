@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   type ActiveForward,
+  type K8sObject,
+  asArray,
+  asRecord,
   browsable,
   describeError,
   forwardAddress,
   getForwards,
+  getObject,
   isForwardEnded,
   kindToForwardTarget,
   listNamespaces,
@@ -13,6 +17,7 @@ import {
   notify,
   openExternal,
   startPortForward,
+  str,
   subscribeForwards,
   toKubectl,
 } from "@srelens/core";
@@ -60,6 +65,25 @@ function portOf(text: string): number | null {
   if (!trimmed) return null;
   const n = Number(trimmed);
   return Number.isInteger(n) && n > 0 && n <= MAX_PORT ? n : null;
+}
+
+/**
+ * The TCP ports a Pod's containers or a Service declare, in their own order,
+ * with a Pod's sidecars (init containers that keep running) last. A Service's are its own and not the `targetPort` behind them, which is what
+ * `kubectl port-forward svc/x` takes. A port that says no protocol is TCP.
+ */
+function declaredPorts(object: K8sObject): { port: number; name: string }[] {
+  const spec = asRecord(object.spec);
+  const declared = spec.containers
+    ? [
+        ...asArray(spec.containers),
+        ...asArray(spec.initContainers).filter((c) => asRecord(c).restartPolicy === "Always"),
+      ].flatMap((c) => asArray(asRecord(c).ports))
+    : asArray(spec.ports);
+  return declared.map(asRecord).flatMap((p) => {
+    const port = portOf(str(p.containerPort ?? p.port));
+    return port !== null && (str(p.protocol) || "TCP") === "TCP" ? [{ port, name: str(p.name) }] : [];
+  });
 }
 
 /**
@@ -260,9 +284,16 @@ export function NewForwardDialog({
       ? ""
       : String(offerLocalPort(getForwards())),
   );
-  const [remoteText, setRemoteText] = useState(
-    arrivedFrom?.remotePort == null ? "" : String(arrivedFrom.remotePort),
+  /** The remote port the reader clicked or typed; `null` while it is still
+   *  srelens' to suggest, from what the target {@link declaredPorts declares}. */
+  const [namedRemote, setNamedRemote] = useState<string | null>(
+    arrivedFrom?.remotePort == null ? null : String(arrivedFrom.remotePort),
   );
+  const [declared, setDeclared] = useState<{ port: number; name: string }[]>([]);
+  /** Why the ports are not known, which is not the same as there being none. */
+  const [unread, setUnread] = useState<string | null>(null);
+  const [portReads, setPortReads] = useState(0);
+  const remoteText = namedRemote ?? String(declared[0]?.port ?? "");
   const [inBrowser, setInBrowser] = useState(false);
   const [busy, setBusy] = useState(false);
   /**
@@ -383,6 +414,26 @@ export function NewForwardDialog({
     () => (namespace ? offered.find((t) => t.value === target) : undefined),
     [offered, target, namespace],
   );
+
+  // A list row knows no ports, so the target is asked. The field stays the
+  // reader's to fill whatever the answer.
+  const chosenKind = chosen?.kind;
+  const chosenName = chosen?.name;
+  useEffect(() => {
+    setDeclared([]);
+    setUnread(null);
+    if (!context || !chosenKind || !chosenName) return;
+    let live = true;
+    void getObject(context, chosenKind, namespace, chosenName).then(({ object, error }) => {
+      if (!live) return;
+      if (object) setDeclared(declaredPorts(object));
+      else setUnread(error ?? "The cluster sent back nothing.");
+    });
+    return () => {
+      live = false;
+    };
+  }, [context, namespace, chosenKind, chosenName, portReads]);
+
   const localPort = portOf(localText);
   const remotePort = portOf(remoteText);
   /**
@@ -590,10 +641,31 @@ export function NewForwardDialog({
               placeholder="9090"
             />
           </Field>
-          <Field label="Remote port">
+          <Field
+            label="Remote port"
+            hint={
+              declared.length > 1
+                ? `Declares ${declared.map((d) => (d.name ? `${d.port} (${d.name})` : d.port)).join(", ")}.`
+                : unread !== null && !namedRemote
+                  ? (
+                      <>
+                        Could not read its ports.
+                        <FailureLine error={unread} />
+                        <Button variant="text" size="xs" onClick={() => {
+                            // Cleared is blank, not chosen: what is read fills it.
+                            setNamedRemote(null);
+                            setPortReads((n) => n + 1);
+                          }}>
+                          Retry
+                        </Button>
+                      </>
+                    )
+                  : undefined
+            }
+          >
             <TextInput
               value={remoteText}
-              onValueChange={setRemoteText}
+              onValueChange={setNamedRemote}
               type="number"
               placeholder="8080"
             />

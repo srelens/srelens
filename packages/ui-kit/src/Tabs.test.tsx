@@ -190,7 +190,7 @@ describe("the tab strip's minimum width", () => {
     // one-character filename should still be a target. Five panes at that
     // minimum need 540px and the peek defaults to 352, so the strip scrolled
     // sideways at every ordinary width. Tabs opts out; the chrome keeps it.
-    expect(components).toContain('.tabstrip[data-variant] .tab { min-width: 0; }');
+    expect(components).toContain('.tabstrip[data-variant] .tab { min-width: 0; flex-shrink: 1; }');
   });
 
   it("leaves the window chrome's document tabs their minimum", () => {

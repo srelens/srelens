@@ -135,18 +135,19 @@ describe("listEvents", () => {
 describe("applyManifest", () => {
   it("passes context+yaml and returns applied", async () => {
     const invoke = vi.fn().mockResolvedValue({ documents: [{ kind: "ConfigMap", name: "cm", applied: true, conflict: null, error: null }], applied: true });
-    const out = await applyManifest("kind-dev", "kind: ConfigMap\n", false, "team-a", invoke);
+    const out = await applyManifest("kind-dev", "kind: ConfigMap\n", false, "team-a", "7", invoke);
     expect(invoke).toHaveBeenCalledWith("k8s.applyManifest", {
       context: "kind-dev",
       yaml: "kind: ConfigMap\n",
       namespace: "team-a",
       force: false,
+      resourceVersion: "7",
     });
     expect(out.applied).toBe(true);
   });
 
   it("normalises errors", async () => {
-    const out = await applyManifest("c", "bad", false, undefined, () => Promise.reject(new Error("invalid")));
+    const out = await applyManifest("c", "bad", false, undefined, undefined, () => Promise.reject(new Error("invalid")));
     expect(out.error).toContain("invalid");
   });
 });
@@ -179,7 +180,7 @@ describe("applyManifest force + multi-doc", () => {
       documents: [{ kind: "ConfigMap", name: "a", applied: true, conflict: null, error: null }],
       applied: true,
     });
-    const out = await applyManifest("ctx", "kind: ConfigMap", true, "prod", invoke);
+    const out = await applyManifest("ctx", "kind: ConfigMap", true, "prod", undefined, invoke);
     expect(invoke).toHaveBeenCalledWith("k8s.applyManifest", { context: "ctx", yaml: "kind: ConfigMap", namespace: "prod", force: true });
     expect(out.applied).toBe(true);
     expect(out.documents?.[0].name).toBe("a");
@@ -187,13 +188,13 @@ describe("applyManifest force + multi-doc", () => {
 
   it("defaults force to false", async () => {
     const invoke = vi.fn().mockResolvedValue({ documents: [], applied: true });
-    await applyManifest("ctx", "kind: ConfigMap", undefined, undefined, invoke);
+    await applyManifest("ctx", "kind: ConfigMap", undefined, undefined, undefined, invoke);
     expect(invoke).toHaveBeenCalledWith("k8s.applyManifest", { context: "ctx", yaml: "kind: ConfigMap", force: false });
   });
 
   it("surfaces call errors", async () => {
     const invoke = vi.fn().mockRejectedValue(new Error("boom"));
-    const out = await applyManifest("ctx", "x", false, undefined, invoke);
+    const out = await applyManifest("ctx", "x", false, undefined, undefined, invoke);
     expect(out.error).toContain("boom");
   });
 });

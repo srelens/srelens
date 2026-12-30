@@ -87,6 +87,7 @@ describe("TabStrip", () => {
         // A colour without a written cluster identity would make colour the
         // only signal, so it deliberately earns no marker.
         { id: "app", title: "Settings", clusterColor: "var(--mark-pink)" },
+        { id: "stage", title: "Jobs", sub: "stage", clusterColor: "var(--mark-orange)" },
       ],
       activeId: "prod",
     });
@@ -100,7 +101,10 @@ describe("TabStrip", () => {
 
   it("clips the marker only after the written cluster identity in a narrow tab", () => {
     setup({
-      tabs: [{ id: "prod", title: "A deliberately long resource title", sub: "production", clusterColor: "var(--mark-teal)" }],
+      tabs: [
+        { id: "prod", title: "A deliberately long resource title", sub: "production", clusterColor: "var(--mark-teal)" },
+        { id: "stage", title: "Jobs", sub: "stage" },
+      ],
       activeId: "prod",
     });
 
@@ -711,8 +715,42 @@ describe("a narrow tab", () => {
     expect(rule(".tab-sub")).toMatch(/white-space:\s*nowrap/);
   });
 
-  it("keeps the 108px floor that makes a full strip overflow and scroll", () => {
+  it("scrolls rather than squeezing a title, and leaves the panel tabs to shrink", () => {
     expect(rule(".tab")).toMatch(/min-width:\s*108px/);
+    // Eleven tabs at the floor cut "Cluster overview" to a few letters.
+    expect(rule(".tab")).toMatch(/flex-shrink:\s*0/);
+    // `Tabs` shares the class and has no room to spare (#331).
+    expect(rule(".tabstrip\\[data-variant\\] .tab")).toMatch(/flex-shrink:\s*1/);
+  });
+
+  it("leaves out the cluster while every tab is on the same one", () => {
+    setup({
+      tabs: [
+        { id: "home", title: "Home" },
+        { id: "pods", title: "Pods", sub: "Production", context: "prod", clusterColor: "var(--mark-teal)" },
+        { id: "jobs", title: "Jobs", sub: "Production", context: "prod", clusterColor: "var(--mark-teal)" },
+      ],
+    });
+    // Still named, for a screen reader and in the tooltip.
+    const pods = screen.getByRole("tab", { name: "Pods · Production, context prod" });
+    expect(pods.querySelector('[data-slot="tab-cluster-identity"]')).toBeNull();
+  });
+
+  it("writes it again once two clusters share the strip, even under one name", () => {
+    setup({
+      tabs: [
+        { id: "pods", title: "Pods", sub: "Production", context: "eu" },
+        { id: "jobs", title: "Jobs", sub: "Production", context: "us" },
+      ],
+    });
+    expect(tab("Pods").querySelector(".tab-sub")?.textContent).toBe("Production");
+  });
+
+  it("leaves Alt with an arrow to the window", () => {
+    setup();
+    tab("Pods").focus();
+    fireEvent.keyDown(tab("Pods"), { key: "ArrowRight", altKey: true });
+    expect(document.activeElement).toBe(tab("Pods"));
   });
 
   it("keeps the colour marker fixed inside the clipping identity unit", () => {

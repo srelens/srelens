@@ -143,12 +143,16 @@ const APPLE_SYMBOLS: Record<string, string> = {
   Esc: "esc",
   Up: "↑",
   Down: "↓",
+  ArrowLeft: "←",
+  ArrowRight: "→",
 };
 const OTHER_NAMES: Record<string, string> = {
   Mod: "Ctrl",
   Esc: "Esc",
   Up: "↑",
   Down: "↓",
+  ArrowLeft: "←",
+  ArrowRight: "→",
 };
 
 /** One chord as the user's platform writes it: `⌘K` on a Mac, `Ctrl+K` elsewhere. */

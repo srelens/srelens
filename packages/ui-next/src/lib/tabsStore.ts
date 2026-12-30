@@ -52,8 +52,73 @@ function cur(): TabsState {
 
 function emit(next: TabsState) {
   if (next === cur()) return;
+  // The tab the session started on, which no change of tab ever arrived at.
+  if (history().at < 0) recordVisit();
   _state = next;
+  recordVisit();
   for (const l of listeners) l();
+}
+
+/**
+ * The tabs that have been on screen, oldest first, and where in that list the
+ * reader is: what Back and Forward walk. Recorded here because every way of
+ * changing the active tab ends in {@link emit}. Ids only, and for this session
+ * only: a tab closed since is not in the strip and is stepped over.
+ *
+ * One list per strip, which is a workspace on one cluster. With one for the
+ * window, a look at another workspace dropped the way forward in this one.
+ */
+const histories = new Map<string, { visited: string[]; at: number }>();
+const VISITED_CAP = 100;
+
+function history() {
+  const w = currentWorkspace();
+  const strip = JSON.stringify([w?.id, w?.activeCluster]);
+  let held = histories.get(strip);
+  if (!held) histories.set(strip, (held = { visited: [], at: -1 }));
+  return held;
+}
+
+function recordVisit() {
+  const h = history();
+  const id = currentWorkspace()?.activeId;
+  // Already there: nothing moved, or Back and Forward moved here themselves.
+  if (id === undefined || id === h.visited[h.at]) return;
+  h.visited = [...h.visited.slice(0, h.at + 1), id].slice(-VISITED_CAP);
+  h.at = h.visited.length - 1;
+}
+
+/** The nearest place in the strip's history to go to in one direction, or -1. */
+function nextVisit(delta: 1 | -1): number {
+  const w = currentWorkspace();
+  const { visited, at } = history();
+  for (let i = at + delta; i >= 0 && i < visited.length; i += delta) {
+    if (visited[i] !== w.activeId && w.tabs.some((t) => t.id === visited[i])) return i;
+  }
+  return -1;
+}
+
+function visit(delta: 1 | -1): void {
+  const at = nextVisit(delta);
+  if (at < 0) return;
+  const h = history();
+  // Moved first, so that activating the tab does not count as a new visit.
+  h.at = at;
+  activateTab(h.visited[at]);
+}
+
+export const goBack = (): void => visit(-1);
+export const goForward = (): void => visit(1);
+
+const canGoBack = () => nextVisit(-1) >= 0;
+const canGoForward = () => nextVisit(1) >= 0;
+
+/** Whether there is anywhere to go, each way. */
+export function useTabHistory(): { back: boolean; forward: boolean } {
+  return {
+    back: useSyncExternalStore(subscribe, canGoBack, canGoBack),
+    forward: useSyncExternalStore(subscribe, canGoForward, canGoForward),
+  };
 }
 
 export function getState(): TabsState {
@@ -630,6 +695,48 @@ export function setTabNamespaceCollections(tabId: string, clusterId: string, nam
     else next.namespaceCollections = withoutCluster(tab.namespaceCollections, clusterId);
     if (next.namespaceCollections === undefined) delete next.namespaceCollections;
     return { ...w, tabs: w.tabs.map((t, i) => (i === at ? next : t)) };
+  });
+}
+
+/** Whether two tabs chose the same namespaces, or collections, on a cluster. */
+function sameScope(a: Tab, b: Tab, clusterId: string): boolean {
+  return (["namespaces", "namespaceCollections"] as const).every((key) => {
+    const x = a[key]?.[clusterId];
+    const y = b[key]?.[clusterId];
+    // Sorted, because the order they were picked in changes nothing on screen.
+    return x === y || (x !== undefined && y !== undefined && sameList([...x].sort(), [...y].sort()));
+  });
+}
+
+/** Whether every open tab already looks at the namespaces this one does. */
+export function namespacesShared(tabId: string, clusterId: string): boolean {
+  const { tabs } = currentWorkspace();
+  const source = tabs.find((t) => t.id === tabId);
+  return !source || tabs.every((t) => sameScope(source, t, clusterId));
+}
+
+/**
+ * Give every open tab this one's namespaces on a cluster, or its collections
+ * where it is scoped to those: whichever it has, and neither where it has made
+ * no choice. Only because the reader asked: a tab keeps its own selection
+ * otherwise, and does again from here on.
+ */
+export function shareTabNamespaces(tabId: string, clusterId: string): void {
+  if (namespacesShared(tabId, clusterId)) return;
+  patchCurrent((w) => {
+    const source = w.tabs.find((t) => t.id === tabId)!;
+    const tabs = w.tabs.map((tab) => {
+      if (sameScope(source, tab, clusterId)) return tab;
+      const next: Tab = { ...tab };
+      for (const key of ["namespaces", "namespaceCollections"] as const) {
+        const chosen = source[key]?.[clusterId];
+        const record = chosen ? { ...tab[key], [clusterId]: [...chosen] } : withoutCluster(tab[key], clusterId);
+        if (record === undefined) delete next[key];
+        else next[key] = record;
+      }
+      return next;
+    });
+    return { ...w, tabs };
   });
 }
 

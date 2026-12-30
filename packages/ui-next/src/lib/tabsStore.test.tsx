@@ -41,6 +41,87 @@ describe("useTabs", () => {
   });
 });
 
+describe("going back and forward", () => {
+  const go = (...routes: string[]) => routes.forEach((r) => store.openTab(r));
+
+  it("returns to the tabs in the order they were on screen, and forward again", () => {
+    go("/k/pods", "/k/nodes", "/k/pods");
+    store.goBack();
+    expect(active().route).toBe("/k/nodes");
+    store.goBack();
+    expect(active().route).toBe("/k/pods");
+    store.goBack();
+    expect(active().route).toBe("/");
+    store.goForward();
+    expect(active().route).toBe("/k/pods");
+  });
+
+  it("does nothing at either end, and says so to the buttons", () => {
+    const { result } = renderHook(() => store.useTabHistory());
+    expect(result.current).toEqual({ back: false, forward: false });
+    store.goBack();
+    act(() => go("/k/pods"));
+    expect(result.current).toEqual({ back: true, forward: false });
+    act(() => store.goBack());
+    expect(active().route).toBe("/");
+    expect(result.current).toEqual({ back: false, forward: true });
+  });
+
+  it("skips a tab that has been closed", () => {
+    go("/k/pods", "/k/nodes", "/k/jobs");
+    store.closeTab(store.currentWorkspace().tabs.find((t) => t.route === "/k/nodes")!.id);
+    store.goBack();
+    expect(active().route).toBe("/k/pods");
+  });
+
+  it("goes back past the tab that a close landed on", () => {
+    go("/k/pods", "/k/nodes");
+    // Closing the last tab lands on its left neighbour, Pods.
+    store.closeTab(active().id);
+    expect(active().route).toBe("/k/pods");
+    store.goBack();
+    expect(active().route).toBe("/");
+  });
+
+  it("drops the way forward once another tab is opened", () => {
+    const { result } = renderHook(() => store.useTabHistory());
+    act(() => go("/k/pods", "/k/nodes"));
+    act(() => store.goBack());
+    act(() => go("/k/jobs"));
+    expect(result.current.forward).toBe(false);
+    store.goBack();
+    expect(active().route).toBe("/k/pods");
+  });
+
+  it("keeps the way forward while the reader looks at another workspace or cluster", () => {
+    seed({ workspaces: [{ ...defaultState([]).workspaces[0], clusters: ["a", "b"], activeCluster: "a" }] });
+    const { result } = renderHook(() => store.useTabHistory());
+    act(() => {
+      go("/k/pods", "/k/nodes");
+      store.goBack();
+    });
+    const here = store.currentWorkspace().id;
+    act(() => store.createWorkspace("Other", []));
+    act(() => store.openTab("/k/jobs"));
+    act(() => store.switchWorkspace(here));
+    expect(result.current).toEqual({ back: true, forward: true });
+
+    act(() => store.setActiveCluster("b"));
+    act(() => store.openTab("/k/jobs"));
+    act(() => store.setActiveCluster("a"));
+    expect(active().route).toBe("/k/pods");
+    act(() => store.goForward());
+    expect(active().route).toBe("/k/nodes");
+  });
+
+  it("stays in the workspace on screen", () => {
+    go("/k/pods");
+    store.createWorkspace("Other", []);
+    const { result } = renderHook(() => store.useTabHistory());
+    expect(result.current.back).toBe(false);
+  });
+});
+
 describe("openTab", () => {
   it("activates a route that is already open instead of opening it twice", () => {
     store.openTab("/k/pods");
