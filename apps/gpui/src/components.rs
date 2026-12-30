@@ -19,10 +19,14 @@ use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::sidebar::{SidebarItem as _, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, rgb, App, ClickEvent, ElementId, Hsla, Role, SharedString, Window};
+use gpui_kit::{
+    div, px, rgb, App, ClickEvent, ElementId, FontWeight, Hsla, Role, SharedString,
+    StyleRefinement, Window,
+};
 
 use crate::status::Tone;
 use crate::theme::ink_on;
@@ -112,6 +116,158 @@ impl RenderOnce for StateLine {
             .aria_label(self.text.clone())
             .child(Label::new(self.text).text_color(cx.theme().muted_foreground))
     }
+}
+
+/// The thing the navigation is about, by name, with a line of detail under
+/// it: a cluster and its server.
+///
+/// Drawn in the shape of the design's cluster picker. It is not a control
+/// yet, so it has no chevron and no state dot to promise one.
+#[derive(IntoElement)]
+pub struct NavTitle {
+    id: ElementId,
+    name: SharedString,
+    detail: SharedString,
+}
+
+impl NavTitle {
+    pub fn new(
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl RenderOnce for NavTitle {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        v_flex()
+            .id(self.id)
+            .test_support()
+            .role(Role::Heading)
+            .aria_label(self.name.clone())
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id("nav-title-name")
+                    .test_support()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(self.name).font_semibold().truncate()),
+                    ),
+            )
+            .child(
+                div().px_0p5().child(
+                    Label::new(self.detail)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate(),
+                ),
+            )
+    }
+}
+
+/// The height of a row of the navigation. The design's stylesheet says 26px
+/// and its artboards squeeze that to about 22 to fit the window: at 24 the
+/// design's opening state fits a 900px window with room for the filter field.
+const NAV_ROW: f32 = 24.;
+
+/// The rows of a navigation: the kit's menu with its keyboard (one tab stop,
+/// arrow keys among the rows, Enter to press one), a hairline between rows,
+/// and nothing of the kit's sidebar around it.
+#[derive(IntoElement)]
+pub struct NavList {
+    id: ElementId,
+    rows: Vec<SidebarMenuItem>,
+}
+
+impl NavList {
+    pub fn new(id: impl Into<ElementId>, rows: impl IntoIterator<Item = SidebarMenuItem>) -> Self {
+        Self {
+            id: id.into(),
+            rows: rows.into_iter().collect(),
+        }
+    }
+}
+
+impl RenderOnce for NavList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        SidebarMenu::new()
+            .gap_px()
+            .children(self.rows)
+            .render(self.id, window, cx)
+    }
+}
+
+/// The kit's menu item at the design's size. The kit fixes a row at 28px
+/// with 8px of padding all round, which a cap on the height brings down.
+fn nav_item(label: SharedString) -> SidebarMenuItem {
+    SidebarMenuItem::new(label)
+        .max_h(px(NAV_ROW))
+        .py_0()
+        // In pixels, as the design gives them: the kit's named sizes follow
+        // the window's base size, which is not the design's.
+        .px(px(8.))
+        .gap_x(px(8.))
+        .text_size(px(13.))
+}
+
+/// A screen's row in the navigation: the kit's menu item, at the design's
+/// height and set in under its group's heading.
+pub fn nav_row(label: impl Into<SharedString>) -> SidebarMenuItem {
+    nav_item(label.into()).pl(px(32.))
+}
+
+/// A group's heading in the navigation: its icon and name, and, while the
+/// group is closed, how many kinds it holds.
+///
+/// The kit's menu item, not its submenu: a submenu's rows cannot be brought
+/// to the design's spacing. So whether the group is open is in the name a
+/// screen reader is given, and the caller shows or leaves out the rows.
+pub fn nav_heading(
+    label: impl Into<SharedString>,
+    icon: impl Into<Icon>,
+    open: bool,
+    holds: usize,
+) -> SidebarMenuItem {
+    let label = label.into();
+    let said = if open {
+        format!("{label}, open")
+    } else {
+        format!("{label}, {holds} kinds, closed")
+    };
+    let icon: Icon = icon.into();
+    let heading = nav_item(label)
+        .icon(icon.size(px(16.)))
+        .label_style(
+            StyleRefinement::default()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.)),
+        )
+        .accessibility_label(said)
+        .mt_1p5();
+    if open {
+        return heading;
+    }
+    heading.suffix(move |_, cx| {
+        Label::new(format!("{holds} kinds"))
+            .text_size(px(11.))
+            .text_color(cx.theme().muted_foreground)
+    })
 }
 
 /// About five lines of a reason, with its padding.
@@ -317,8 +473,12 @@ mod tests {
         TestAppContext, Window, WindowHandle,
     };
 
-    use super::{ClusterMark, ErrorNotice, Facts, ReadFailure, StateLine, StatusMark};
+    use super::{
+        nav_heading, nav_row, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
+        StateLine, StatusMark,
+    };
     use crate::status::Tone;
+    use gpui_kit::assets::IconName;
 
     /// A window that draws whatever a test hands it, and nothing else: no
     /// frame, no settings, no backend.
@@ -398,6 +558,81 @@ mod tests {
             assert_eq!(line.role(), Some(Role::Status));
             assert_eq!(line.label(), Some("No pods in this namespace."));
             assert_eq!(drawn(window), ["No pods in this namespace."]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_nav_title_is_a_heading_with_the_name_boxed_over_its_detail(cx: &mut TestAppContext) {
+        let window = alone(cx, || {
+            NavTitle::new(
+                "cluster-name",
+                "a-cluster-with-a-name-far-longer-than-the-navigation-is-wide",
+                "https://prod-eu-1.example.test:6443",
+            )
+            .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let title = window.find("cluster-name");
+            assert_eq!(title.role(), Some(Role::Heading));
+            assert_eq!(
+                title.label(),
+                Some("a-cluster-with-a-name-far-longer-than-the-navigation-is-wide")
+            );
+            assert_eq!(
+                drawn(window),
+                [
+                    "a-cluster-with-a-name-far-longer-than-the-navigation-is-wide",
+                    "https://prod-eu-1.example.test:6443"
+                ]
+            );
+            // The name's box is the design's 30px, and a long name is cut
+            // off inside it, never wrapped or pushed past what holds it.
+            let boxed = window.find("nav-title-name").bounds();
+            assert_eq!(boxed.size.height, px(30.));
+            assert!(
+                title.bounds().size.width <= px(300.),
+                "{:?}",
+                title.bounds()
+            );
+            let [name, detail] = [0, 1].map(|ix| texts(window)[ix].bounds());
+            assert!(boxed.bottom() <= detail.top(), "{boxed:?} {detail:?}");
+            assert!(name.size.height < px(24.), "{name:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_nav_heading_says_whether_its_group_is_open_and_counts_what_a_closed_one_holds(
+        cx: &mut TestAppContext,
+    ) {
+        let window = alone(cx, || {
+            div()
+                .w(px(228.))
+                .child(NavList::new(
+                    "kinds",
+                    [
+                        nav_heading("Config", IconName::File, true, 2),
+                        nav_row("Secrets"),
+                        nav_heading("Network", IconName::Network, false, 4),
+                    ],
+                ))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let found = |label: &str| window.within("holder").find_by_label(label);
+            let [open, row, closed] =
+                ["Config, open", "Secrets", "Network, 4 kinds, closed"].map(found);
+            assert!([&open, &row, &closed]
+                .iter()
+                .all(|item| item.role() == Some(Role::TreeItem)));
+            // Only the closed group's count is drawn.
+            assert_eq!(drawn(window), ["4 kinds"]);
+            // Every row is the design's height, a hairline apart, and a
+            // heading stands clear of what is above it.
+            for item in [&open, &row, &closed] {
+                assert_eq!(item.bounds().size.height, px(24.));
+            }
+            assert_eq!(row.bounds().top() - open.bounds().bottom(), px(1.));
+            assert_eq!(closed.bounds().top() - row.bounds().bottom(), px(7.));
         });
     }
 

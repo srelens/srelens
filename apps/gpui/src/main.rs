@@ -42,7 +42,9 @@ fn main() {
     }
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // Every Lucide icon, not the kit's default hundred: the navigation's
+        // group icons are among the rest.
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             let system = match cx.window_appearance() {
