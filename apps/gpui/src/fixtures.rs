@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use serde_json::json;
-use srelens_capability::Registry;
+use serde_json::{json, Value};
+use srelens_capability::{Capability, CapabilityError, Registry};
 use srelens_kube::client_cache::ClientCache;
 use srelens_kube::contexts::ContextDto;
 
@@ -44,11 +44,39 @@ users:
 /// A backend over these kubeconfig files and nothing else on the machine:
 /// no managed folder, so a test never lists the developer's own clusters.
 pub fn backend_over(kubeconfigs: Vec<PathBuf>) -> Backend {
+    Backend::new(registry_over(kubeconfigs)).unwrap()
+}
+
+/// [`backend_over`], with settings read from `settings` each time they are
+/// asked for. The host's own registry would do, but it also lists the
+/// kubeconfigs in the developer's managed folder, so this stands in for its
+/// `settings.get`: the file's values, or why it could not be read.
+pub fn backend_with_settings(kubeconfigs: Vec<PathBuf>, settings: PathBuf) -> Backend {
+    let mut registry = registry_over(kubeconfigs);
+    registry.register(Capability::read_only(
+        "settings.get",
+        "The settings file of a test.",
+        move |_| {
+            let settings = settings.clone();
+            async move {
+                let unread =
+                    |why: String| CapabilityError::Handler(format!("settings.json: {why}"));
+                let text = std::fs::read_to_string(settings).map_err(|e| unread(e.to_string()))?;
+                let values: Value =
+                    serde_json::from_str(&text).map_err(|e| unread(e.to_string()))?;
+                Ok(json!({ "values": values }))
+            }
+        },
+    ));
+    Backend::new(registry).unwrap()
+}
+
+fn registry_over(kubeconfigs: Vec<PathBuf>) -> Registry {
     let mut registry = Registry::new();
     registry.register(srelens_kube::contexts::list_contexts_capability(
         ClientCache::new_many(kubeconfigs.clone()),
         kubeconfigs,
         None,
     ));
-    Backend::new(registry).unwrap()
+    registry
 }

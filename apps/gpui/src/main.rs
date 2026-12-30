@@ -3,11 +3,10 @@
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    px, size, App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowAppearance,
-    WindowBounds, WindowOptions,
+    px, size, App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds,
+    WindowOptions,
 };
 use srelens_gpui::backend::Backend;
-use srelens_gpui::settings::{theme_mode, Mode};
 use srelens_gpui::shell::Shell;
 use srelens_gpui::theme;
 use srelens_kube::client_cache::ClientCache;
@@ -29,14 +28,7 @@ fn main() {
         .with_assets(srelens_gpui::nav::icons())
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            let system = match cx.window_appearance() {
-                WindowAppearance::Light | WindowAppearance::VibrantLight => Mode::Light,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => Mode::Dark,
-            };
-            theme::apply(
-                theme_mode(settings.as_ref().unwrap_or(&Default::default()), system),
-                cx,
-            );
+            theme::follow(settings.as_ref().unwrap_or(&Default::default()), cx);
             cx.set_global(backend);
 
             let options = WindowOptions {
