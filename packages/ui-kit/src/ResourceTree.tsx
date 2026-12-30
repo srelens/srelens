@@ -227,6 +227,8 @@ export function ResourceTree({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLUListElement>) {
+    // Alt with an arrow is the window going back or forward.
+    if (event.altKey) return;
     // From the focused row, not from `stop`: a controlled parent may not have
     // committed a fold yet, and computing from stale state sends the next arrow
     // key off from a row the user has already left — the lesson `Tabs` records.

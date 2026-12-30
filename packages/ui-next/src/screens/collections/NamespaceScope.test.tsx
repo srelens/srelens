@@ -97,6 +97,66 @@ beforeEach(() => {
   });
 });
 
+describe("using one tab's namespaces in every tab", () => {
+  const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "Use in all tabs" });
+  const byId = (id: string) => getState().workspaces[0].tabs.find((t) => t.id === id)!;
+  /** Two more tabs beside tab-a: one narrowed by hand, one to a collection. */
+  function openOthers() {
+    const state = getState();
+    const w = state.workspaces[0];
+    const tabs = [
+      ...w.tabs,
+      { ...makeTab("/k/jobs", { clusterName: CONTEXT.name }), id: "tab-b", namespaces: { "id-shop": ["dev"], "id-other": ["kept"] } },
+      { ...makeTab("/k/nodes", { clusterName: CONTEXT.name }), id: "tab-c", namespaceCollections: { "id-shop": ["prod"] } },
+    ];
+    setState({ ...state, workspaces: [{ ...w, tabs }] });
+  }
+
+  it("copies the namespaces picked here, on this cluster only", async () => {
+    openOthers();
+    paint();
+    await userEvent.click(picker());
+    await userEvent.click(screen.getByRole("option", { name: "prod-eu" }));
+    // Nothing is copied until it is asked for.
+    expect(byId("tab-b").namespaces?.["id-shop"]).toEqual(["dev"]);
+    await userEvent.click(button());
+    expect(byId("tab-b").namespaces).toEqual({ "id-shop": ["prod-eu"], "id-other": ["kept"] });
+    expect(byId("tab-c").namespaces).toEqual({ "id-shop": ["prod-eu"] });
+    expect(byId("tab-c").namespaceCollections).toBeUndefined();
+    expect(button().disabled).toBe(true);
+    expect(button().title).toBe("Every open tab already uses this");
+  });
+
+  it("copies a collection as the collection, not as what it matches today", async () => {
+    saveCollection({ name: "prod", type: "namespace", patterns: ["prod-*"] });
+    openOthers();
+    paint();
+    await choose("prod");
+    await userEvent.click(button());
+    expect(byId("tab-b").namespaceCollections).toEqual({ "id-shop": ["prod"] });
+    expect(byId("tab-b").namespaces).toEqual({ "id-other": ["kept"] });
+  });
+
+  it("counts the same namespaces picked in another order as the same", async () => {
+    const state = getState();
+    const w = state.workspaces[0];
+    const picked = (id: string, namespaces: string[]) => ({ ...makeTab(`/k/${id}`, { clusterName: CONTEXT.name }), id, namespaces: { "id-shop": namespaces } });
+    setState({
+      ...state,
+      workspaces: [{ ...w, tabs: [{ ...w.tabs[0], namespaces: { "id-shop": ["prod-eu", "dev"] } }, picked("tab-b", ["dev", "prod-eu"])] }],
+    });
+    paint();
+    await userEvent.click(picker());
+    expect(button().disabled).toBe(true);
+  });
+
+  it("has nothing to offer with one tab open", async () => {
+    paint();
+    await userEvent.click(picker());
+    expect(button().disabled).toBe(true);
+  });
+});
+
 describe("NamespaceScopePicker", () => {
   it("opens on the namespaces, beside a Collections tab that says how to make one while there are none", async () => {
     paint();

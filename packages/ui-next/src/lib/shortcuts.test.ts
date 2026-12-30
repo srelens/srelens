@@ -29,6 +29,21 @@ describe("matchWindowKey", () => {
     });
   });
 
+  it("goes back and forward on Alt+Left and Alt+Right, as a browser does", () => {
+    for (const apple of [true, false]) {
+      expect(matchWindowKey(ev("ArrowLeft", { altKey: true }), apple)).toEqual({ type: "back" });
+      expect(matchWindowKey(ev("ArrowRight", { altKey: true }), apple)).toEqual({ type: "forward" });
+      expect(matchWindowKey(ev("ArrowLeft"), apple)).toBeNull();
+      expect(matchWindowKey(ev("ArrowLeft", { altKey: true, ctrlKey: true }), apple)).toBeNull();
+      expect(matchWindowKey(ev("ArrowLeft", { altKey: true, metaKey: true }), apple)).toBeNull();
+    }
+    // Option+Left moves the caret a word on a Mac.
+    const input = document.createElement("input");
+    expect(matchWindowKey({ ...ev("ArrowLeft", { altKey: true }), target: input }, true)).toBeNull();
+    expect(hint("back", false)).toBe("Alt+←");
+    expect(hint("forward", true)).toBe("⌥→");
+  });
+
   it("locks from a typing target too", () => {
     // Every other chord here stands down inside an input. This one must not:
     // a reader who reaches for the lock while the caret is in a filter box or

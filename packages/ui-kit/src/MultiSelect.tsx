@@ -191,7 +191,7 @@ export function MultiSelect({
             Reset
           </Button>
           {footerExtra !== undefined && (
-            <div className="flex w-full basis-full items-center gap-1.5">{footerExtra}</div>
+            <div className="flex w-full basis-full flex-wrap items-center gap-1.5">{footerExtra}</div>
           )}
         </>
       }

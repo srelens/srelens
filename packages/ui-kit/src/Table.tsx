@@ -522,6 +522,8 @@ export function Table<T>({
     event: React.KeyboardEvent<HTMLDivElement>,
     column: Column<T>,
   ) => {
+    // Alt with an arrow is the window going back or forward.
+    if (event.altKey) return;
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
     const measured = measureColumns(event.currentTarget.closest("table"));

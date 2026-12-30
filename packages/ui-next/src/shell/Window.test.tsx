@@ -815,6 +815,8 @@ describe("Window marks", () => {
     act(() => {
       setMark(first.stableId, { ...defaultMark(first.name), color: "var(--mark-teal)" });
       setMark(second.stableId, { ...defaultMark(second.name), color: "var(--mark-orange)" });
+      // The strip writes the cluster only where its tabs are on more than one.
+      store.openTab("/k/first/Node/-/worker-1");
       store.openTab("/k/pods", { clusterName: second.name });
     });
 
@@ -833,6 +835,7 @@ describe("Window marks", () => {
     act(() => {
       setMark(prod.stableId, { ...defaultMark(prod.name), color: "var(--mark-teal)" });
       setMark(stage.stableId, { ...defaultMark(stage.name), color: "var(--mark-orange)" });
+      store.openTab("/k/prod/Node/-/worker-1", { clusterName: prod.name });
       store.openTab(extensionOperationRoute(stage.key, "ext", 1, "scan"));
     });
 
@@ -1123,6 +1126,17 @@ describe("Window accelerators", () => {
     expect(store.currentWorkspace().closed).toHaveLength(1);
     fireEvent.keyDown(window, { key: "T", metaKey: true, shiftKey: true });
     expect(store.currentWorkspace().tabs).toHaveLength(2);
+  });
+
+  it("⌥← goes back to the tab before and ⌥→ forward again", async () => {
+    await booted();
+    const home = store.currentWorkspace().activeId;
+    act(() => store.openTab("/k/pods"));
+    const pods = store.currentWorkspace().activeId;
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    expect(store.currentWorkspace().activeId).toBe(home);
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    expect(store.currentWorkspace().activeId).toBe(pods);
   });
 
   it("does nothing on Ctrl+W while Apple, since that chord belongs to the terminal", async () => {
@@ -1946,6 +1960,7 @@ describe("Window — what the cover has to take with it", () => {
     const activeBefore = store.currentWorkspace().activeId;
     fireEvent.keyDown(window, { key: "]", metaKey: true, shiftKey: true });
     fireEvent.keyDown(window, { key: "1", metaKey: true });
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
     expect(store.currentWorkspace().activeId).toBe(activeBefore);
   });
 
@@ -2614,14 +2629,10 @@ it("shows saved display names on tabs while retaining the real context for opera
 it.each(["/forwards", "/terminals", "/helm"])("shows the active context for a status-opened %s tab", async route => {
   loadTabsState.mockReturnValue(defaultState([ctx("prod")]));
   await booted();
-  act(() => {
-    setMark("prod", { ...defaultMark("prod"), color: "var(--mark-teal)" });
-    store.openTab(route);
-  });
+  act(() => store.openTab(route));
   const opened = store.getState().workspaces[0].tabs.find(t => t.route === route)!;
   expect(opened.sub).toBeUndefined();
   const tab = screen.getByRole("tab", { name: `${opened.title} · prod` });
-  expect(tab.querySelector<HTMLElement>('[data-slot="tab-cluster-color"]')?.style.background).toBe("var(--mark-teal)");
   act(() => { tab.focus(); });
   expect((await screen.findByRole("tooltip")).textContent).toContain("prod");
 });

@@ -1,5 +1,7 @@
 import {
+  ArrowLeft,
   ArrowLeftRight,
+  ArrowRight,
   Ban,
   BellRing,
   Bot,
@@ -204,6 +206,9 @@ export const Icons = {
   restorePanel: Minimize2,
   // Down to its head, and back up.
   minimizePanel: ChevronDown,
+  // The titlebar's way back to the tab before, and forward again.
+  back: ArrowLeft,
+  forward: ArrowRight,
   raisePanel: ChevronUp,
 
   /** Hand what is on screen to the agent — the row's ask chip wears its own

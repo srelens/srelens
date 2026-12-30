@@ -146,16 +146,22 @@ const metricSort = (value: number | undefined) => value ?? -1;
  */
 const USAGE_CELL = "flex min-w-[13rem] items-center gap-2";
 
+/** The same for a pod, whose amounts are shorter: a list of pods has more to
+ *  show beside them, and two of these at 13rem pushed Age off the window. */
+const POD_USAGE_CELL = "flex min-w-[9.25rem] items-center gap-2";
+const POD_USAGE_AMOUNT = "num w-14 shrink-0 text-right";
+
 /**
- * The narrowest a usage column may be dragged: the cell's own 13rem (208px)
- * and the padding either side of it.
+ * The narrowest a usage column may be dragged: the cell's own width and the
+ * padding either side of it.
  *
  * `Column.minWidth` is the floor a resize stops at, and without one it is
- * 72px — well under what the cell above will shrink to. Dragged below 13rem
+ * 72px — well under what the cell above will shrink to. Dragged below that
  * the column kept the width it was given and the bar ran on into the column
  * beside it, since a table cell does not clip what overflows it.
  */
 const USAGE_COLUMN_MIN_WIDTH = 232;
+const POD_USAGE_COLUMN_MIN_WIDTH = 172;
 
 /**
  * A pod's CPU and memory against what it was given — core's `podUsage`, so
@@ -217,15 +223,15 @@ function PodUsageCell({
   format: (value: number) => string;
   what: string;
 }) {
-  if (used == null) return <div className={USAGE_CELL}>—</div>;
+  if (used == null) return <div className={POD_USAGE_CELL}>—</div>;
   const amount = format(used);
   const share = usage === null ? null : `${Math.round(usage.percent)}%`;
   const against = usage === null ? "no request or limit set" : `${share} of ${format(usage.bound)} ${usage.of}`;
   const tone = usageTone(usage);
   if (as === "bar") {
     return (
-      <div className={USAGE_CELL} title={`${amount}, ${against}`}>
-        <span className="num w-[4.75rem] shrink-0 text-right">{amount}</span>
+      <div className={POD_USAGE_CELL} title={`${amount}, ${against}`}>
+        <span className={POD_USAGE_AMOUNT}>{amount}</span>
         {usage !== null && (
           <span className="min-w-0 flex-1">
             {/* Unrounded and unclamped: `Meter` clamps the bar and rounds what
@@ -246,8 +252,8 @@ function PodUsageCell({
   // could be.
   const over = elapsed > 0 ? ` over the last ${spanWords(elapsed)}` : "";
   return (
-    <div className={USAGE_CELL} title={`${amount}, ${against}`}>
-      <span className="num w-[4.75rem] shrink-0 text-right">{amount}</span>
+    <div className={POD_USAGE_CELL} title={`${amount}, ${against}`}>
+      <span className={POD_USAGE_AMOUNT}>{amount}</span>
       <span className="min-w-0 flex-1">
         <Sparkline
           points={drawn.map((s) => s.value)}
@@ -292,41 +298,14 @@ const USAGE_GRAPH_HEIGHT = 18;
  */
 export const podFlagged = (row: PodRow): boolean => podStatus(row).flagged;
 
+/**
+ * How a pod is doing first — status, restarts, usage, age — and what it is and
+ * where it runs after. The first group fits a 1440px window; with Node and IP
+ * in front of it, memory was cut off and age was out of view.
+ */
 export const podColumns: Column<PodRow>[] = [
   { key: "name", header: "Name", sortable: true },
   { key: "namespace", header: "Namespace", sortable: true },
-  // Kept in the list contract so a Node detail's "View all" hand-off can
-  // scope this screen to `spec.nodeName` instead of writing a filter key no
-  // column can read. Visible on purpose: a scoped search must say what it is
-  // scoped by, and hiding this column would make useResourceTabView discard
-  // the filter as soon as the Pods screen mounts.
-  {
-    key: "node",
-    header: "Node",
-    sortable: true,
-    // The name is the way to the node (#822). A pod not yet scheduled has
-    // none, and a dash that opened nothing would be a link to nowhere.
-    render: (p) => (p.node ? <NodeLink name={p.node} /> : "—"),
-  },
-  {
-    key: "podIp",
-    header: "IP",
-    sortable: false,
-    render: (p) => p.podIp || "—",
-  },
-  // One square per container, in place of the `1/2` the Ready column printed
-  // (#878): which container, in what state. Sorted worst first, so the pods
-  // with a container in trouble gather at one end; searched by the names,
-  // states and reasons the squares stand for, since a square holds no text.
-  {
-    key: "containers",
-    header: "Containers",
-    sortable: true,
-    render: (p) => <ContainerBlocks containers={p.containers} fallback={p.ready} />,
-    getSortValue: (p) => containersSortValue(p.containers ?? []),
-    getValue: (p) =>
-      p.containers && p.containers.length > 0 ? p.containers.map(describeContainer).join("; ") : p.ready,
-  },
   {
     key: "phase", header: "Status", sortable: true,
     render: (p) => {
@@ -348,7 +327,7 @@ export const podColumns: Column<PodRow>[] = [
     key: "cpu",
     header: "CPU",
     sortable: true,
-    minWidth: USAGE_COLUMN_MIN_WIDTH,
+    minWidth: POD_USAGE_COLUMN_MIN_WIDTH,
     render: (p) => (
       <PodUsageCell
         as="graph"
@@ -365,7 +344,7 @@ export const podColumns: Column<PodRow>[] = [
     key: "memory",
     header: "Memory",
     sortable: true,
-    minWidth: USAGE_COLUMN_MIN_WIDTH,
+    minWidth: POD_USAGE_COLUMN_MIN_WIDTH,
     render: (p) => (
       <PodUsageCell as="bar" used={p.memory} usage={podLoad(p).memory} format={formatMemory} what={`${p.name} memory`} />
     ),
@@ -375,6 +354,38 @@ export const podColumns: Column<PodRow>[] = [
   // `created` timestamp — the backend's `age` string is rendered once per
   // watch event and freezes for an object nothing is changing.
   { key: "age", header: "Age", sortable: true, align: "end", render: (r) => <AgeCell created={r.created} age={r.age} />, getSortValue: ageSortValue },
+  // One square per container, in place of the `1/2` the Ready column printed
+  // (#878): which container, in what state. Sorted worst first, so the pods
+  // with a container in trouble gather at one end; searched by the names,
+  // states and reasons the squares stand for, since a square holds no text.
+  {
+    key: "containers",
+    header: "Containers",
+    sortable: true,
+    render: (p) => <ContainerBlocks containers={p.containers} fallback={p.ready} />,
+    getSortValue: (p) => containersSortValue(p.containers ?? []),
+    getValue: (p) =>
+      p.containers && p.containers.length > 0 ? p.containers.map(describeContainer).join("; ") : p.ready,
+  },
+  // Kept in the list contract so a Node detail's "View all" hand-off can
+  // scope this screen to `spec.nodeName` instead of writing a filter key no
+  // column can read. Visible on purpose: a scoped search must say what it is
+  // scoped by, and hiding this column would make useResourceTabView discard
+  // the filter as soon as the Pods screen mounts.
+  {
+    key: "node",
+    header: "Node",
+    sortable: true,
+    // The name is the way to the node (#822). A pod not yet scheduled has
+    // none, and a dash that opened nothing would be a link to nowhere.
+    render: (p) => (p.node ? <NodeLink name={p.node} /> : "—"),
+  },
+  {
+    key: "podIp",
+    header: "IP",
+    sortable: false,
+    render: (p) => p.podIp || "—",
+  },
   // Not sortable: a comma-joined list of container images (PodSummary.image)
   // has no single natural order, and the design mock renders a plain header
   // for it — no SortHeader. Left filterable-unset like every other column

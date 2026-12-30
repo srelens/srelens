@@ -422,7 +422,8 @@ describe("MultiSelect, with a tab of the caller's own", () => {
     expect(screen.getByRole("tab", { name: "Groups (2)" })).toBeDefined();
     expect(rows()).toContain("alpha");
     expect(screen.queryByRole("button", { name: "Extra row" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Save these" })).toBeDefined();
+    // Its own actions wrap: the panel is narrow, and a third one was cut off.
+    expect(screen.getByRole("button", { name: "Save these" }).parentElement?.className).toContain("flex-wrap");
     // The caller says "all" is not the state.
     expect(screen.getByRole("option", { name: "Everything" }).getAttribute("aria-checked")).toBe("false");
   });

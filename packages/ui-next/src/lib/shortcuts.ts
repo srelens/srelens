@@ -6,6 +6,8 @@ export type WindowAction =
   | { type: "reopen-tab" }
   | { type: "prev-tab" }
   | { type: "next-tab" }
+  | { type: "back" }
+  | { type: "forward" }
   | { type: "select-tab"; index: number }
   | { type: "console" }
   | { type: "terminal" }
@@ -29,6 +31,8 @@ const BINDINGS: Binding[] = [
   { chord: ["Mod", "Shift", "T"], action: { type: "reopen-tab" } },
   { chord: ["Mod", "["], action: { type: "prev-tab" } },
   { chord: ["Mod", "]"], action: { type: "next-tab" } },
+  { chord: ["Alt", "ArrowLeft"], action: { type: "back" } },
+  { chord: ["Alt", "ArrowRight"], action: { type: "forward" } },
   ...Array.from({ length: 9 }, (_, i) => ({
     chord: ["Mod", String(i + 1)],
     action: { type: "select-tab", index: i } as WindowAction,
@@ -55,8 +59,8 @@ function matches(chord: KeyToken[], e: KeyEventLike, apple: boolean): boolean {
   const mod = apple ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   const wantsShift = chord.includes("Shift");
   const key = chord[chord.length - 1];
-  if (chord.includes("Mod") !== mod) return false;
-  if (e.altKey) return false;
+  if (chord.includes("Mod") ? !mod : e.ctrlKey || e.metaKey) return false;
+  if (e.altKey !== chord.includes("Alt")) return false;
   if (wantsShift !== e.shiftKey) return false;
   return e.key.toLowerCase() === key.toLowerCase();
 }

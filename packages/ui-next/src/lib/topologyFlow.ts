@@ -1459,6 +1459,31 @@ export function fitTransform(
   };
 }
 
+/** The smallest size a card is read at: below it the stylesheet drops a card's
+ *  small print, and further out its name. */
+export const READABLE_ZOOM = 0.7;
+
+/**
+ * The view a graph opens on: all of it while it can be read, and otherwise its
+ * top left at {@link READABLE_ZOOM}, with the rest a drag or a Fit away.
+ *
+ * Opening on the whole graph always was the first version, and all namespaces
+ * of even a small cluster came up as boxes with no names in them.
+ */
+export function openTransform(
+  layout: { width: number; height: number },
+  viewport: { width: number; height: number },
+): Transform {
+  const fit = fitTransform(layout, viewport);
+  if (fit.k >= READABLE_ZOOM) return fit;
+  const start = (room: number, size: number) => Math.max(0, r((room - size * READABLE_ZOOM) / 2));
+  return {
+    k: READABLE_ZOOM,
+    tx: start(viewport.width, layout.width),
+    ty: start(viewport.height, layout.height),
+  };
+}
+
 /**
  * Zoom about a point, so the thing under the pointer stays under it.
  *

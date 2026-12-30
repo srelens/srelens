@@ -58,6 +58,8 @@ import { NamespaceChoice, NoClusterScreen } from "./resourceShell";
  * **Apply is server-side apply**, so the same button creates and updates, and
  * a field another manager owns comes back as a conflict rather than an
  * overwrite — the reader chooses to force it, and is told whose field it was.
+ * A field last set with kubectl is the exception: it is taken over by the same
+ * Apply, unless the object changed since the editor loaded it (see `useApply`).
  *
  * **Beside the editor, an analysis of the draft**: the lint pass's findings
  * listed with their lines, an on-demand dry run's verdict, and what the
@@ -125,6 +127,18 @@ function failureLine(failures: ApplyDoc[]): string {
 }
 
 /**
+ * Whether every field an apply was refused over was last set with kubectl
+ * (`kubectl-create`, `kubectl-edit`, `kubectl.exe` on Windows): by a person at
+ * a prompt, as the reader is, and not by a tool that will write it again.
+ */
+function heldOnlyByKubectl(conflicts: ApplyDoc[]): boolean {
+  return conflicts.every((d) => {
+    const managers = d.conflict?.managers ?? [];
+    return managers.length > 0 && managers.every((m) => /^kubectl([.-]|$)/.test(m));
+  });
+}
+
+/**
  * The parts of applying a manifest that edit and create share: the call, the
  * conflict, the failure, the success — and the cluster gate in front of all of
  * them. The two screens differ only in where the YAML came from and in what
@@ -135,6 +149,7 @@ function useApply({
   live,
   verb,
   yaml,
+  loadedRv,
   onApplied,
 }: {
   pinned: string;
@@ -142,6 +157,15 @@ function useApply({
   verb: string;
   /** What the editor holds NOW — what a remembered conflict is checked against. */
   yaml: string;
+  /**
+   * The version of the object the editor loaded. A field held only by kubectl
+   * is taken over without asking while the live object is still at it: the
+   * fields in conflict are then exactly the ones the reader changed. The API
+   * server does the check, as part of the write. If it refuses, the value may
+   * be somebody else's newer one, and the conflict is shown. Absent where
+   * nothing was loaded (Create).
+   */
+  loadedRv?: string | null;
   onApplied: (docs: ApplyDoc[]) => void;
 }) {
   const gate = useClusterGate({ pinned, live, verb });
@@ -174,7 +198,13 @@ function useApply({
     setBusy(true);
     setError("");
     setApplied(null);
-    const out = await applyManifest(pinned, yaml, force);
+    let out = await applyManifest(pinned, yaml, force);
+    const refused = out.documents ?? [];
+    if (!force && loadedRv && refused.length === 1 && refused[0].conflict && heldOnlyByKubectl(refused)) {
+      const taken = await applyManifest(pinned, yaml, true, undefined, loadedRv);
+      // Moved on since it was loaded: the first answer names what is held.
+      if (!taken.documents?.some((d) => d.conflict)) out = taken;
+    }
     setBusy(false);
     if (out.error) {
       setError(describeError(out.error).detail);
@@ -529,6 +559,7 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
     live: context.name,
     yaml,
     verb: "apply",
+    loadedRv,
     onApplied: () => {
       // The live object is now what was typed; the draft has nothing left to
       // say and the next load is the new baseline for "changed elsewhere".
@@ -814,6 +845,12 @@ function EditExisting({ route, context, parts }: { route: string; context: Clust
                 ) : null}
                 .
               </p>
+              {!stale && (
+                <p className="mt-2">
+                  Fields last set with kubectl are taken over. If another tool manages a field you
+                  changed, you are asked first.
+                </p>
+              )}
               {stale && (
                 <p className="mt-2 text-warn">
                   The live object changed since you opened it; applying takes your version of every
