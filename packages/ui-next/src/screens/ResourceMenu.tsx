@@ -731,7 +731,7 @@ export function useRowMenu({ context, kind, actions, group, onChanged }: UseRowM
     />
   ) : forwarding ? (
     // The row's own kind and identity, prefilled. A list row knows no ports,
-    // so the remote one is the reader's to name — and the dialog stays fully
+    // so the dialog reads what the target declares — and it stays fully
     // editable either way: a prefill is a starting point.
     <NewForwardDialog
       // Captured, not current: the namespace list, the equivalent command and
