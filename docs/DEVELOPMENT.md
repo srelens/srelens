@@ -118,6 +118,7 @@ The two hosts differ only in how they reach the user. Everything below `crates/r
 | `crates/mcp` | The MCP server: tools generated from the registry, plus prompts, `k8s://` resources, watch-backed subscriptions, consent policy, and token auth. Transports: stdio and loopback HTTP. The audit log it records to belongs to `crates/capability`, so a call made in the desktop UI lands in the same trail. |
 | `crates/server` | The web host: axum router, SQLite (sqlx) store, session + OIDC auth, per-user isolated environments, encrypted kubeconfigs and cluster tokens, WebSocket hub, port-forward proxy. Ships as the `srelens-server` binary. |
 | `apps/desktop/src-tauri` | The Tauri shell: window, command bridge, stream commands, updater, settings, MCP wiring. Its `capabilities.rs` is a thin re-export of `crates/registry`. |
+| `apps/gpui` | srelens 1.5 (#1172): the desktop app being rebuilt on GPUI Kit, as its own binary (`srelens-gpui`) beside the Tauri app until it replaces it. No WebView and no IPC: it calls the desktop host's registry in process, and reads the Tauri app's settings file. Needs Rust 1.101 or newer. |
 
 ### The capability registry (core pattern)
 

@@ -1,0 +1,271 @@
+//! What a resource's status word means: the tone it is drawn in.
+//!
+//! **A port, not a second opinion.** A pod's word and tone are `podStatus` in
+//! `packages/core/src/lib/k8sStatus.ts`, rule for rule, and the tests below
+//! are that function's own (`k8sStatus.test.ts`). A pod has to read the same
+//! in both apps while both ship (#1172), so the two change together.
+//!
+//! That function also says whether a pod earns the "needs attention" dot.
+//! Nothing here draws one yet, so the verdict's flag is not carried over; it
+//! follows from the tone when a list needs it (every tone but
+//! [`Tone::Success`] is flagged, for a pod).
+
+/// The tone a status word is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Success,
+    Warning,
+    Danger,
+    /// A word nobody has given a meaning: no colour it has not earned.
+    Neutral,
+}
+
+/// A pod's status word and tone, from three facts of a `k8s.listPods` row:
+/// its `phase`, kubectl's word for it (`status`), and its first waiting
+/// container's reason (`waitingReason`).
+pub fn pod_status(phase: &str, kubectl_word: &str, waiting_reason: &str) -> (String, Tone) {
+    let phase = if phase.is_empty() { "Unknown" } else { phase };
+    let finished = matches!(phase, "Succeeded" | "Failed");
+    // kubectl's word, or for a row without one, what the row can say itself.
+    let word = match (kubectl_word, waiting_reason) {
+        ("", _) if finished => phase,
+        ("", "") => phase,
+        ("", waiting) => waiting,
+        (word, _) => word,
+    };
+    (word.to_string(), word_tone(word, phase, waiting_reason))
+}
+
+/// The tone of one of kubectl's words, first rule that matches. A finished
+/// pod keeps its phase's colour whatever its word.
+fn word_tone(word: &str, phase: &str, waiting_reason: &str) -> Tone {
+    match phase {
+        "Succeeded" => return Tone::Success,
+        "Failed" => return Tone::Danger,
+        _ => {}
+    }
+    if word == "Running" {
+        return Tone::Success;
+    }
+    if !waiting_reason.is_empty() && word == waiting_reason {
+        return waiting_tone(word);
+    }
+    // A back-off is a failure whichever container it came from: kubectl's
+    // word can name a later container than the row's waiting reason does.
+    if waiting_tone(word) == Tone::Danger {
+        return Tone::Danger;
+    }
+    if let Some(rest) = word.strip_prefix("Init:") {
+        return match rest {
+            rest if is_count(rest) => Tone::Warning,
+            rest if is_failure(rest) => Tone::Danger,
+            rest => waiting_tone(rest),
+        };
+    }
+    if is_failure(word) {
+        return Tone::Danger;
+    }
+    match word {
+        // On its way somewhere. `Completed` only gets here on a pod that is
+        // not finished: a container that exited 0 and is about to restart.
+        "Pending" | "PodInitializing" | "SchedulingGated" | "Terminating" | "ContainerCreating"
+        | "Completed" => Tone::Warning,
+        // The phase table (`phaseKind`), which a Node's readiness shares.
+        "Succeeded" | "Ready" | "Active" => Tone::Success,
+        "Failed" | "Unknown" | "NotReady" => Tone::Danger,
+        _ => Tone::Neutral,
+    }
+}
+
+/// A waiting container's tone (`waitingKind`): a back-off has failed, any
+/// other wait may still come good.
+fn waiting_tone(reason: &str) -> Tone {
+    if reason.contains("BackOff") {
+        Tone::Danger
+    } else {
+        Tone::Warning
+    }
+}
+
+/// kubectl's words for a container that has failed, or a pod that has.
+/// `ExitCode:<n>` and `Signal:<n>` are its words for a terminated container
+/// that gave no reason.
+fn is_failure(word: &str) -> bool {
+    matches!(
+        word,
+        "Error"
+            | "OOMKilled"
+            | "ContainerCannotRun"
+            | "DeadlineExceeded"
+            | "ContainerStatusUnknown"
+            | "StartError"
+            | "Evicted"
+    ) || word.starts_with("ExitCode:")
+        || word.starts_with("Signal:")
+}
+
+/// `2/3`: how many init containers have finished, which is progress.
+fn is_count(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    text.split_once('/')
+        .is_some_and(|(done, of)| digits(done) && digits(of))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tone::{Danger, Neutral, Success, Warning};
+    use super::{pod_status, Tone};
+
+    /// A row from before the backend sent kubectl's word.
+    fn from_phase(phase: &str, waiting_reason: &str) -> (String, Tone) {
+        pod_status(phase, "", waiting_reason)
+    }
+
+    fn tone(phase: &str, word: &str, waiting_reason: &str) -> Tone {
+        let (shown, tone) = pod_status(phase, word, waiting_reason);
+        assert_eq!(shown, word, "kubectl's word is the one shown");
+        tone
+    }
+
+    #[test]
+    fn a_crash_looping_pod_is_red_though_its_phase_is_running() {
+        assert_eq!(
+            from_phase("Running", "CrashLoopBackOff"),
+            ("CrashLoopBackOff".into(), Danger)
+        );
+    }
+
+    #[test]
+    fn a_pod_still_pulling_or_creating_warns_rather_than_fails() {
+        assert_eq!(
+            from_phase("Pending", "ContainerCreating"),
+            ("ContainerCreating".into(), Warning)
+        );
+        assert_eq!(
+            from_phase("Pending", "ImagePullBackOff"),
+            ("ImagePullBackOff".into(), Danger)
+        );
+    }
+
+    #[test]
+    fn the_phase_is_the_word_when_no_container_is_waiting() {
+        assert_eq!(from_phase("Running", ""), ("Running".into(), Success));
+    }
+
+    #[test]
+    fn a_finished_pod_stays_finished_whatever_a_stale_waiting_entry_says() {
+        assert_eq!(
+            from_phase("Succeeded", "CrashLoopBackOff"),
+            ("Succeeded".into(), Success)
+        );
+        assert_eq!(
+            from_phase("Failed", "CrashLoopBackOff"),
+            ("Failed".into(), Danger)
+        );
+    }
+
+    #[test]
+    fn an_empty_phase_is_unknown_not_a_blank() {
+        assert_eq!(from_phase("", ""), ("Unknown".into(), Danger));
+    }
+
+    #[test]
+    fn a_phase_nobody_knows_gets_no_colour_invented_for_it() {
+        assert_eq!(from_phase("Mystery", ""), ("Mystery".into(), Neutral));
+    }
+
+    #[test]
+    fn kubectls_word_is_shown_over_the_waiting_reason_and_the_phase() {
+        assert_eq!(tone("Running", "OOMKilled", ""), Danger);
+    }
+
+    #[test]
+    fn a_finished_pod_keeps_its_phases_colour_whatever_word_kubectl_gives_it() {
+        assert_eq!(tone("Succeeded", "Completed", ""), Success);
+        for word in ["Evicted", "Error", "OOMKilled"] {
+            assert_eq!(tone("Failed", word, ""), Danger, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_waiting_containers_word_is_toned_by_the_back_off_rule() {
+        assert_eq!(
+            tone("Running", "CrashLoopBackOff", "CrashLoopBackOff"),
+            Danger
+        );
+        for word in ["CreateContainerConfigError", "ErrImagePull"] {
+            assert_eq!(tone("Pending", word, word), Warning, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_back_off_is_red_even_when_the_waiting_reason_names_another_container() {
+        assert_eq!(tone("Running", "CrashLoopBackOff", ""), Danger);
+        assert_eq!(
+            tone("Pending", "ImagePullBackOff", "ContainerCreating"),
+            Danger
+        );
+    }
+
+    #[test]
+    fn an_init_containers_word_is_read_by_what_follows_the_prefix() {
+        assert_eq!(tone("Pending", "Init:0/2", ""), Warning);
+        for word in [
+            "Init:Error",
+            "Init:ExitCode:2",
+            "Init:OOMKilled",
+            "Init:CrashLoopBackOff",
+        ] {
+            assert_eq!(tone("Pending", word, ""), Danger, "{word}");
+        }
+        assert_eq!(tone("Pending", "Init:ErrImagePull", ""), Warning);
+    }
+
+    #[test]
+    fn a_terminated_containers_failure_is_red_on_a_pod_still_running() {
+        for word in [
+            "Error",
+            "OOMKilled",
+            "ExitCode:1",
+            "Signal:9",
+            "ContainerCannotRun",
+            "DeadlineExceeded",
+            "ContainerStatusUnknown",
+            "StartError",
+        ] {
+            assert_eq!(tone("Running", word, ""), Danger, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_pod_on_its_way_somewhere_is_amber() {
+        for word in [
+            "Pending",
+            "PodInitializing",
+            "SchedulingGated",
+            "Terminating",
+            "ContainerCreating",
+        ] {
+            assert_eq!(tone("Pending", word, ""), Warning, "{word}");
+        }
+        // A container that exited 0 and is about to be restarted, not done.
+        assert_eq!(tone("Running", "Completed", ""), Warning);
+    }
+
+    #[test]
+    fn the_phase_tables_red_words_stay_red() {
+        for word in ["Unknown", "NotReady", "Failed"] {
+            assert_eq!(tone("Running", word, ""), Danger, "{word}");
+        }
+    }
+
+    #[test]
+    fn kubectls_running_is_green() {
+        assert_eq!(tone("Running", "Running", ""), Success);
+    }
+
+    #[test]
+    fn a_word_nobody_knows_gets_no_colour_invented_for_it() {
+        assert_eq!(tone("Running", "Mystery", ""), Neutral);
+    }
+}

@@ -1,0 +1,46 @@
+[package]
+name = "srelens-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+# GPUI needs it. Stated here so an older toolchain says so in one line
+# instead of failing deep inside a dependency.
+rust-version = "1.101"
+description = "srelens 1.5: the desktop app on GPUI Kit, built beside the Tauri app (#1172)"
+
+[lib]
+name = "srelens_gpui"
+
+# The executable carries its own name while both apps ship: `srelens` is the
+# Tauri app's until the switch (#1172).
+[[bin]]
+name = "srelens-gpui"
+path = "src/main.rs"
+
+[dependencies]
+# GPUI, its platform layers and the component library, as one dependency. It
+# is edition 2024 and needs a current stable toolchain (checked on 1.101).
+gpui-kit = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The service layer, called in process: no IPC between a screen and the
+# cluster. The registry is the desktop host's own, so a capability behaves
+# here as it does in the Tauri app.
+srelens-capability = { path = "../../crates/capability" }
+srelens-kube = { path = "../../crates/kube" }
+srelens-registry = { path = "../../crates/registry" }
+# The process's TLS provider, installed at startup as the other hosts do: the
+# registry's HTTP clients are built without one.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# kube-rs needs a tokio reactor and GPUI has its own executor: see `backend`.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+# Headless windows, simulated input and accessibility snapshots for
+# `#[gpui_kit::test]`.
+gpui-kit = { version = "1.2", features = ["test-support"] }
+# A stand-in API server, so a read goes through the real capability without a
+# cluster.
+srelens-kube = { path = "../../crates/kube", features = ["test-support"] }
+tempfile = "3"

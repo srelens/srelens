@@ -1,0 +1,1793 @@
+//! The window frame of the 1.5 design: title bar, cluster rail, navigation,
+//! the page with its tab strip, and the status bar.
+//!
+//! Written down before the screen:
+//!
+//! - **Primary task.** See which clusters this machine knows, choose one, and
+//!   reach any screen of it from the navigation.
+//! - **What it knows.** The kubeconfigs and the settings shared with the
+//!   Tauri app. The frame itself connects to no cluster, a screen does, so
+//!   it draws no health or connection it has not measured.
+//! - **States.** Reading the kubeconfigs; a read that failed, in the
+//!   backend's words, with a way to try again; kubeconfigs that name no
+//!   cluster, which is an absence and not a failure; clusters; and clusters
+//!   from a read that could not open every kubeconfig, which says on every
+//!   page that some may be missing, why, and offers to read again.
+//! - **Keyboard path.** The rail's marks and the home button are kit buttons
+//!   and the navigation is the kit's tree, so Tab reaches each and the tree
+//!   takes the arrow keys.
+//!
+//! What is shown is keyed by a cluster's key, never its name or its place on
+//! the rail: a name can change in the kubeconfig and several clusters will be
+//! shown at once (#1172). Settings are saved by a cluster's id, which two
+//! clusters can share (#623); the key is what tells every one apart.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, TitleBar};
+use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::{div, px, AnyElement, App, Context, Entity, ListState, Role, SharedString, Window};
+use serde_json::{Map, Value};
+use srelens_kube::contexts::ContextDto;
+use std::collections::HashSet;
+
+use crate::backend::{Backend, Clusters};
+use crate::components::{
+    nav_heading, nav_row, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
+    StateLine,
+};
+use crate::nav::{self, Screen};
+use crate::pods::PodsScreen;
+use crate::settings::{self, Mark, Mode};
+use crate::theme;
+
+/// How far a read of the kubeconfigs has got.
+enum Read {
+    Reading,
+    /// In the backend's words.
+    Failed(String),
+    /// In the order of the rail.
+    Done(Vec<ContextDto>),
+}
+
+pub struct Shell {
+    /// The settings shared with the Tauri app; empty when they could not be read.
+    settings: Map<String, Value>,
+    /// Why they could not be read, when they could not.
+    settings_problem: Option<String>,
+    read: Read,
+    /// Why some kubeconfigs could not be read, when the rest could: the
+    /// clusters on the rail are then not known to be all there are.
+    unread: Option<String>,
+    /// The key of the cluster being shown: what the backend's list tells
+    /// its clusters apart by. Two can share an id (#623).
+    current: Option<String>,
+    /// The screen in the page; none is home.
+    screen: Option<&'static Screen>,
+    /// The Pods screen while it is the page, with what the cluster it reads
+    /// is asked by and its name. Another cluster gets a screen of its own, so
+    /// an answer that arrives late has nowhere to show but the screen that
+    /// asked.
+    pods: Option<((String, String), Entity<PodsScreen>)>,
+    /// The groups of the navigation that show their heading alone, by label.
+    closed: HashSet<&'static str>,
+    /// Where the navigation is scrolled to.
+    nav_scroll: ListState,
+}
+
+impl Shell {
+    /// The frame, saying the kubeconfigs are being read. Reading them is
+    /// [`Shell::load`], so a test can show a state without a backend.
+    pub fn new(settings: Result<Map<String, Value>, String>, _cx: &mut Context<Self>) -> Self {
+        let (settings, settings_problem) = match settings {
+            Ok(values) => (values, None),
+            Err(reason) => (Map::new(), Some(reason)),
+        };
+        Self {
+            settings,
+            settings_problem,
+            read: Read::Reading,
+            unread: None,
+            current: None,
+            screen: None,
+            pods: None,
+            closed: nav::GROUPS
+                .iter()
+                .filter(|group| !group.open)
+                .map(|group| group.label)
+                .collect(),
+            nav_scroll: NavList::scroll(),
+        }
+    }
+
+    /// Open a group of the navigation that is closed, close one that is open.
+    fn toggle(&mut self, group: &'static str, cx: &mut Context<Self>) {
+        if !self.closed.remove(group) {
+            self.closed.insert(group);
+        }
+        cx.notify();
+    }
+
+    /// Ask the backend for the clusters and show them when they arrive.
+    ///
+    /// Settings that could not be read are read again first. They name
+    /// kubeconfig files of their own, so a read of the clusters without them
+    /// would leave those clusters out until the app was started again.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        self.read = Read::Reading;
+        self.unread = None;
+        cx.notify();
+        let unread = self.settings_problem.is_some();
+        let again = unread.then(|| cx.global::<Backend>().settings());
+        cx.spawn(async move |this, cx| {
+            if let Some(again) = again {
+                let read = again.await;
+                this.update(cx, |this, cx| this.settings_read(read, cx))
+                    .ok();
+            }
+            let Ok(clusters) = this.update(cx, |this, cx| {
+                let added = settings::kubeconfig_files(&this.settings);
+                cx.global::<Backend>().clusters(added)
+            }) else {
+                // The window closed while the settings were read.
+                return;
+            };
+            let result = clusters.await;
+            // The window may have closed while the kubeconfigs were read.
+            this.update(cx, |this, cx| this.loaded(result, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Take what another read of the settings came back with: the settings
+    /// and the ground they name, or why they are still unread.
+    pub fn settings_read(
+        &mut self,
+        result: Result<Map<String, Value>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(values) => {
+                theme::follow(&values, cx);
+                if let Some(seconds) = settings::request_timeout_secs(&values) {
+                    srelens_kube::connect::set_request_timeout_secs(seconds);
+                }
+                self.settings = values;
+                self.settings_problem = None;
+            }
+            Err(reason) => self.settings_problem = Some(reason),
+        }
+        cx.notify();
+    }
+
+    /// Show what a read of the kubeconfigs came back with.
+    pub fn loaded(&mut self, result: Result<Clusters, String>, cx: &mut Context<Self>) {
+        self.read = match result {
+            Ok(Clusters { listed, unread }) => {
+                self.unread = unread;
+                let clusters = settings::in_saved_order(&self.settings, listed);
+                // Stay on the cluster being shown if it is still there, else
+                // the kubeconfig's current one, else the first on the rail.
+                let shown = clusters
+                    .iter()
+                    .find(|c| Some(&c.key) == self.current.as_ref());
+                let opens_on = shown
+                    .or_else(|| clusters.iter().find(|c| c.is_current))
+                    .or(clusters.first());
+                self.current = opens_on.map(|c| c.key.clone());
+                Read::Done(clusters)
+            }
+            Err(reason) => Read::Failed(reason),
+        };
+        cx.notify();
+    }
+
+    fn choose(&mut self, cluster: String, cx: &mut Context<Self>) {
+        self.current = Some(cluster);
+        cx.notify();
+    }
+
+    fn open(&mut self, screen: Option<&'static Screen>, cx: &mut Context<Self>) {
+        self.screen = screen;
+        cx.notify();
+    }
+
+    fn clusters(&self) -> &[ContextDto] {
+        match &self.read {
+            Read::Done(clusters) => clusters,
+            _ => &[],
+        }
+    }
+
+    /// Open, keep or close the Pods screen, so that it is the page exactly
+    /// while Pods is chosen for a cluster, and reads that cluster.
+    fn keep_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = match (self.screen, self.current()) {
+            (Some(screen), Some(cluster)) if screen.id == "pods" => {
+                // By its pinned ID: the name can mean another cluster once
+                // the kubeconfig files change, and the backend refuses a
+                // pinned ID whose cluster is gone. One that has none (a path
+                // that could not be made absolute) is asked by name.
+                let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
+                Some((asks.clone(), cluster.name.clone()))
+            }
+            _ => None,
+        };
+        let open = self.pods.as_ref().map(|(cluster, _)| cluster);
+        if open == wanted.as_ref() {
+            return;
+        }
+        self.pods = wanted.map(|cluster| {
+            let (asks, name) = cluster.clone();
+            let screen = cx.new(|cx| {
+                let mut screen = PodsScreen::new(name, asks, window, cx);
+                screen.load(cx);
+                screen
+            });
+            (cluster, screen)
+        });
+    }
+
+    fn current(&self) -> Option<&ContextDto> {
+        self.clusters()
+            .iter()
+            .find(|c| Some(&c.key) == self.current.as_ref())
+    }
+
+    fn mark(&self, cluster: &ContextDto, cx: &App) -> Mark {
+        // A colour saved by name is a different shade on each ground.
+        let ground = match cx.theme().is_dark() {
+            true => Mode::Dark,
+            false => Mode::Light,
+        };
+        settings::mark(&self.settings, cluster, ground, self.unread.is_none())
+    }
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let marks = self.clusters().iter().enumerate().map(|(ix, cluster)| {
+            let mark = self.mark(cluster, cx);
+            let is_current = Some(&cluster.key) == self.current.as_ref();
+            let id = cluster.key.clone();
+            Button::new(SharedString::from(format!("rail-{ix}")))
+                .ghost()
+                .compact()
+                .accessibility_label(mark.name.clone())
+                .tooltip(mark.name)
+                .aria_selected(is_current)
+                .size(px(40.))
+                .flex_none()
+                .p_0()
+                .rounded(px(12.))
+                // The ring on the mark is the design's sign of the cluster
+                // being shown; the navigation and the status bar name it in
+                // words. It is the mark's and not the button's own border,
+                // which the kit repaints while the pointer is over it.
+                .child(ClusterMark::new(mark.short, mark.color).chosen(is_current))
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(id.clone(), cx)))
+        });
+        v_flex()
+            .id("rail")
+            .test_support()
+            .w(px(48.))
+            .flex_none()
+            .h_full()
+            .items_center()
+            .gap_1p5()
+            .pt_1()
+            .pb_2p5()
+            // The marks scroll in a region of their own, so a machine with
+            // more clusters than the window is tall still reaches each of
+            // them, and home below them stays where it is.
+            .child(
+                div()
+                    .id("rail-marks")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .gap_1p5()
+                            .children(marks)
+                            // The kit's scroll area, not the plain one: it
+                            // follows the keyboard to a mark below the fold.
+                            .overflow_y_scrollbar(),
+                    ),
+            )
+            .child(
+                Button::new("home")
+                    .ghost()
+                    .icon(IconName::House)
+                    .accessibility_label("Home")
+                    .tooltip("Home")
+                    .on_click(cx.listener(|this, _, _, cx| this.open(None, cx))),
+            )
+    }
+
+    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.current().map(|cluster| {
+            NavTitle::new(
+                "cluster-name",
+                self.mark(cluster, cx).name,
+                cluster.server.clone(),
+            )
+        });
+        // A cluster's screens are offered once there is a cluster to show.
+        let shown = title.is_some();
+        let mut rows = Vec::new();
+        for group in nav::GROUPS.iter().filter(|_| shown) {
+            let open = !self.closed.contains(group.label);
+            rows.push(
+                nav_heading(group.label, group.icon, open, group.screens.len())
+                    .id(SharedString::from(format!("nav-group-{}", group.label)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(group.label, cx))),
+            );
+            // A closed group keeps its screens to itself, the one in the
+            // page included: its tab still names it.
+            rows.extend(group.screens.iter().filter(|_| open).map(|screen| {
+                nav_row(screen.label)
+                    .id(SharedString::from(format!("nav-{}", screen.id)))
+                    .active(self.screen == Some(screen))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open(Some(screen), cx)))
+            }));
+        }
+        v_flex()
+            .id("nav")
+            .test_support()
+            .w(px(236.))
+            .flex_none()
+            .h_full()
+            .children(title.map(|title| div().flex_none().px_2().pt_0p5().pb_2().child(title)))
+            // The rows scroll under the title when a window is too short
+            // for them.
+            .child(div().flex_1().min_h_0().pr_2().pb_2p5().child(NavList::new(
+                "screens",
+                &self.nav_scroll,
+                rows,
+            )))
+    }
+
+    /// What the page is about, said once for the eye and for a screen reader.
+    fn state(text: impl Into<SharedString>) -> StateLine {
+        StateLine::new("page-state", text)
+    }
+
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let body = v_flex().flex_1().min_h_0().p_5().gap_3();
+        let heading = |text: SharedString| Label::new(text).text_xl().font_semibold();
+        match (&self.read, self.current(), self.screen) {
+            (Read::Reading, ..) => body.child(Self::state("Reading the kubeconfigs")),
+            (Read::Failed(reason), ..) => {
+                body.child(heading("Clusters".into()))
+                    .child(ReadFailure::new(
+                        "The kubeconfigs could not be read.",
+                        reason.clone(),
+                        cx.listener(|this, _, _, cx| this.load(cx)),
+                    ))
+            }
+            // With a kubeconfig unread, no cluster here is not yet none.
+            (Read::Done(_), None, _) => {
+                body.child(heading("Clusters".into()))
+                    .child(Self::state(match self.unread {
+                        Some(_) => "The kubeconfigs that could be read name no clusters.",
+                        None => "The kubeconfigs on this machine name no clusters.",
+                    }))
+            }
+            // A screen is the page's region and sets its own text in.
+            (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() => v_flex()
+                .flex_1()
+                .min_h_0()
+                .children(self.pods.as_ref().map(|(_, screen)| screen.clone())),
+            (Read::Done(_), Some(_), Some(screen)) => body
+                .child(heading(screen.label.into()))
+                .child(Self::state(format!(
+                    "{} is not in this build yet.",
+                    screen.label
+                )))
+                .child(
+                    Label::new("The screens are moving to this app one at a time.")
+                        .text_color(cx.theme().muted_foreground),
+                ),
+            (Read::Done(_), Some(cluster), None) => {
+                let namespace = match cluster.namespace.as_str() {
+                    "" => "None set in the kubeconfig",
+                    namespace => namespace,
+                };
+                let facts = Facts::new("facts")
+                    .fact("Context", cluster.name.clone())
+                    .fact("Server", cluster.server.clone())
+                    .fact("Namespace", namespace.to_string())
+                    .fact("Kubeconfig", cluster.source_file.clone())
+                    .fact("Authentication", cluster.auth_kind.clone());
+                body.child(heading(self.mark(cluster, cx).name.into()))
+                    .child(Self::state("Read from the kubeconfig."))
+                    .child(div().pt_2().child(facts))
+            }
+        }
+        .into_any_element()
+    }
+
+    /// Said above every page while a kubeconfig is unread: the rail is then
+    /// not known to hold every cluster.
+    fn render_unread(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let reason = self.unread.clone()?;
+        let again = Button::new("partial-read-retry")
+            .outline()
+            .label("Try again")
+            .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
+        Some(
+            v_flex()
+                .flex_none()
+                .px_5()
+                .pt_4()
+                .gap_2()
+                .child(StateLine::new(
+                    "partial-read",
+                    "Some kubeconfigs could not be read, so clusters may be missing.",
+                ))
+                .child(ErrorNotice::new("partial-read-error", reason))
+                .child(h_flex().child(again)),
+        )
+    }
+
+    fn render_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.screen.map_or("Home", |screen| screen.label);
+        v_flex()
+            .id("page")
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .mr_1p5()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(px(10.))
+            .overflow_hidden()
+            .child(
+                TabBar::new("tab-strip")
+                    .selected_index(0)
+                    .child(Tab::new().label(title)),
+            )
+            .children(self.render_unread(cx))
+            .child(self.render_body(cx))
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let quiet = |text: SharedString| Label::new(text).text_xs().text_color(muted);
+        let mut bar = StatusBar::new().h(px(28.));
+        if let Some(cluster) = self.current() {
+            // The cluster's name and no word about a connection: nothing
+            // holds one open yet, so there is none to report.
+            bar = bar.left(Label::new(self.mark(cluster, cx).name).text_xs());
+        }
+        if let Some(reason) = &self.settings_problem {
+            let text = SharedString::from(format!(
+                "Saved settings could not be read, so defaults are shown: {reason}"
+            ));
+            bar = bar
+                .right(
+                    div()
+                        .id("settings-problem")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .child(Label::new(text).text_xs().text_color(cx.theme().warning)),
+                )
+                // Reading again reads the settings first, then the clusters
+                // with the kubeconfig files the settings name. One read at a
+                // time: of two side by side, the older can finish last and
+                // put back the clusters it knew of.
+                .right(
+                    Button::new("settings-retry")
+                        .xsmall()
+                        .outline()
+                        .label("Try again")
+                        .disabled(matches!(self.read, Read::Reading))
+                        .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                );
+        }
+        if let Read::Done(clusters) = &self.read {
+            let count = match clusters.len() {
+                1 => "1 cluster in the kubeconfigs".to_string(),
+                n => format!("{n} clusters in the kubeconfigs"),
+            };
+            bar = bar.right(quiet(count.into()));
+        }
+        div().id("status").test_support().flex_none().child(bar)
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Here and not where a cluster or a screen is chosen: a table needs
+        // the window, and this is the one place every such change passes.
+        self.keep_page(window, cx);
+        v_flex()
+            .size_full()
+            .bg(cx.theme().title_bar)
+            .text_color(cx.theme().foreground)
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .id("app-name")
+                        .test_support()
+                        .child(Label::new("srelens").text_sm().font_semibold()),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(self.render_rail(cx))
+                    .child(self.render_nav(cx))
+                    .child(self.render_page(cx)),
+            )
+            .child(self.render_status(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    use gpui_kit::base::test_support::texts;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::{ElementSnapshot, TestEventExt, TestQueryExt, TestWindowExt};
+    use gpui_kit::{
+        point, px, size, App, AppContext, Bounds, Entity, KeyUpEvent, Keystroke, MouseButton,
+        Pixels, PlatformInput, Role, ScrollDelta, TestAppContext, Window, WindowHandle,
+    };
+    use serde_json::{json, Map, Value};
+    use srelens_kube::contexts::ContextDto;
+
+    use super::Shell;
+    use crate::backend::Clusters;
+    use crate::fixtures::{
+        backend_listing_pods, backend_over, backend_with_settings, cluster, pod, pods, TWO_CLUSTERS,
+    };
+    use crate::settings::Mode;
+    use crate::theme;
+    use gpui_kit::component::Theme;
+
+    type Opened = (WindowHandle<Root>, Entity<Shell>);
+
+    /// The frame in a headless window of the design's size, with these
+    /// settings and no clusters read yet.
+    fn open(cx: &mut TestAppContext, settings: Result<Map<String, Value>, String>) -> Opened {
+        cx.update(gpui_kit::init);
+        let mut shell = None;
+        let window = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| Shell::new(settings, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (window, shell.unwrap())
+    }
+
+    /// `alpha` and `beta` from one kubeconfig, `beta` its current context.
+    fn two() -> Vec<ContextDto> {
+        let mut beta = cluster("/k/config", "beta");
+        beta.is_current = true;
+        beta.namespace = "payments".into();
+        vec![cluster("/k/config", "alpha"), beta]
+    }
+
+    fn opened_with(
+        cx: &mut TestAppContext,
+        settings: Map<String, Value>,
+        result: Result<Vec<ContextDto>, String>,
+    ) -> Opened {
+        let (window, shell) = open(cx, Ok(settings));
+        let result = result.map(Clusters::from);
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(result, cx)));
+        (window, shell)
+    }
+
+    /// The frame after a read that came back with `listed` and could not
+    /// open one kubeconfig.
+    fn opened_partly(
+        cx: &mut TestAppContext,
+        settings: Map<String, Value>,
+        listed: Vec<ContextDto>,
+    ) -> Opened {
+        let why = "/k/broken.yaml: did not find expected node content";
+        opened_unread(cx, settings, listed, why)
+    }
+
+    /// The frame after a read that says why some kubeconfigs went unread.
+    fn opened_unread(
+        cx: &mut TestAppContext,
+        settings: Map<String, Value>,
+        listed: Vec<ContextDto>,
+        why: &str,
+    ) -> Opened {
+        let (window, shell) = open(cx, Ok(settings));
+        let read = Clusters {
+            listed,
+            unread: Some(why.into()),
+        };
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(Ok(read), cx)));
+        (window, shell)
+    }
+
+    /// Look at the window's next frame.
+    fn see<R>(
+        cx: &mut TestAppContext,
+        opened: &Opened,
+        look: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> R {
+        cx.update_window(opened.0.into(), |_, window, cx| {
+            window.render_frame(cx);
+            look(window, cx)
+        })
+        .unwrap()
+    }
+
+    /// The text drawn inside the element called `scope`, in the order it was painted.
+    fn drawn(window: &Window, scope: &'static str) -> Vec<String> {
+        texts(window)
+            .iter()
+            .filter(|text| text.visible() && text.path().contains(&scope.into()))
+            .map(|text| text.text().to_string())
+            .collect()
+    }
+
+    fn labels(elements: Vec<ElementSnapshot>) -> Vec<String> {
+        elements
+            .iter()
+            .map(|element| element.label().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// The titles on the tab strip. The kit's tabs and tree paint their own
+    /// text, so they are read the way a screen reader reads them.
+    fn tabs(window: &mut Window) -> Vec<String> {
+        labels(window.within("tab-strip").find_all_by_role(Role::Tab))
+    }
+
+    fn screen(window: &mut Window, label: &str) -> ElementSnapshot {
+        window.within("nav").find_by_label(label)
+    }
+
+    /// Press the row of the navigation a screen reader calls `label`.
+    fn open_screen(window: &mut Window, label: &str, cx: &mut App) {
+        let at = screen(window, label).bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    }
+
+    /// A group's heading says whether it is open, which no screen's row does.
+    fn is_heading(label: &str) -> bool {
+        label.ends_with(", open") || label.ends_with(", closed")
+    }
+
+    fn rows(window: &mut Window) -> Vec<String> {
+        labels(window.within("nav").find_all_by_role(Role::TreeItem))
+    }
+
+    /// The screens the navigation offers.
+    fn screens(window: &mut Window) -> Vec<String> {
+        let mut rows = rows(window);
+        rows.retain(|label| !is_heading(label));
+        rows
+    }
+
+    /// The groups of the navigation, as a screen reader hears their headings.
+    fn headings(window: &mut Window) -> Vec<String> {
+        let mut rows = rows(window);
+        rows.retain(|label| is_heading(label));
+        rows
+    }
+
+    fn marks(window: &Window) -> Vec<ElementSnapshot> {
+        (0..)
+            .map_while(|ix| window.try_find(format!("rail-{ix}")))
+            .collect()
+    }
+
+    fn mark_names(window: &Window) -> Vec<String> {
+        labels(marks(window))
+    }
+
+    #[gpui_kit::test]
+    fn the_rail_the_navigation_and_the_page_sit_between_the_title_and_status_bars(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            let [title, rail, nav, page, status] =
+                ["app-name", "rail", "nav", "page", "status"].map(|id| window.find(id).bounds());
+            assert!(
+                title.bottom() <= rail.top() && title.bottom() <= page.top(),
+                "{title:?} {rail:?} {page:?}"
+            );
+            assert!(
+                rail.right() <= nav.left() && nav.right() <= page.left(),
+                "{rail:?} {nav:?} {page:?}"
+            );
+            assert!(
+                page.bottom() <= status.top() && nav.bottom() <= status.top(),
+                "{page:?} {nav:?} {status:?}"
+            );
+            assert_eq!(rail.left(), px(0.));
+            // The design's status bar: one line of small text.
+            assert_eq!(status.size.height, px(28.), "{status:?}");
+            assert!(
+                status.bottom() <= px(900.) && page.right() <= px(1440.),
+                "{status:?} {page:?}"
+            );
+            // The page gets the room: the frame around it is narrow.
+            assert!(
+                page.size.width >= px(1100.) && page.size.height >= px(780.),
+                "{page:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_rail_has_one_mark_for_each_cluster_named_for_it(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            assert_eq!(marks(window)[0].role(), Some(Role::Button));
+            assert_eq!(drawn(window, "rail"), ["AL", "BE"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn it_opens_on_the_cluster_the_kubeconfig_calls_current(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            let chosen: Vec<_> = marks(window)
+                .iter()
+                .map(ElementSnapshot::selected)
+                .collect();
+            assert_eq!(chosen, [Some(false), Some(true)]);
+            assert_eq!(window.find("cluster-name").label(), Some("beta"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn with_no_current_context_it_opens_on_the_first_cluster_of_the_rail(cx: &mut TestAppContext) {
+        let saved = Map::from_iter([(
+            "srelens.contextOrder".to_string(),
+            json!(["/k/config#beta"]),
+        )]);
+        let clusters = vec![cluster("/k/config", "alpha"), cluster("/k/config", "beta")];
+        let opened = opened_with(cx, saved, Ok(clusters));
+        see(cx, &opened, |window, _| {
+            assert_eq!(window.find("cluster-name").label(), Some("beta"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_mark_shows_that_cluster_everywhere_the_frame_names_one(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            window.click("rail-0", cx);
+            let chosen: Vec<_> = marks(window)
+                .iter()
+                .map(ElementSnapshot::selected)
+                .collect();
+            assert_eq!(chosen, [Some(true), Some(false)]);
+            assert_eq!(window.find("cluster-name").label(), Some("alpha"));
+            assert!(
+                drawn(window, "status").contains(&"alpha".to_string()),
+                "{:?}",
+                drawn(window, "status")
+            );
+            assert!(drawn(window, "page").contains(&"https://alpha.example.test:6443".to_string()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_alone_reaches_every_control_and_works_it(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            let mut tab = |window: &mut Window| {
+                window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+                window.render_frame(cx);
+                let focused = window
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.focused() == Some(true))
+                    .unwrap();
+                (
+                    focused.role().unwrap(),
+                    focused.label().unwrap_or_default().to_string(),
+                )
+            };
+            // Tab from nothing, once round.
+            let mut stops = vec![tab(window)];
+            while stops.len() < 20 {
+                let stop = tab(window);
+                if stop == stops[0] {
+                    break;
+                }
+                stops.push(stop);
+            }
+            let button = |label: &str| (Role::Button, label.to_string());
+            assert_eq!(
+                stops,
+                [
+                    button("alpha"),
+                    button("beta"),
+                    button("Home"),
+                    // One stop for all the screens: the arrow keys move among them.
+                    (Role::Tree, String::new()),
+                    (Role::Tab, "Home".to_string()),
+                ]
+            );
+
+            // Round again to the first cluster, and choose it.
+            assert_eq!(window.find("rail-0").focused(), Some(true));
+            // A press is the key going down and coming up again.
+            let enter = Keystroke::parse("enter").unwrap();
+            window.dispatch_keystroke(enter.clone(), cx);
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: enter }), cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("cluster-name").label(), Some("alpha"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_rail_follows_the_order_and_the_names_saved_in_the_shared_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let saved = Map::from_iter([
+            (
+                "srelens.contextOrder".to_string(),
+                json!(["/k/config#beta", "/k/config#alpha"]),
+            ),
+            (
+                "srelens.next.marks".to_string(),
+                json!({ "/k/config#alpha": { "name": "Staging", "short": "ST", "color": "#e85555", "mark": "text" } }),
+            ),
+        ]);
+        let opened = opened_with(cx, saved, Ok(two()));
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["beta", "Staging"]);
+            assert_eq!(drawn(window, "rail"), ["BE", "ST"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn home_shows_what_the_kubeconfig_says_about_the_cluster(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            let page = drawn(window, "page");
+            // Each fact under the name the current app gives it, in its order.
+            assert_eq!(
+                drawn(window, "facts"),
+                [
+                    "Context",
+                    "beta",
+                    "Server",
+                    "https://beta.example.test:6443",
+                    "Namespace",
+                    "payments",
+                    "Kubeconfig",
+                    "/k/config",
+                    "Authentication",
+                    "token"
+                ]
+            );
+            assert!(page.contains(&"beta".to_string()), "{page:?}");
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Read from the kubeconfig.")
+            );
+            assert_eq!(tabs(window), ["Home"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_cluster_whose_kubeconfig_sets_no_namespace_says_so(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(vec![cluster("/k/config", "alpha")]));
+        see(cx, &opened, |window, _| {
+            assert!(
+                drawn(window, "page").contains(&"None set in the kubeconfig".to_string()),
+                "{:?}",
+                drawn(window, "page")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn while_the_kubeconfigs_are_being_read_it_says_so_and_offers_nothing_to_click(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open(cx, Ok(Map::new()));
+        see(cx, &opened, |window, _| {
+            let state = window.find("page-state");
+            assert_eq!(state.role(), Some(Role::Status));
+            assert_eq!(state.label(), Some("Reading the kubeconfigs"));
+            assert!(marks(window).is_empty());
+            assert!(window.try_find("retry").is_none());
+            assert!(window.try_find("cluster-name").is_none());
+            // A cluster's screens are offered once there is a cluster.
+            assert_eq!(screens(window), [] as [&str; 0]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn kubeconfigs_that_name_no_cluster_are_an_absence_not_a_failure(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(vec![]));
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("The kubeconfigs on this machine name no clusters.")
+            );
+            assert!(window.try_find("load-error").is_none());
+            assert!(marks(window).is_empty());
+            assert_eq!(screens(window), [] as [&str; 0]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_read_that_missed_a_kubeconfig_shows_its_clusters_and_says_some_may_be_missing(
+        cx: &mut TestAppContext,
+    ) {
+        // A name saved before clusters had ids, which is not known to be
+        // this cluster's while a kubeconfig is unread.
+        let mut saved = Map::new();
+        saved.insert(
+            "srelens.contextProfiles".into(),
+            json!({ "alpha": { "displayName": "Production" } }),
+        );
+        let opened = opened_partly(cx, saved, two());
+        see(cx, &opened, |window, cx| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            let said = window.find("partial-read");
+            assert_eq!(said.role(), Some(Role::Status));
+            assert_eq!(
+                said.label(),
+                Some("Some kubeconfigs could not be read, so clusters may be missing.")
+            );
+            let why = window.find("partial-read-error");
+            assert_eq!(why.role(), Some(Role::Alert));
+            assert!(
+                drawn(window, "page")
+                    .iter()
+                    .any(|text| text.contains("/k/broken.yaml: did not find expected node")),
+                "{:?}",
+                drawn(window, "page")
+            );
+            assert_eq!(window.find("partial-read-retry").label(), Some("Try again"));
+            // It is said on every page, not only the one the frame opens on.
+            open_screen(window, "Nodes", cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("partial-read").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_read_of_every_kubeconfig_says_nothing_is_missing(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("partial-read").is_none());
+            assert!(window.try_find("partial-read-retry").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn no_cluster_is_not_called_an_absence_while_a_kubeconfig_is_unread(cx: &mut TestAppContext) {
+        let opened = opened_partly(cx, Map::new(), vec![]);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("The kubeconfigs that could be read name no clusters.")
+            );
+            assert!(window.try_find("partial-read").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn trying_again_after_a_partial_read_reads_the_kubeconfigs_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(&config, TWO_CLUSTERS).unwrap();
+        let opened = opened_partly(cx, Map::new(), vec![cluster("/k/config", "old")]);
+        cx.update(|cx| cx.set_global(backend_over(vec![config])));
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| {
+            window.click("partial-read-retry", cx)
+        });
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, &opened, |window, _| {
+                mark_names(window) == ["alpha", "beta"]
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Every kubeconfig opened this time, so nothing is said to be missing.
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            assert!(window.try_find("partial-read").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_long_list_of_unread_kubeconfigs_leaves_try_again_and_the_page_in_reach(
+        cx: &mut TestAppContext,
+    ) {
+        let why = (1..=200)
+            .map(|n| format!("/home/dev/.kube/cluster-{n}.yaml"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let opened = opened_unread(cx, Map::new(), two(), &why);
+        see(cx, &opened, |window, _| {
+            let page = window.find("page").bounds();
+            let again = window.find("partial-read-retry").bounds();
+            assert!(again.bottom() <= page.bottom(), "{again:?} {page:?}");
+            // And what the page is for is still on it.
+            let facts = window.find("facts").bounds();
+            assert!(facts.top() < page.bottom(), "{facts:?} {page:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_rail_longer_than_the_window_scrolls_its_marks_and_keeps_home_in_reach(
+        cx: &mut TestAppContext,
+    ) {
+        let many = (0..40)
+            .map(|ix| cluster("/k/config", &format!("cluster-{ix:02}")))
+            .collect();
+        let opened = opened_with(cx, Map::new(), Ok(many));
+        let inside = |inner: Bounds<Pixels>, outer: Bounds<Pixels>| {
+            inner.top() >= outer.top() && inner.bottom() <= outer.bottom()
+        };
+        see(cx, &opened, |window, cx| {
+            let rail = window.find("rail").bounds();
+            let home = window.find("home").bounds();
+            assert!(inside(home, rail), "{home:?} {rail:?}");
+            // No mark is squeezed to make room for the others.
+            let sizes: Vec<_> = marks(window).iter().map(|m| m.bounds().size).collect();
+            assert_eq!(sizes, vec![size(px(40.), px(40.)); 40]);
+            // The marks have a region of their own, which ends above home,
+            // and the last of them is below its fold until it is scrolled to.
+            let list = window.find("rail-marks").bounds();
+            assert!(list.bottom() <= home.top(), "{list:?} {home:?}");
+            assert!(!inside(window.find("rail-39").bounds(), list));
+            window.scroll(
+                "rail-marks",
+                ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                cx,
+            );
+        });
+        see(cx, &opened, |window, _| {
+            let list = window.find("rail-marks").bounds();
+            assert!(inside(window.find("rail-39").bounds(), list));
+            assert!(!inside(window.find("rail-0").bounds(), list));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_brings_a_mark_below_the_fold_into_view(cx: &mut TestAppContext) {
+        let many = (0..40)
+            .map(|ix| cluster("/k/config", &format!("cluster-{ix:02}")))
+            .collect();
+        let opened = opened_with(cx, Map::new(), Ok(many));
+        // The rail is first in the Tab order, a mark at a time.
+        for _ in 0..40 {
+            see(cx, &opened, |window, cx| {
+                window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+            });
+        }
+        see(cx, &opened, |window, _| {
+            let last = window.find("rail-39");
+            assert_eq!(last.focused(), Some(true));
+            let (last, list) = (last.bounds(), window.find("rail-marks").bounds());
+            assert!(
+                last.top() >= list.top() && last.bottom() <= list.bottom(),
+                "{last:?} {list:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn two_clusters_that_share_an_id_are_chosen_apart(cx: &mut TestAppContext) {
+        // A kubeconfig `a` declaring `b#c` and a kubeconfig `a#b` declaring
+        // `c` have one id between them (#623). Their keys differ.
+        let mut first = cluster("a", "b#c");
+        let mut second = cluster("a#b", "c");
+        (first.key, second.key) = ("a#b%23c".into(), "a%23b#c".into());
+        assert_eq!(first.stable_id, second.stable_id);
+        let opened = opened_with(cx, Map::new(), Ok(vec![first, second]));
+
+        see(cx, &opened, |window, cx| window.click("rail-1", cx));
+        see(cx, &opened, |window, _| {
+            let chosen = [0, 1].map(|ix| window.find(format!("rail-{ix}")).selected());
+            assert_eq!(chosen, [Some(false), Some(true)]);
+            assert_eq!(
+                drawn(window, "cluster-name"),
+                ["c", "https://c.example.test:6443"]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_read_that_failed_shows_the_backends_reason(cx: &mut TestAppContext) {
+        let opened = opened_with(
+            cx,
+            Map::new(),
+            Err("the kubeconfig at /k/config is not YAML".into()),
+        );
+        see(cx, &opened, |window, _| {
+            let page = drawn(window, "page");
+            assert!(
+                page.iter()
+                    .any(|text| text.contains("the kubeconfig at /k/config is not YAML")),
+                "{page:?}"
+            );
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("The kubeconfigs could not be read.")
+            );
+            assert_eq!(window.find("load-error").role(), Some(Role::Alert));
+            assert_eq!(window.find("retry").label(), Some("Try again"));
+            assert!(marks(window).is_empty());
+            assert_eq!(screens(window), [] as [&str; 0]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_kubeconfig_file_added_in_the_current_app_puts_its_clusters_on_the_rail(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, added) = (dir.path().join("config"), dir.path().join("added.yaml"));
+        std::fs::write(&own, TWO_CLUSTERS).unwrap();
+        // The same clusters under other names, in a file of the reader's own.
+        std::fs::write(
+            &added,
+            TWO_CLUSTERS
+                .replace("alpha", "gamma")
+                .replace("beta", "delta"),
+        )
+        .unwrap();
+        let saved = Map::from_iter([(
+            "srelens.kubeconfigFiles".to_string(),
+            json!([added.to_string_lossy()]),
+        )]);
+        let opened = open(cx, Ok(saved));
+        cx.update(|cx| cx.set_global(backend_over(vec![own])));
+        cx.executor().allow_parking();
+
+        cx.update(|cx| opened.1.update(cx, |shell, cx| shell.load(cx)));
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, &opened, |window, _| !marks(window).is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta", "gamma", "delta"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn try_again_reads_the_kubeconfigs_through_the_backend_and_shows_them(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, TWO_CLUSTERS).unwrap();
+        let opened = opened_with(cx, Map::new(), Err("it was not there a moment ago".into()));
+        cx.update(|cx| cx.set_global(backend_over(vec![path])));
+        // The answer comes from the backend's own threads, which the test
+        // scheduler otherwise reports as a test that is not deterministic.
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| {
+            window.click("retry", cx);
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Reading the kubeconfigs")
+            );
+            assert!(window.try_find("retry").is_none());
+        });
+
+        // The read finishes on the backend's own threads, in real time.
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, &opened, |window, _| !marks(window).is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            assert_eq!(window.find("cluster-name").label(), Some("beta"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_navigation_lists_the_designs_groups_and_opens_on_none_of_them(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            // The design opens on the everyday groups and keeps three closed,
+            // each saying how many kinds it holds.
+            assert_eq!(
+                headings(window),
+                [
+                    "Cluster, open",
+                    "Workloads, open",
+                    "Config, open",
+                    "Network, 4 kinds, closed",
+                    "Storage, 3 kinds, closed",
+                    "Access control, 5 kinds, closed",
+                    "Investigate and operate, open"
+                ]
+            );
+            assert_eq!(
+                drawn(window, "nav"),
+                [
+                    "beta",
+                    "https://beta.example.test:6443",
+                    "4 kinds",
+                    "3 kinds",
+                    "5 kinds"
+                ]
+            );
+            assert_eq!(
+                screens(window)[..6],
+                [
+                    "Overview",
+                    "Problems",
+                    "Nodes",
+                    "Namespaces",
+                    "Events",
+                    "Pods"
+                ]
+            );
+            assert!(screens(window).iter().all(|screen| screen != "Services"));
+            let pods = screen(window, "Pods");
+            assert_eq!(pods.role(), Some(Role::TreeItem));
+            assert_eq!(pods.label(), Some("Pods"));
+            assert_eq!(pods.selected(), Some(false));
+
+            // As the design draws it, all of this fits its window: the last
+            // screen is on show without scrolling.
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(last.bottom() <= nav.bottom(), "{last:?} {nav:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_group_opens_on_its_heading_and_closes_on_it_again(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Network, 4 kinds, closed", cx)
+        });
+        see(cx, &opened, |window, cx| {
+            assert_eq!(headings(window)[3], "Network, open");
+            // Its screens come under it, after the group before.
+            let screens = screens(window);
+            let secrets = screens.iter().position(|s| s == "Secrets").unwrap();
+            assert_eq!(
+                screens[secrets + 1..secrets + 5],
+                ["Services", "Ingresses", "EndpointSlices", "NetworkPolicies"]
+            );
+            // An open group has no count to show.
+            assert!(!drawn(window, "nav").contains(&"4 kinds".to_string()));
+            // Opening a group opens no screen.
+            assert_eq!(tabs(window), ["Home"]);
+            open_screen(window, "Network, open", cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(headings(window)[3], "Network, 4 kinds, closed");
+            assert!(screens(window).iter().all(|screen| screen != "Services"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn with_every_group_open_the_last_screens_are_a_scroll_away(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        for closed in [
+            "Network, 4 kinds, closed",
+            "Storage, 3 kinds, closed",
+            "Access control, 5 kinds, closed",
+        ] {
+            see(cx, &opened, |window, cx| open_screen(window, closed, cx));
+        }
+        see(cx, &opened, |window, cx| {
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(last.bottom() > nav.bottom(), "{last:?} {nav:?}");
+            window.scroll("nav", ScrollDelta::Pixels(point(px(0.), px(-4000.))), cx);
+        });
+        see(cx, &opened, |window, _| {
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(last.bottom() <= nav.bottom(), "{last:?} {nav:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_arrow_keys_bring_a_screen_below_the_fold_into_view(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        for closed in [
+            "Network, 4 kinds, closed",
+            "Storage, 3 kinds, closed",
+            "Access control, 5 kinds, closed",
+        ] {
+            see(cx, &opened, |window, cx| open_screen(window, closed, cx));
+        }
+        // The clicks above left the keyboard somewhere of their own, so Tab
+        // until the navigation has it rather than count the stops.
+        let reached = (0..8).any(|_| {
+            see(cx, &opened, |window, cx| {
+                let nav = window.within("nav");
+                let reached = nav.find_all_by_role(Role::Tree)[0].focused() == Some(true);
+                if !reached {
+                    window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+                }
+                reached
+            })
+        });
+        assert!(reached, "Tab never reached the navigation");
+        see(cx, &opened, |window, cx| {
+            let below = screen(window, "Toolbox").bounds().top();
+            assert!(below > window.find("nav").bounds().bottom(), "{below:?}");
+            window.dispatch_keystroke(Keystroke::parse("end").unwrap(), cx);
+        });
+        see(cx, &opened, |window, _| {
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(
+                last.top() >= nav.top() && last.bottom() <= nav.bottom(),
+                "{last:?} {nav:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_opens_a_closed_group_from_its_heading(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let mut key = |key: &'static str| {
+            let key = Keystroke::parse(key).unwrap();
+            see(cx, &opened, |window, cx| {
+                window.dispatch_keystroke(key, cx);
+            })
+        };
+        // Past both clusters and Home to the navigation, which is one stop.
+        for _ in 0..4 {
+            key("tab");
+        }
+        key("home");
+        // Three headings and twelve screens lie above Network's heading.
+        for _ in 0..15 {
+            key("down");
+        }
+        key("enter");
+        see(cx, &opened, |window, _| {
+            assert_eq!(headings(window)[3], "Network, open");
+            assert!(screens(window).iter().any(|screen| screen == "Services"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_rows_of_the_navigation_are_as_close_as_the_design_draws_them(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            let nav = window.find("nav").bounds();
+            let overview = screen(window, "Overview").bounds();
+            let problems = screen(window, "Problems").bounds();
+            assert_eq!(overview.size.height, px(24.));
+            assert_eq!(problems.top() - overview.bottom(), px(1.));
+            // A row runs from the navigation's edge to 8px short of the page.
+            assert_eq!(
+                (overview.left(), overview.right()),
+                (nav.left(), nav.right() - px(8.))
+            );
+            // A heading stands a little clear of the group above it.
+            let heading = screen(window, "Workloads, open").bounds();
+            let above = screen(window, "Events").bounds();
+            assert_eq!(heading.top() - above.bottom(), px(7.));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_screen_that_is_not_built_yet_opens_and_says_so(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Nodes", cx);
+            assert_eq!(screen(window, "Nodes").selected(), Some(true));
+            assert_eq!(tabs(window), ["Nodes"]);
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Nodes is not in this build yet.")
+            );
+            // The cluster it would show is still named.
+            assert_eq!(window.find("cluster-name").label(), Some("beta"));
+        });
+    }
+
+    /// Wait for an answer from the backend's own threads, in real time.
+    fn until(cx: &mut TestAppContext, opened: &Opened, done: impl Fn(&mut Window) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, opened, |window, _| done(window)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the window never got there");
+    }
+
+    /// The pods on the page, each row as a screen reader reads it.
+    fn pod_rows(window: &mut Window) -> Vec<String> {
+        labels(window.within("page").find_all_by_role(Role::Row))
+            .into_iter()
+            .filter(|row| !row.is_empty())
+            .collect()
+    }
+
+    /// What a stand-in cluster answers: one pod, named after the cluster.
+    fn its_pod(asked: &Value) -> Value {
+        let cluster = asked["context"].as_str().unwrap();
+        pods(&[pod(
+            "payments",
+            &format!("api-of-{cluster}"),
+            "Running",
+            "Running",
+        )])
+    }
+
+    #[gpui_kit::test]
+    fn opening_pods_lists_the_pods_of_the_cluster_being_shown(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_pods(vec![], move |input| {
+                record.lock().unwrap().push(input.clone());
+                Ok(its_pod(input))
+            }))
+        });
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                pod_rows(window),
+                ["api-of-beta, payments, Running, 1/1, 0, 3d"]
+            );
+            assert_eq!(tabs(window), ["Pods"]);
+            assert_eq!(screen(window, "Pods").selected(), Some(true));
+        });
+        // By the name the backend lists the cluster under, in every
+        // namespace, and once: drawing the page again reads nothing again.
+        let beta = json!({ "context": "beta", "namespace": "" });
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            std::slice::from_ref(&beta)
+        );
+
+        // Another cluster's pods are another read.
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        until(cx, &opened, |window| {
+            pod_rows(window) == ["api-of-alpha, payments, Running, 1/1, 0, 3d"]
+        });
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [beta, json!({ "context": "alpha", "namespace": "" })]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_pods_table_reaches_the_edges_of_the_page(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        cx.update(|cx| cx.set_global(backend_listing_pods(vec![], |input| Ok(its_pod(input)))));
+        cx.executor().allow_parking();
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| {
+            let page = window.find("page").bounds();
+            let screen = window.find("pods").bounds();
+            // The one pixel is the page's own outline.
+            let edge = px(1.);
+            assert_eq!(
+                (screen.left(), screen.right(), screen.bottom()),
+                (
+                    page.left() + edge,
+                    page.right() - edge,
+                    page.bottom() - edge
+                )
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_that_arrives_after_another_cluster_was_chosen_is_never_shown(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        // `beta` does not answer until the test lets it.
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let answered = Arc::new(AtomicUsize::new(0));
+        let counted = answered.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_pods(vec![], move |input| {
+                if input["context"] == "beta" {
+                    held.lock().unwrap().recv().ok();
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(its_pod(input))
+            }))
+        });
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Pods", cx);
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Reading the pods of beta")
+            );
+            window.click("rail-0", cx);
+        });
+        let alphas = ["api-of-alpha, payments, Running, 1/1, 0, 3d"];
+        until(cx, &opened, |window| pod_rows(window) == alphas);
+
+        // Now `beta` answers, and its answer gets every chance to land.
+        release.send(()).unwrap();
+        for _ in 0..500 {
+            if answered.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(answered.load(Ordering::SeqCst), 2);
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        see(cx, &opened, |window, _| {
+            assert_eq!(pod_rows(window), alphas);
+            assert_eq!(window.find("cluster-name").label(), Some("alpha"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn home_on_the_rail_returns_from_a_screen(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Nodes", cx);
+            window.click("home", cx);
+            assert_eq!(tabs(window), ["Home"]);
+            assert_eq!(screen(window, "Nodes").selected(), Some(false));
+            assert_eq!(window.find("home").label(), Some("Home"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn choosing_another_cluster_keeps_the_screen_that_was_open(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Nodes", cx);
+            window.click("rail-0", cx);
+            assert_eq!(tabs(window), ["Nodes"]);
+            assert_eq!(window.find("cluster-name").label(), Some("alpha"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_status_bar_names_the_cluster_and_counts_them_and_claims_nothing_it_has_not_measured(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                drawn(window, "status"),
+                ["beta", "2 clusters in the kubeconfigs"]
+            );
+        });
+        let one = opened_with(cx, Map::new(), Ok(vec![cluster("/k/config", "alpha")]));
+        see(cx, &one, |window, _| {
+            assert_eq!(
+                drawn(window, "status"),
+                ["alpha", "1 cluster in the kubeconfigs"]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_that_could_not_be_read_are_reported_and_the_clusters_still_show(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, shell) = open(cx, Err("settings.json: expected value at line 1".into()));
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(Ok(two().into()), cx)));
+        see(cx, &(window, shell), |window, _| {
+            let problem = window.find("settings-problem");
+            assert_eq!(problem.role(), Some(Role::Status));
+            assert_eq!(
+                problem.label(),
+                Some("Saved settings could not be read, so defaults are shown: settings.json: expected value at line 1")
+            );
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+        });
+        let fine = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &fine, |window, _| {
+            assert!(window.try_find("settings-problem").is_none())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_that_could_not_be_read_offer_to_read_them_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&settings, "{ not json").unwrap();
+        let opened = open(cx, Err("settings.json: expected value at line 1".into()));
+        cx.update(|cx| cx.set_global(backend_with_settings(vec![], settings)));
+        // The click asks the backend, which answers from threads of its own.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |shell, cx| shell.loaded(Ok(two().into()), cx))
+        });
+
+        see(cx, &opened, |window, cx| {
+            assert_eq!(window.find("settings-retry").label(), Some("Try again"));
+            // A button must not make the bar taller than the design's.
+            assert_eq!(window.find("status").bounds().size.height, px(28.));
+            window.click("settings-retry", cx);
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Reading the kubeconfigs")
+            );
+        });
+        let fine = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &fine, |window, _| {
+            assert!(window.try_find("settings-retry").is_none())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_are_not_read_again_while_a_read_is_under_way(cx: &mut TestAppContext) {
+        // Two reads side by side can finish in either order, and the older
+        // one would put back the clusters it knew of.
+        let opened = open(cx, Err("settings.json: expected value at line 1".into()));
+        let retry_is_off = |window: &mut Window| window.find("settings-retry").disabled();
+
+        // Opened, and still reading.
+        see(cx, &opened, |window, cx| {
+            assert_eq!(retry_is_off(window), Some(true));
+            // There is no backend here, so a click that got through panics.
+            window.click("settings-retry", cx);
+        });
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |shell, cx| shell.loaded(Ok(two().into()), cx))
+        });
+        see(cx, &opened, |window, _| {
+            assert_ne!(retry_is_off(window), Some(true))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reading_again_reads_unread_settings_first_and_the_kubeconfig_files_they_name(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, added) = (dir.path().join("config"), dir.path().join("added.yaml"));
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&own, TWO_CLUSTERS).unwrap();
+        std::fs::write(
+            &added,
+            TWO_CLUSTERS
+                .replace("alpha", "gamma")
+                .replace("beta", "delta"),
+        )
+        .unwrap();
+        std::fs::write(&settings, "{ not json").unwrap();
+        let opened = open(cx, Err("what the first read said".into()));
+        cx.update(|cx| cx.set_global(backend_with_settings(vec![own], settings.clone())));
+        cx.executor().allow_parking();
+        let problem = |window: &mut Window| {
+            let notice = window.try_find("settings-problem")?;
+            Some(notice.label()?.to_string())
+        };
+
+        // Still unreadable: the clusters of the machine's own kubeconfigs
+        // show, and the reason is the one this read gave.
+        cx.update(|cx| opened.1.update(cx, |shell, cx| shell.load(cx)));
+        until(cx, &opened, |window| !marks(window).is_empty());
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta"]);
+            let said = problem(window).unwrap();
+            assert!(
+                said.contains("settings.json: key must be a string"),
+                "{said}"
+            );
+        });
+
+        // Repaired, as the current app does when it saves them again.
+        let saved = json!({ "srelens.kubeconfigFiles": [added.to_string_lossy()] });
+        std::fs::write(&settings, saved.to_string()).unwrap();
+        cx.update(|cx| opened.1.update(cx, |shell, cx| shell.load(cx)));
+        until(cx, &opened, |window| marks(window).len() == 4);
+        see(cx, &opened, |window, _| {
+            assert_eq!(mark_names(window), ["alpha", "beta", "gamma", "delta"]);
+            assert_eq!(problem(window), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_read_at_a_second_try_put_the_window_on_the_ground_they_name(
+        cx: &mut TestAppContext,
+    ) {
+        let (_window, shell) = open(cx, Err("settings.json: expected value at line 1".into()));
+        cx.update(|cx| theme::apply(Mode::Dark, cx));
+        let light = Map::from_iter([("fl-theme-v2".to_string(), json!({ "mode": "light" }))]);
+
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.settings_read(Ok(light), cx)));
+
+        cx.update(|cx| assert!(!Theme::global(cx).mode.is_dark()));
+    }
+
+    #[gpui_kit::test]
+    fn settings_read_at_a_second_try_set_the_request_timeout_they_name(cx: &mut TestAppContext) {
+        let (_window, shell) = open(cx, Err("settings.json: expected value at line 1".into()));
+        let saved = Map::from_iter([("srelens.requestTimeoutSecs".to_string(), json!(42))]);
+
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.settings_read(Ok(saved), cx)));
+
+        // No other test sets or reads it, so this one may look at the
+        // process's own.
+        assert_eq!(srelens_kube::connect::request_timeout_secs(), 42);
+    }
+
+    #[gpui_kit::test]
+    fn pods_are_asked_for_by_the_identity_of_the_cluster_and_shown_under_its_name(
+        cx: &mut TestAppContext,
+    ) {
+        // The name a cluster is listed under can mean another cluster once
+        // the kubeconfig files change; its pinned ID cannot.
+        let mut clusters = two();
+        clusters[1].pinned_id = Some("srelens-context:/k/config#beta".into());
+        let opened = opened_with(cx, Map::new(), Ok(clusters));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_pods(vec![], move |input| {
+                record.lock().unwrap().push(input.clone());
+                Ok(pods(&[]))
+            }))
+        });
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| {
+            window
+                .try_find("page-state")
+                .is_some_and(|state| state.label() == Some("No pods in any namespace of beta."))
+        });
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [json!({ "context": "srelens-context:/k/config#beta", "namespace": "" })]
+        );
+    }
+}

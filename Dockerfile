@@ -49,6 +49,9 @@ COPY apps/desktop/src-tauri apps/desktop/src-tauri
 # this the server build stops at "failed to load manifest for workspace
 # member /src/apps/tui".
 COPY apps/tui apps/tui
+# So is apps/gpui, the 1.5 window (#1172), for the same reason: loaded, never
+# built here.
+COPY apps/gpui apps/gpui
 # The sidecar protocol crate (#576) is a workspace member and a dependency of
 # srelens-plugin-host, so the build needs it as well as the whole workspace.
 COPY sdk/protocol sdk/protocol
