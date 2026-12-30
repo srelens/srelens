@@ -4,7 +4,14 @@
 //! Custom resources are not here. They are the cluster's own list, so they
 //! arrive with the screen that asks a cluster for it.
 
-use gpui_kit::assets::IconName;
+use gpui_kit::assets::{AllAssets, IconName};
+
+/// The icons the app loads. The kit's default set is about a hundred of
+/// them and leaves out most of the groups' icons below, and an icon that is
+/// not in the set draws as nothing, without a word.
+pub fn icons() -> AllAssets {
+    AllAssets
+}
 
 pub struct Group {
     pub label: &'static str,
@@ -110,3 +117,23 @@ pub const GROUPS: &[Group] = &[
         ],
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{icons, GROUPS};
+    use gpui_kit::assets::IconName;
+    use gpui_kit::AssetSource as _;
+
+    #[test]
+    fn every_icon_the_frame_draws_is_in_the_set_the_app_loads() {
+        // The groups' icons, and the home button's.
+        for icon in GROUPS
+            .iter()
+            .map(|group| group.icon)
+            .chain([IconName::House])
+        {
+            let path = icon.path();
+            assert!(matches!(icons().load(&path), Ok(Some(_))), "{path}");
+        }
+    }
+}

@@ -24,8 +24,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, rgb, App, ClickEvent, ElementId, FontWeight, Hsla, Role, SharedString,
-    StyleRefinement, Window,
+    div, list, px, rgb, App, ClickEvent, ElementId, FontWeight, Hsla, ListAlignment, ListState,
+    Role, SharedString, StyleRefinement, Window,
 };
 
 use crate::status::Tone;
@@ -189,27 +189,52 @@ const NAV_ROW: f32 = 24.;
 /// The rows of a navigation: the kit's menu with its keyboard (one tab stop,
 /// arrow keys among the rows, Enter to press one), a hairline between rows,
 /// and nothing of the kit's sidebar around it.
+///
+/// It fills what holds it and scrolls when the rows are taller. The rows are
+/// one item of a list because a list is what follows the keyboard: the menu
+/// asks for the row in focus to be shown, and only a list answers that.
 #[derive(IntoElement)]
 pub struct NavList {
     id: ElementId,
+    scroll: ListState,
     rows: Vec<SidebarMenuItem>,
 }
 
 impl NavList {
-    pub fn new(id: impl Into<ElementId>, rows: impl IntoIterator<Item = SidebarMenuItem>) -> Self {
+    /// `scroll` is where the list is scrolled to, kept by whoever draws it
+    /// from one frame to the next: [`NavList::scroll`] makes one.
+    pub fn new(
+        id: impl Into<ElementId>,
+        scroll: &ListState,
+        rows: impl IntoIterator<Item = SidebarMenuItem>,
+    ) -> Self {
         Self {
             id: id.into(),
+            scroll: scroll.clone(),
             rows: rows.into_iter().collect(),
         }
+    }
+
+    pub fn scroll() -> ListState {
+        ListState::new(1, ListAlignment::Top, px(1000.))
     }
 }
 
 impl RenderOnce for NavList {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        SidebarMenu::new()
-            .gap_px()
-            .children(self.rows)
-            .render(self.id, window, cx)
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let Self { id, scroll, rows } = self;
+        let menu = move |_: usize, window: &mut Window, cx: &mut App| {
+            SidebarMenu::new()
+                .w_full()
+                .gap_px()
+                .children(rows.clone())
+                .render(id.clone(), window, cx)
+                .into_any_element()
+        };
+        div()
+            .size_full()
+            .child(list(scroll.clone(), menu).size_full())
+            .vertical_scrollbar(&scroll)
     }
 }
 
@@ -607,8 +632,10 @@ mod tests {
         let window = alone(cx, || {
             div()
                 .w(px(228.))
+                .h(px(200.))
                 .child(NavList::new(
                     "kinds",
+                    &NavList::scroll(),
                     [
                         nav_heading("Config", IconName::File, true, 2),
                         nav_row("Secrets"),
