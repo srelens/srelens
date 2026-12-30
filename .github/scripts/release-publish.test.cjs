@@ -37,7 +37,7 @@ function enabled(id, { cancelled = false, branch = 'main', release = 'true', pub
   return runInNewContext(expression, { needs, github: { ref_name: branch }, success, always: () => true, cancelled: () => cancelled });
 }
 
-for (const id of ['homebrew', 'aur']) {
+for (const id of ['homebrew', 'winget', 'aur']) {
   test(`${id} publishes a completed stable release despite skipped release notes`, () => {
     assert.ok(ancestors(id).has('release-notes'), 'exercise the transitive skipped dependency');
     assert.equal(enabled(id), true);
@@ -57,7 +57,7 @@ test('every job downstream of artifact publication explicitly handles skipped an
     const parents = ancestors(id);
     return parents.has('publish-release') || parents.has('tui-publish');
   });
-  assert.ok(downstream.includes('homebrew') && downstream.includes('aur'));
+  assert.ok(['homebrew', 'winget', 'aur'].every(id => downstream.includes(id)));
   for (const id of downstream) {
     assert.match(jobs[id].condition, /\b(always|cancelled)\s*\(/, `${id} must not inherit implicit success()`);
   }
