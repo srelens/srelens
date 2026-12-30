@@ -491,10 +491,21 @@ mod tests {
         settings: Map<String, Value>,
         listed: Vec<ContextDto>,
     ) -> Opened {
+        let why = "/k/broken.yaml: did not find expected node content";
+        opened_unread(cx, settings, listed, why)
+    }
+
+    /// The frame after a read that says why some kubeconfigs went unread.
+    fn opened_unread(
+        cx: &mut TestAppContext,
+        settings: Map<String, Value>,
+        listed: Vec<ContextDto>,
+        why: &str,
+    ) -> Opened {
         let (window, shell) = open(cx, Ok(settings));
         let read = Clusters {
             listed,
-            unread: Some("/k/broken.yaml: did not find expected node content".into()),
+            unread: Some(why.into()),
         };
         cx.update(|cx| shell.update(cx, |shell, cx| shell.loaded(Ok(read), cx)));
         (window, shell)
@@ -881,6 +892,25 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(mark_names(window), ["alpha", "beta"]);
             assert!(window.try_find("partial-read").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_long_list_of_unread_kubeconfigs_leaves_try_again_and_the_page_in_reach(
+        cx: &mut TestAppContext,
+    ) {
+        let why = (1..=200)
+            .map(|n| format!("/home/dev/.kube/cluster-{n}.yaml"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let opened = opened_unread(cx, Map::new(), two(), &why);
+        see(cx, &opened, |window, _| {
+            let page = window.find("page").bounds();
+            let again = window.find("partial-read-retry").bounds();
+            assert!(again.bottom() <= page.bottom(), "{again:?} {page:?}");
+            // And what the page is for is still on it.
+            let facts = window.find("facts").bounds();
+            assert!(facts.top() < page.bottom(), "{facts:?} {page:?}");
         });
     }
 
