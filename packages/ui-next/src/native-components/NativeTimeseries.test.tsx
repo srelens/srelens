@@ -51,6 +51,21 @@ describe("Timeseries", () => {
     expect(readout()).toBe("");
     expect(plot.querySelector(".native-timeseries-crosshair")).toBeNull();
   });
+  it("keeps to the time pointed at when older samples drop out of the data", () => {
+    const { container, rerender } = render(<NativeComponent label="Pod CPU" payload={chart()}/>);
+    const readout = () => container.querySelector(".native-timeseries-readout")?.textContent ?? "";
+    fireEvent.pointerMove(screen.getByRole("img"), { clientX: 2000 });
+    expect(readout()).toContain(localized("api 0.6 cores"));
+    const rolled = (from: number) => chart({
+      times: [2, 3, 4, 5].slice(from).map(n => start + n * minute), range: { start: start + 2 * minute, end: start + 5 * minute },
+      series: [{ name: "api", values: [0.3, 0.6, 0.8, 0.9].slice(from) }],
+    });
+    rerender(<NativeComponent label="Pod CPU" payload={rolled(0)}/>);
+    expect(readout()).toContain(localized("api 0.6 cores"));
+    // The sample itself is gone, so there is nothing to read out.
+    rerender(<NativeComponent label="Pod CPU" payload={rolled(2)}/>);
+    expect(readout()).toBe("");
+  });
   it("reads out a figure as short as the legend's, and leaves every digit to the values table", () => {
     const long = 0.08617136269741163;
     const { container } = render(<NativeComponent label="Pod CPU" payload={chart({ series: [{ name: "web", values: [long, long, long, long] }] })}/>);

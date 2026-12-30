@@ -299,7 +299,10 @@ function Values({ data, id }: { data: NativeTimeseriesData; id: string }) {
 export function NativeTimeseries({ data }: { data: NativeTimeseriesData }) {
   const [ref, width] = useWidth(640);
   const [open, setOpen] = useState(false);
-  const [pointed, setPointed] = useState<number | null>(null);
+  // By time, not index: new data moves the samples, and an index with them.
+  const [at, setAt] = useState<number | null>(null);
+  const found = at === null ? -1 : data.times.indexOf(at);
+  const pointed = found < 0 ? null : found;
   const id = useId();
   const unit = unitName(data.unit);
   const title = `${data.label}${unit && ` (${unit})`}`;
@@ -308,18 +311,17 @@ export function NativeTimeseries({ data }: { data: NativeTimeseriesData }) {
   const summary = `${title}: ${data.series.length} series from ${format.format(data.range.start)} to ${format.format(data.range.end)}.`
     + (thresholds.length ? ` Thresholds: ${thresholds.map(threshold => `${threshold.label} ${threshold.direction} ${formatValue(threshold.value, data.unit)}`).join(", ")}.` : "")
     + " Exact values are in the values table.";
-  const at = pointed === null ? undefined : data.times[pointed];
   const reduced = data.times.length > MAX_DRAWN_POINTS;
   return <div className="native-timeseries">
     <div className="native-timeseries-title">
       <span>{title}</span>
       {/* The pointer's shortcut to what the values table says in full. */}
-      {at !== undefined && <span className="native-timeseries-readout" aria-hidden="true">
-        {sampleFormat(data.times).format(at)}
-        {data.series.map(entry => <span key={entry.name}>{"  "}{entry.name} <strong>{reading(entry.values[pointed!], data.unit)}</strong></span>)}
+      {pointed !== null && <span className="native-timeseries-readout" aria-hidden="true">
+        {sampleFormat(data.times).format(data.times[pointed])}
+        {data.series.map(entry => <span key={entry.name}>{"  "}{entry.name} <strong>{reading(entry.values[pointed], data.unit)}</strong></span>)}
       </span>}
     </div>
-    <div className="native-timeseries-frame" ref={ref}><Plot data={data} width={width} summary={summary} pointed={pointed} onPoint={setPointed}/></div>
+    <div className="native-timeseries-frame" ref={ref}><Plot data={data} width={width} summary={summary} pointed={pointed} onPoint={index => setAt(index === null ? null : data.times[index])}/></div>
     <Legend data={data}/>
     {reduced && <p className="native-timeseries-note">
       Drawn from {data.times.length.toLocaleString()} samples per series, reduced to at most {MAX_DRAWN_POINTS} points each;

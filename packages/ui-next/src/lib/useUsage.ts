@@ -67,6 +67,9 @@ async function readUsage(subject: UsageSubject): Promise<Outcome> {
   return { status: "ready", pods };
 }
 
+/** What is being drawn now, by subject, so that a detail's tiles and its Metrics tab read it once between them. */
+const shared = new Map<string, { users: number; asked: number; read?: Promise<Outcome> }>();
+
 /**
  * A subject's last hour of CPU and memory, kept moving while something draws
  * it (#1074, #154). `null` reads nothing.
@@ -79,12 +82,16 @@ async function readUsage(subject: UsageSubject): Promise<Outcome> {
  */
 export function useUsage(subject: UsageSubject | null): Usage {
   // The subject by value, so a caller may build it afresh on every render.
-  const id = subject && JSON.stringify(subject);
+  const id = subject && JSON.stringify([subject.kind, subject.context, subject.namespace, subject.name, subject.selector]);
   const [last, setLast] = useState<{ id: string; outcome: Outcome } | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!id) return;
+    const [kind, context, namespace, name, selector] = JSON.parse(id);
+    const own = shared.get(id) ?? { users: 0, asked: 0 };
+    own.users += 1;
+    shared.set(id, own);
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     // One read out at a time: the next is asked for only once this one has
@@ -96,13 +103,19 @@ export function useUsage(subject: UsageSubject | null): Usage {
       setLast({ id, outcome });
       timer = setTimeout(poll, USAGE_POLL_MS);
     };
-    const poll = () => {
-      readUsage(JSON.parse(id) as UsageSubject).then(settle, (e) => settle({ status: "error", error: String(e) }));
+    const poll = (fresh = false) => {
+      if (fresh || !own.read || Date.now() - own.asked >= USAGE_POLL_MS) {
+        own.asked = Date.now();
+        own.read = readUsage({ kind, context, namespace, name, selector: selector ?? undefined }).catch((e) => ({ status: "error", error: String(e) }));
+      }
+      void own.read.then(settle);
     };
-    poll();
+    poll(attempt > 0);
     return () => {
       live = false;
       clearTimeout(timer);
+      own.users -= 1;
+      if (own.users === 0) shared.delete(id);
     };
   }, [id, attempt]);
 
