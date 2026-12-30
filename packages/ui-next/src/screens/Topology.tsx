@@ -31,6 +31,8 @@ import {
   clampZoom,
   fit,
   fitTransform,
+  openTransform,
+  READABLE_ZOOM,
   hubCounts,
   layoutFlow,
   traceFrom,
@@ -447,7 +449,7 @@ function Canvas({
     view.current = next;
     if (layer.current) {
       layer.current.style.transform = `translate(${next.tx}px, ${next.ty}px) scale(${next.k})`;
-      layer.current.dataset.lod = next.k < 0.4 ? "far" : next.k < 0.7 ? "mid" : "near";
+      layer.current.dataset.lod = next.k < 0.4 ? "far" : next.k < READABLE_ZOOM ? "mid" : "near";
     }
     grid.current?.setAttribute(
       "patternTransform",
@@ -463,7 +465,7 @@ function Canvas({
 
   /**
    * Whenever the graph itself changes — a different namespace, a reload that
-   * added nodes — the view goes back to showing all of it. Holding a pan
+   * added nodes — the view goes back to where a graph opens. Holding a pan
    * across a graph that is no longer the same one leaves the reader looking at
    * empty space and wondering where the cluster went.
    *
@@ -486,7 +488,7 @@ function Canvas({
     const tryFit = () => {
       const box = node.getBoundingClientRect();
       if (!(box.width > 0) || !(box.height > 0)) return;
-      apply(fitTransform(layout, box));
+      apply(openTransform(layout, box));
       observer?.disconnect();
     };
     tryFit();
@@ -751,15 +753,19 @@ function Canvas({
           ))}
         </svg>
       </div>
-      <Zoom
-        readout={readout}
-        onZoom={(factor) => {
-          const box = frame.current?.getBoundingClientRect();
-          apply(zoomAt(view.current, factor, (box?.width ?? 0) / 2, (box?.height ?? 0) / 2));
-        }}
-        onFit={fitToFrame}
-      />
-      <Legend />
+      {/* One row, so the legend wraps beside the buttons and cannot cover them.
+          It takes no clicks itself: the graph runs on underneath. */}
+      <div className="pointer-events-none absolute inset-x-3 bottom-3 flex items-end justify-between gap-3">
+        <Zoom
+          readout={readout}
+          onZoom={(factor) => {
+            const box = frame.current?.getBoundingClientRect();
+            apply(zoomAt(view.current, factor, (box?.width ?? 0) / 2, (box?.height ?? 0) / 2));
+          }}
+          onFit={fitToFrame}
+        />
+        <Legend />
+      </div>
     </div>
   );
 }
@@ -1023,8 +1029,7 @@ const Node = memo(function Node({
  * The version this replaces drew the graph at 1:1 into a scrolling box, which
  * is fine for the eight nodes of a demo and useless for the two hundred of a
  * production namespace: there was no way to see the shape of the thing, only
- * to scroll around inside it. Fit is the button that matters and is why the
- * canvas opens on it.
+ * to scroll around inside it. Fit is the button that shows it whole.
  */
 function Zoom({
   readout,
@@ -1038,7 +1043,7 @@ function Zoom({
   onFit: () => void;
 }) {
   return (
-    <div className="absolute bottom-3 left-3 flex items-center gap-1 rounded-md border border-rule bg-surface/90 p-1">
+    <div className="pointer-events-auto flex shrink-0 items-center gap-1 rounded-md border border-rule bg-surface/90 p-1">
       <Button
         type="button"
         variant="text"
@@ -1110,7 +1115,7 @@ function Key({
  */
 function Legend() {
   return (
-    <ul className="absolute right-3 bottom-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md border border-rule bg-surface/90 px-2.5 py-1.5 text-[10px] uppercase text-faint">
+    <ul className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md border border-rule bg-surface/90 px-2.5 py-1.5 text-[10px] uppercase text-faint">
       <Key className="stroke-rule">Routes</Key>
       {/* Named for what it MEANS, not for how it is drawn: a reader has to know
           this edge is config rather than traffic, or the diagram overstates

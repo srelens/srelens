@@ -872,6 +872,33 @@ describe("Topology", () => {
     expect(screen.getByText("100%")).toBeDefined();
   });
 
+  it("opens a graph too big for the pane at a readable size, and leaves all of it to Fit", async () => {
+    const box = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({ width: 200, height: 100, left: 0, top: 0 } as DOMRect);
+    try {
+      render(<Topology />);
+      await screen.findByRole("button", { name: "Ingress web" });
+      expect(screen.getByText("70%")).toBeDefined();
+      expect(document.querySelector("[data-lod]")?.getAttribute("data-lod")).toBe("near");
+      await userEvent.click(screen.getByRole("button", { name: "Fit" }));
+      expect(screen.queryByText("70%")).toBeNull();
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it("keeps the legend off the zoom buttons", async () => {
+    // Placed apart, each on its own corner, the legend grew across a 1440px
+    // window and lay over Fit, which could not be pressed.
+    render(<Topology />);
+    const controls = (await screen.findByRole("button", { name: "Fit" })).parentElement!;
+    const legend = screen.getByText("Allowed by policy").closest("ul")!;
+    expect(legend.parentElement).toBe(controls.parentElement);
+    expect(legend.parentElement!.className).toMatch(/\bflex\b/);
+    for (const part of [controls, legend]) expect(part.className).not.toMatch(/\babsolute\b/);
+  });
+
   it("cuts a long name to the box, and keeps the whole of it reachable", async () => {
     // SVG text neither wraps nor clips, so a long host was drawn straight over
     // the next column.
