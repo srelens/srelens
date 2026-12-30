@@ -52,3 +52,22 @@ ignoreUntil = 2027-02-18
 id = "RUSTSEC-2023-0071"  # rsa -- Marvin timing sidechannel
 reason = "No fixed version of the rsa crate exists. Reached via openidconnect for OIDC token verification; srelens performs public-key signature verification, not RSA private-key decryption, so the key-recovery oracle does not apply."
 ignoreUntil = 2027-02-18
+
+# --- GPUI tree (srelens 1.5, apps/gpui): unmaintained, no fixed version -------
+# "Crate is unmaintained" notices with no CVE and no release to move to. They
+# clear when GPUI and the Linux desktop crates move off these upstream.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"  # ttf-parser
+reason = "Unmaintained; no fixed version exists. Reached via gpui and cosmic-text -> fontdb, the text rendering of srelens-gpui. Clears when GPUI moves to another font parser."
+ignoreUntil = 2027-02-18
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"  # zvariant
+reason = "Unmaintained as a standalone crate (merged into zbus 6); no fixed version exists. Reached on Linux via zbus 4 and 5, which the Tauri tree and GPUI's accessibility and portal crates (accesskit_unix, atspi, ashpd) pin. Clears when they move to zbus 6."
+ignoreUntil = 2027-02-18
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"  # zvariant_derive
+reason = "Unmaintained as a standalone crate (its macros moved into zbus 6); no fixed version exists. A build-time proc-macro of the zvariant listed above, reached the same way."
+ignoreUntil = 2027-02-18
