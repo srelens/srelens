@@ -28,14 +28,14 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, IconName, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, rgb, AnyElement, App, Context, Hsla, Role, SharedString, Window};
+use gpui_kit::{div, px, AnyElement, App, Context, Role, SharedString, Window};
 use serde_json::{Map, Value};
 use srelens_kube::contexts::ContextDto;
 
 use crate::backend::Backend;
+use crate::components::{ClusterMark, ErrorNotice, Facts, StateLine};
 use crate::nav::{self, Screen};
 use crate::settings::{self, Mark, Mode};
-use crate::theme::ink_on;
 
 /// How far a read of the kubeconfigs has got.
 enum Read {
@@ -142,10 +142,8 @@ impl Shell {
     }
 
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ring = cx.theme().ring;
         let marks = self.clusters().iter().enumerate().map(|(ix, cluster)| {
             let mark = self.mark(cluster, cx);
-            let ground: Hsla = rgb(mark.color).into();
             let is_current = Some(&cluster.stable_id) == self.current.as_ref();
             let id = cluster.stable_id.clone();
             Button::new(SharedString::from(format!("rail-{ix}")))
@@ -157,34 +155,11 @@ impl Shell {
                 .size(px(40.))
                 .p_0()
                 .rounded(px(12.))
-                .child(
-                    // The ring is the design's mark of the cluster being
-                    // shown; the navigation and the status bar name it in
-                    // words. It is drawn here and not as the button's own
-                    // border, which the kit repaints while the pointer is
-                    // over the button.
-                    h_flex()
-                        .size(px(36.))
-                        .flex_none()
-                        .rounded(px(10.))
-                        .justify_center()
-                        .border_2()
-                        .border_color(if is_current { ring } else { ring.opacity(0.) })
-                        .child(
-                            h_flex()
-                                .size(px(28.))
-                                .flex_none()
-                                .rounded(px(7.))
-                                .justify_center()
-                                .bg(ground)
-                                .child(
-                                    Label::new(mark.short)
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(ink_on(ground)),
-                                ),
-                        ),
-                )
+                // The ring on the mark is the design's sign of the cluster
+                // being shown; the navigation and the status bar name it in
+                // words. It is the mark's and not the button's own border,
+                // which the kit repaints while the pointer is over it.
+                .child(ClusterMark::new(mark.short, mark.color).chosen(is_current))
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(id.clone(), cx)))
         });
         v_flex()
@@ -258,40 +233,19 @@ impl Shell {
     }
 
     /// What the page is about, said once for the eye and for a screen reader.
-    fn state(text: impl Into<SharedString>, cx: &Context<Self>) -> AnyElement {
-        let text = text.into();
-        div()
-            .id("page-state")
-            .test_support()
-            .role(Role::Status)
-            .aria_label(text.clone())
-            .child(Label::new(text).text_color(cx.theme().muted_foreground))
-            .into_any_element()
+    fn state(text: impl Into<SharedString>) -> StateLine {
+        StateLine::new("page-state", text)
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let body = v_flex().flex_1().min_h_0().p_5().gap_3();
         let heading = |text: SharedString| Label::new(text).text_xl().font_semibold();
         match (&self.read, self.current(), self.screen) {
-            (Read::Reading, ..) => body.child(Self::state("Reading the kubeconfigs", cx)),
+            (Read::Reading, ..) => body.child(Self::state("Reading the kubeconfigs")),
             (Read::Failed(reason), ..) => body
                 .child(heading("Clusters".into()))
-                .child(Self::state("The kubeconfigs could not be read.", cx))
-                // Not the kit's Alert: the reason is the backend's own words
-                // and may be long, so it is drawn as plain text that wraps.
-                .child(
-                    div()
-                        .id("load-error")
-                        .test_support()
-                        .role(Role::Alert)
-                        .aria_label(reason.clone())
-                        .p_3()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().danger)
-                        .bg(cx.theme().danger.opacity(0.12))
-                        .child(Label::new(reason.clone())),
-                )
+                .child(Self::state("The kubeconfigs could not be read."))
+                .child(ErrorNotice::new("load-error", reason.clone()))
                 .child(
                     h_flex().child(
                         Button::new("retry")
@@ -302,14 +256,13 @@ impl Shell {
                 ),
             (Read::Done(_), None, _) => body.child(heading("Clusters".into())).child(Self::state(
                 "The kubeconfigs on this machine name no clusters.",
-                cx,
             )),
             (Read::Done(_), Some(_), Some(screen)) => body
                 .child(heading(screen.label.into()))
-                .child(Self::state(
-                    format!("{} is not in this build yet.", screen.label),
-                    cx,
-                ))
+                .child(Self::state(format!(
+                    "{} is not in this build yet.",
+                    screen.label
+                )))
                 .child(
                     Label::new("The screens are moving to this app one at a time.")
                         .text_color(cx.theme().muted_foreground),
@@ -319,36 +272,17 @@ impl Shell {
                     "" => "None set in the kubeconfig",
                     namespace => namespace,
                 };
-                let facts = [
-                    ("Context", cluster.name.as_str()),
-                    ("Server", cluster.server.as_str()),
-                    ("Namespace", namespace),
-                    ("Kubeconfig", cluster.source_file.as_str()),
-                    ("Authentication", cluster.auth_kind.as_str()),
-                ];
-                let muted = cx.theme().muted_foreground;
+                let facts = Facts::new("facts")
+                    .fact("Context", cluster.name.clone())
+                    .fact("Server", cluster.server.clone())
+                    .fact("Namespace", namespace.to_string())
+                    .fact("Kubeconfig", cluster.source_file.clone())
+                    .fact("Authentication", cluster.auth_kind.clone());
                 body.child(heading(self.mark(cluster, cx).name.into()))
                     .child(Self::state(
                         "Read from the kubeconfig. Nothing has connected to this cluster yet.",
-                        cx,
                     ))
-                    // A server address or a path is one long word: it runs on
-                    // and the block scrolls, it is never broken into lines.
-                    .child(
-                        v_flex()
-                            .id("facts")
-                            .gap_1p5()
-                            .pt_2()
-                            .overflow_x_scroll()
-                            .children(facts.map(|(label, value)| {
-                                h_flex()
-                                    .gap_4()
-                                    .child(
-                                        Label::new(label).w(px(120.)).flex_none().text_color(muted),
-                                    )
-                                    .child(Label::new(value.to_string()).whitespace_nowrap())
-                            })),
-                    )
+                    .child(div().pt_2().child(facts))
             }
         }
         .into_any_element()

@@ -1,0 +1,338 @@
+//! The app's own components: what the 1.5 design needs and GPUI Kit does not
+//! have.
+//!
+//! The rule for this module, and for every screen that follows (#1172): a
+//! piece of interface the kit does not provide is built here once, as a
+//! component any screen can use, and never inside the screen that first
+//! needed it. A component here
+//!
+//! - takes what it shows as plain values, and knows nothing of the frame, the
+//!   settings or the backend;
+//! - takes its colours from the kit's theme, so it follows light and dark;
+//! - says what it is to a screen reader, not only to the eye;
+//! - has its own tests below, drawn alone in a window.
+//!
+//! Reach for the kit first. Something belongs here only when the kit has no
+//! component for it, or has one that cannot do what the design asks.
+
+use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::{div, px, rgb, App, ElementId, Hsla, Role, SharedString, Window};
+
+use crate::theme::ink_on;
+
+/// A cluster's mark: its letters on its colour, with a ring when it is the
+/// cluster being shown.
+///
+/// It takes the same room with and without the ring, so choosing a cluster
+/// moves nothing. It is a picture: the control that holds it names the
+/// cluster.
+#[derive(IntoElement)]
+pub struct ClusterMark {
+    short: SharedString,
+    color: u32,
+    chosen: bool,
+}
+
+impl ClusterMark {
+    /// `color` is `0xRRGGBB`.
+    pub fn new(short: impl Into<SharedString>, color: u32) -> Self {
+        Self {
+            short: short.into(),
+            color,
+            chosen: false,
+        }
+    }
+
+    /// Whether this is the cluster being shown.
+    pub fn chosen(mut self, chosen: bool) -> Self {
+        self.chosen = chosen;
+        self
+    }
+}
+
+impl RenderOnce for ClusterMark {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ground: Hsla = rgb(self.color).into();
+        let ring = cx.theme().ring;
+        // The ring has its room whether or not it is drawn.
+        h_flex()
+            .size(px(36.))
+            .flex_none()
+            .rounded(px(10.))
+            .justify_center()
+            .border_2()
+            .border_color(if self.chosen { ring } else { ring.opacity(0.) })
+            .child(
+                h_flex()
+                    .size(px(28.))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .justify_center()
+                    .bg(ground)
+                    .child(
+                        Label::new(self.short)
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(ink_on(ground)),
+                    ),
+            )
+    }
+}
+
+/// One line saying what a page or a region is showing: that it is loading,
+/// that it is empty, what it was read from.
+#[derive(IntoElement)]
+pub struct StateLine {
+    id: ElementId,
+    text: SharedString,
+}
+
+impl StateLine {
+    pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+        }
+    }
+}
+
+impl RenderOnce for StateLine {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .id(self.id)
+            .test_support()
+            .role(Role::Status)
+            .aria_label(self.text.clone())
+            .child(Label::new(self.text).text_color(cx.theme().muted_foreground))
+    }
+}
+
+/// Why something failed, in the words of whatever failed.
+///
+/// Not the kit's `Alert`: a reason from a backend can be long, so it is
+/// drawn as plain text that wraps inside whatever holds it.
+#[derive(IntoElement)]
+pub struct ErrorNotice {
+    id: ElementId,
+    reason: SharedString,
+}
+
+impl ErrorNotice {
+    pub fn new(id: impl Into<ElementId>, reason: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl RenderOnce for ErrorNotice {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        div()
+            .id(self.id)
+            .test_support()
+            .role(Role::Alert)
+            .aria_label(self.reason.clone())
+            .p_3()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(danger)
+            .bg(danger.opacity(0.12))
+            .child(Label::new(self.reason))
+    }
+}
+
+/// Named facts about one thing, each name beside its value.
+///
+/// A value such as a server address or a path is one long word: it runs on
+/// and the list scrolls sideways, it is never broken into lines.
+#[derive(IntoElement)]
+pub struct Facts {
+    id: ElementId,
+    rows: Vec<(SharedString, SharedString)>,
+}
+
+impl Facts {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn fact(mut self, name: impl Into<SharedString>, value: impl Into<SharedString>) -> Self {
+        self.rows.push((name.into(), value.into()));
+        self
+    }
+}
+
+impl RenderOnce for Facts {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .id(self.id)
+            .test_support()
+            .gap_1p5()
+            .overflow_x_scroll()
+            .children(self.rows.into_iter().map(|(name, value)| {
+                h_flex()
+                    .gap_4()
+                    .child(Label::new(name).w(px(120.)).flex_none().text_color(muted))
+                    .child(Label::new(value).whitespace_nowrap())
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::base::test_support::texts;
+    use gpui_kit::base::Root;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::TestSupportExt as _;
+    use gpui_kit::{
+        div, px, size, AnyElement, App, AppContext, Context, Role, TestAppContext, Window,
+        WindowHandle,
+    };
+
+    use super::{ClusterMark, ErrorNotice, Facts, StateLine};
+
+    /// A window that draws whatever a test hands it, and nothing else: no
+    /// frame, no settings, no backend.
+    struct Alone(Box<dyn Fn() -> AnyElement>);
+
+    impl Render for Alone {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // Only as wide and as tall as what it holds.
+            div()
+                .id("holder")
+                .test_support()
+                .absolute()
+                .max_w(px(300.))
+                .child((self.0)())
+        }
+    }
+
+    fn alone(
+        cx: &mut TestAppContext,
+        draw: impl Fn() -> AnyElement + 'static,
+    ) -> WindowHandle<Root> {
+        cx.update(gpui_kit::init);
+        cx.open_window(size(px(600.), px(400.)), |window, cx| {
+            let view = cx.new(|_| Alone(Box::new(draw)));
+            Root::new(view, window, cx)
+        })
+    }
+
+    fn see<R>(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        look: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> R {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            look(window, cx)
+        })
+        .unwrap()
+    }
+
+    fn drawn(window: &Window) -> Vec<String> {
+        texts(window)
+            .iter()
+            .filter(|text| text.visible())
+            .map(|text| text.text().to_string())
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_cluster_mark_draws_its_letters_and_takes_the_same_room_chosen_or_not(
+        cx: &mut TestAppContext,
+    ) {
+        for chosen in [false, true] {
+            let window = alone(cx, move || {
+                ClusterMark::new("PE1", 0x3bb6a8)
+                    .chosen(chosen)
+                    .into_any_element()
+            });
+            see(cx, window, |window, _| {
+                assert_eq!(drawn(window), ["PE1"], "chosen: {chosen}");
+                assert_eq!(
+                    window.find("holder").bounds().size,
+                    size(px(36.), px(36.)),
+                    "chosen: {chosen}"
+                );
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_state_line_says_its_text_to_the_eye_and_to_a_screen_reader(cx: &mut TestAppContext) {
+        let window = alone(cx, || {
+            StateLine::new("pods-state", "No pods in this namespace.").into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let line = window.find("pods-state");
+            assert_eq!(line.role(), Some(Role::Status));
+            assert_eq!(line.label(), Some("No pods in this namespace."));
+            assert_eq!(drawn(window), ["No pods in this namespace."]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_error_notice_is_an_alert_and_a_long_reason_wraps_inside_what_holds_it(
+        cx: &mut TestAppContext,
+    ) {
+        let reason = "the server at https://prod-eu-1.example.test:6443 closed the connection \
+                      before it answered, after three attempts over thirty seconds";
+        let window = alone(cx, move || {
+            ErrorNotice::new("pods-error", reason).into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let notice = window.find("pods-error");
+            assert_eq!(notice.role(), Some(Role::Alert));
+            assert_eq!(notice.label(), Some(reason));
+            assert_eq!(drawn(window), [reason]);
+            // The holder is 300 wide at most: the reason took several lines
+            // and did not push past it.
+            let bounds = notice.bounds();
+            assert!(
+                bounds.size.width <= px(300.) && bounds.size.height > px(60.),
+                "{bounds:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn facts_put_each_name_beside_its_value_in_order_and_never_break_a_long_value(
+        cx: &mut TestAppContext,
+    ) {
+        let server = "https://a-very-long-cluster-name.eu-central-1.example.test:6443/with/a/path";
+        let window = alone(cx, move || {
+            Facts::new("facts")
+                .fact("Context", "prod-eu-1")
+                .fact("Server", server)
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(drawn(window), ["Context", "prod-eu-1", "Server", server]);
+            let rows = texts(window);
+            let [name, value, long_name, long_value] = &rows[..] else {
+                panic!("{} texts", rows.len())
+            };
+            assert_eq!(name.bounds().top(), value.bounds().top());
+            assert!(value.bounds().left() > name.bounds().right());
+            // Names share one column, so the values line up.
+            assert_eq!(value.bounds().left(), long_value.bounds().left());
+            // One line, though the holder is narrower than the address.
+            assert_eq!(long_value.bounds().size.height, name.bounds().size.height);
+            assert!(long_value.bounds().size.width > px(300.));
+            assert_eq!(long_name.bounds().top(), long_value.bounds().top());
+            assert!(window.find("facts").bounds().size.width <= px(300.));
+        });
+    }
+}

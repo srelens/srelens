@@ -3,6 +3,7 @@
 //! works here.
 
 pub mod backend;
+pub mod components;
 #[cfg(test)]
 mod fixtures;
 pub mod marks;
