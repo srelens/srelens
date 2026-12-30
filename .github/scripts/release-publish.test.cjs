@@ -37,7 +37,7 @@ function enabled(id, { cancelled = false, branch = 'main', release = 'true', pub
   return runInNewContext(expression, { needs, github: { ref_name: branch }, success, always: () => true, cancelled: () => cancelled });
 }
 
-for (const id of ['homebrew', 'aur']) {
+for (const id of ['homebrew', 'aur', 'snap']) {
   test(`${id} publishes a completed stable release despite skipped release notes`, () => {
     assert.ok(ancestors(id).has('release-notes'), 'exercise the transitive skipped dependency');
     assert.equal(enabled(id), true);

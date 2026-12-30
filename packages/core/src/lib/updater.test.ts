@@ -40,8 +40,16 @@ describe("checkForUpdate", () => {
       notes: "### Features\n- things",
       external: false,
       nixManaged: true,
+      snapManaged: false,
       elevates: true,
     });
+  });
+
+  it("says when snap owns the install", async () => {
+    invokeCommandMock.mockResolvedValue({ version: "0.2.0", current_version: "0.1.0", notes: null, external: true, snap_managed: true });
+    expect((await checkForUpdate("stable"))?.snapManaged).toBe(true);
+    invokeCommandMock.mockResolvedValue({ version: "0.2.0", current_version: "0.1.0", notes: null });
+    expect((await checkForUpdate("stable"))?.snapManaged).toBe(false);
   });
 
   it("treats a backend that says nothing about privileges as needing none", async () => {

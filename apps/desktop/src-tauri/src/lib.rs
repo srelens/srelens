@@ -31,6 +31,7 @@ pub mod mcp_watch;
 mod overview_snapshot;
 mod settings;
 mod sink;
+mod snap;
 mod terminal;
 pub mod vault;
 mod vault_biometric;

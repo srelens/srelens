@@ -1505,3 +1505,16 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
     secrets: inherit
+
+  # The desktop app on the Snap Store (#227), packed from the AppImage this
+  # release published. Stable only: `snap install` reads the stable channel.
+  snap:
+    needs: [version, build, publish-release]
+    # `!cancelled()` first, for the reason given on `homebrew` above.
+    if: ${{ !cancelled() && github.ref_name == 'main' && needs.publish-release.result == 'success' && needs.version.outputs.release == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/snap-publish.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+    secrets: inherit

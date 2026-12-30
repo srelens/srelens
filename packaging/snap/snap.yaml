@@ -1,0 +1,30 @@
+# The snap's metadata. build.sh fills in the version and packs this with the
+# contents of the release AppImage; README.md says why.
+name: srelens
+version: 0.0.0
+title: srelens
+summary: Kubernetes desktop workspace
+description: |
+  srelens is a local-first Kubernetes desktop workspace for SREs, platform
+  engineers and DevOps engineers. Browse live cluster resources, inspect
+  manifests and events, follow logs, open pod shells and port forwards,
+  manage Helm releases, and take confirmation-gated cluster actions from one
+  application.
+
+  srelens reads your kubeconfig and connects directly to the API server. It
+  runs the tools already on your machine: kubectl, helm, and the credential
+  plugins your kubeconfig names, such as aws, gcloud or kubelogin.
+license: MIT
+links:
+  website: [https://srelens.com]
+  source-code: [https://github.com/srelens/srelens]
+  issues: [https://github.com/srelens/srelens/issues]
+base: core24
+architectures: [amd64]
+grade: stable
+# srelens runs whatever credential plugin a kubeconfig names, from wherever it
+# is installed. A strict snap can start none of them.
+confinement: classic
+apps:
+  srelens:
+    command: launch
