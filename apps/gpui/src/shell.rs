@@ -32,7 +32,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, AnyElement, App, Context, Role, SharedString, Window};
+use gpui_kit::{div, px, AnyElement, App, Context, ListState, Role, SharedString, Window};
 use serde_json::{Map, Value};
 use srelens_kube::contexts::ContextDto;
 use std::collections::HashSet;
@@ -69,6 +69,8 @@ pub struct Shell {
     screen: Option<&'static Screen>,
     /// The groups of the navigation that show their heading alone, by label.
     closed: HashSet<&'static str>,
+    /// Where the navigation is scrolled to.
+    nav_scroll: ListState,
 }
 
 impl Shell {
@@ -91,6 +93,7 @@ impl Shell {
                 .filter(|group| !group.open)
                 .map(|group| group.label)
                 .collect(),
+            nav_scroll: NavList::scroll(),
         }
     }
 
@@ -268,18 +271,13 @@ impl Shell {
             .flex_none()
             .h_full()
             .children(title.map(|title| div().flex_none().px_2().pt_0p5().pb_2().child(title)))
-            // The rows scroll under the title when a window is too short for
-            // them, in the kit's scroll area so the arrow keys are followed.
-            .child(
-                div().flex_1().min_h_0().child(
-                    v_flex()
-                        .size_full()
-                        .pr_2()
-                        .pb_2p5()
-                        .child(NavList::new("screens", rows))
-                        .overflow_y_scrollbar(),
-                ),
-            )
+            // The rows scroll under the title when a window is too short
+            // for them.
+            .child(div().flex_1().min_h_0().pr_2().pb_2p5().child(NavList::new(
+                "screens",
+                &self.nav_scroll,
+                rows,
+            )))
     }
 
     /// What the page is about, said once for the eye and for a screen reader.
@@ -1226,6 +1224,44 @@ mod tests {
             let nav = window.find("nav").bounds();
             let last = screen(window, "Toolbox").bounds();
             assert!(last.bottom() <= nav.bottom(), "{last:?} {nav:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_arrow_keys_bring_a_screen_below_the_fold_into_view(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        for closed in [
+            "Network, 4 kinds, closed",
+            "Storage, 3 kinds, closed",
+            "Access control, 5 kinds, closed",
+        ] {
+            see(cx, &opened, |window, cx| open_screen(window, closed, cx));
+        }
+        // The clicks above left the keyboard somewhere of their own, so Tab
+        // until the navigation has it rather than count the stops.
+        let reached = (0..8).any(|_| {
+            see(cx, &opened, |window, cx| {
+                let nav = window.within("nav");
+                let reached = nav.find_all_by_role(Role::Tree)[0].focused() == Some(true);
+                if !reached {
+                    window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+                }
+                reached
+            })
+        });
+        assert!(reached, "Tab never reached the navigation");
+        see(cx, &opened, |window, cx| {
+            let below = screen(window, "Toolbox").bounds().top();
+            assert!(below > window.find("nav").bounds().bottom(), "{below:?}");
+            window.dispatch_keystroke(Keystroke::parse("end").unwrap(), cx);
+        });
+        see(cx, &opened, |window, _| {
+            let nav = window.find("nav").bounds();
+            let last = screen(window, "Toolbox").bounds();
+            assert!(
+                last.top() >= nav.top() && last.bottom() <= nav.bottom(),
+                "{last:?} {nav:?}"
+            );
         });
     }
 
