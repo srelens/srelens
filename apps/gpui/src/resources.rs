@@ -40,8 +40,15 @@
 //!   The filter keeps the rows that say what was typed in any column. Both
 //!   stay through a read. Which columns order the list, and by what, is the
 //!   kind's ([`crate::kinds::Column::order`]).
+//! - **More than one kind.** A screen that stands for more than one
+//!   ([`kinds::on`], Jobs and CronJobs) offers them in a row under the
+//!   heading, kit tabs. This screen stays the kind it was opened for: a
+//!   press says which kind was asked for ([`Switched`]) and whoever opened
+//!   the screen opens the other.
 //! - **Keyboard path.** Refresh and Try again are kit buttons and the filter
-//!   a kit input, so Tab reaches them; past the filter it reaches the table
+//!   a kit input, so Tab reaches them; the kinds of a screen that has more
+//!   than one are one stop before the filter, where the arrows go along
+//!   them and Enter asks for one; past the filter it reaches the table
 //!   and then each heading's control, which Enter presses. The namespace
 //!   picker comes before Refresh: Enter opens it, the arrows move in it,
 //!   Enter ticks, and Escape closes it with the keyboard still on it. In
@@ -53,6 +60,7 @@ use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
@@ -367,6 +375,12 @@ fn refused(reason: &str) -> bool {
 
 /// Said when the reader chooses namespaces: what is chosen now.
 impl EventEmitter<Chosen> for ResourceList {}
+
+/// Said when the reader asks for another kind of the same screen. The list
+/// stays the kind it is: whoever opened it opens the other.
+pub struct Switched(pub &'static Kind);
+
+impl EventEmitter<Switched> for ResourceList {}
 
 impl ResourceList {
     /// The screen for `kind` in `cluster`, saying its rows are being read.
@@ -766,12 +780,32 @@ impl Render for ResourceList {
                 )
                 .into_any_element(),
         };
+        // The kinds this screen stands for, when it stands for more than
+        // one, in a row of their own: the heading's has no room to spare in
+        // a narrow window. There over a failure too, so that one kind that
+        // cannot be read does not keep a reader from the other.
+        let beside: Vec<&'static Kind> = kinds::on(kind.screen).collect();
+        let switch = (beside.len() > 1).then(|| {
+            let shown = beside.iter().position(|one| std::ptr::eq(*one, kind));
+            let titles = beside.iter().map(|one| one.title);
+            let bar = TabBar::new("kinds")
+                .segmented()
+                .children(titles)
+                .selected_index(shown.unwrap_or(0))
+                .on_click(cx.listener(move |_, to: &usize, _, cx| {
+                    if Some(*to) != shown {
+                        cx.emit(Switched(beside[*to]))
+                    }
+                }));
+            h_flex().flex_none().px_5().child(bar)
+        });
         v_flex()
             .id("list")
             .test_support()
             .size_full()
             .gap_3()
             .child(head)
+            .children(switch)
             .child(body)
     }
 }
@@ -795,7 +829,7 @@ mod tests {
     };
     use serde_json::{json, Value};
 
-    use super::{phrase, refused, ResourceList};
+    use super::{phrase, refused, ResourceList, Switched};
     use crate::backend::Listed;
     use crate::components::Chosen;
     use crate::fixtures::{backend_listing_kinds, event, pod};
@@ -812,8 +846,17 @@ mod tests {
     /// The same, for a reader who chose `chosen` on this cluster before, and
     /// a cluster whose kubeconfig entry declares the namespace `declared`.
     fn open_on(cx: &mut TestAppContext, screen: &str, chosen: &[&str], declared: &str) -> Opened {
+        open_kind(cx, kinds::of(screen).unwrap(), chosen, declared)
+    }
+
+    /// The same, for a kind that is not the first of its screen.
+    fn open_kind(
+        cx: &mut TestAppContext,
+        kind: &'static crate::kinds::Kind,
+        chosen: &[&str],
+        declared: &str,
+    ) -> Opened {
         cx.update(gpui_kit::init);
-        let kind = kinds::of(screen).unwrap();
         let chosen = strings(chosen);
         let mut list = None;
         let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
@@ -2242,6 +2285,120 @@ mod tests {
             assert!(pane.top() <= rows[0].bounds().top());
             assert!(pane.top() > window.find("filter").bounds().bottom());
         });
+    }
+
+    /// The kinds the screen offers to switch between, and whether each is
+    /// the one shown.
+    fn offered_kinds(cx: &mut TestAppContext, opened: &Opened) -> Vec<(String, bool)> {
+        see(cx, opened, |window, _| {
+            let tabs = window.find_all_by_role(Role::Tab);
+            let tab = |tab: &gpui_kit::test::ElementSnapshot| {
+                let label = tab.label().unwrap_or_default().to_string();
+                (label, tab.selected() == Some(true))
+            };
+            tabs.iter().map(tab).collect()
+        })
+    }
+
+    fn press_kind(cx: &mut TestAppContext, opened: &Opened, title: &str) {
+        see(cx, opened, |window, cx| {
+            let tabs = window.find_all_by_role(Role::Tab);
+            let tab = tabs.iter().find(|tab| tab.label() == Some(title));
+            press(window, tab.expect("offered").bounds(), cx)
+        });
+    }
+
+    /// What the list says the reader switched to, each time it says so.
+    fn switched(cx: &mut TestAppContext, opened: &Opened) -> Rc<RefCell<Vec<&'static str>>> {
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let heard = said.clone();
+        cx.update(|cx| {
+            cx.subscribe(&opened.1, move |_, to: &Switched, _| {
+                heard.borrow_mut().push(to.0.capability)
+            })
+            .detach()
+        });
+        said
+    }
+
+    #[gpui_kit::test]
+    fn a_screen_of_two_kinds_offers_both_above_its_list_and_says_which_is_asked_for(
+        cx: &mut TestAppContext,
+    ) {
+        let jobs = open(cx, "jobs");
+        let shown =
+            |yes: bool, no: bool| vec![("Jobs".to_string(), yes), ("CronJobs".to_string(), no)];
+        assert_eq!(offered_kinds(cx, &jobs), shown(true, false));
+        see(cx, &jobs, |window, _| {
+            assert!(drawn(window).iter().any(|text| text == "Jobs"));
+            // Under the heading's row and over the filter, inside the page.
+            let tabs = window.find_all_by_role(Role::Tab);
+            let (first, last) = (tabs[0].bounds(), tabs[1].bounds());
+            assert!(first.top() >= window.find("namespaces").bounds().bottom());
+            assert!(last.bottom() <= window.find("filter").bounds().top());
+            let screen = window.find("list").bounds();
+            assert!(first.left() > screen.left() && last.right() < screen.right());
+        });
+        let said = switched(cx, &jobs);
+        // The one shown is nothing to switch to.
+        press_kind(cx, &jobs, "Jobs");
+        assert_eq!(*said.borrow(), [""; 0]);
+        press_kind(cx, &jobs, "CronJobs");
+        assert_eq!(*said.borrow(), ["k8s.listCronJobs"]);
+        // It says so and stays what it is: whoever opened it opens the other.
+        assert_eq!(offered_kinds(cx, &jobs), shown(true, false));
+
+        let cronjobs = kinds::on("jobs").nth(1).unwrap();
+        let cronjobs = open_kind(cx, cronjobs, &[], "");
+        assert_eq!(offered_kinds(cx, &cronjobs), shown(false, true));
+        see(cx, &cronjobs, |window, _| {
+            assert!(drawn(window)
+                .iter()
+                .any(|text| text == "Reading the CronJobs of kind-demo"));
+        });
+        let said = switched(cx, &cronjobs);
+        press_kind(cx, &cronjobs, "Jobs");
+        assert_eq!(*said.borrow(), ["k8s.listJobs"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_reaches_the_switch_between_kinds_and_presses_it(cx: &mut TestAppContext) {
+        let jobs = showing(cx, "jobs", Ok(vec![]));
+        let said = switched(cx, &jobs);
+        let focused = |cx: &mut TestAppContext| {
+            see(cx, &jobs, |window, _| {
+                let tabs = window.find_all_by_role(Role::Tab);
+                let focused = tabs.iter().find(|tab| tab.focused() == Some(true));
+                focused.and_then(|tab| tab.label().map(str::to_string))
+            })
+        };
+        for _ in 0..8 {
+            see(cx, &jobs, |window, cx| window.press("tab", cx));
+            if focused(cx).is_some() {
+                break;
+            }
+        }
+        // Tab stops on the kind that is shown, and the arrows go along.
+        assert_eq!(focused(cx).as_deref(), Some("Jobs"));
+        let press = |cx: &mut TestAppContext, key: &str| {
+            see(cx, &jobs, |window, cx| window.press(key, cx));
+        };
+        press(cx, "right");
+        assert_eq!(focused(cx).as_deref(), Some("CronJobs"));
+        assert_eq!(*said.borrow(), [""; 0]);
+        press(cx, "enter");
+        assert_eq!(*said.borrow(), ["k8s.listCronJobs"]);
+        // The switch is one stop: the next Tab leaves it.
+        press(cx, "tab");
+        assert_eq!(focused(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_screen_of_one_kind_offers_nothing_to_switch_to_and_is_laid_out_as_before(
+        cx: &mut TestAppContext,
+    ) {
+        let pods = showing(cx, "pods", Ok(two_pods()));
+        assert_eq!(offered_kinds(cx, &pods), []);
     }
 
     /// Four events as a cluster sends them: in no order.

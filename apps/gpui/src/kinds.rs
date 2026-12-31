@@ -22,14 +22,15 @@
 //! The cluster sends events in no order, so they start newest first
 //! ([`Kind::arrange`]).
 //!
-//! Not here yet: Jobs and CronJobs, which the design draws with the other
-//! workloads on one screen.
+//! **A screen can stand for more than one kind** ([`on`]): Jobs and
+//! CronJobs share the one the navigation calls by both names, and a reader
+//! switches between them above the list.
 
 use std::cmp::Ordering;
 
 use serde_json::Value;
 
-use crate::status::{node_status, phase_tone, pod_status, Tone};
+use crate::status::{cronjob_status, job_status, node_status, phase_tone, pod_status, Tone};
 
 pub struct Kind {
     /// The screen of the navigation this kind is the page of.
@@ -396,6 +397,21 @@ fn event_type(row: &Value) -> (String, Option<Tone>) {
     status(text(row, "type"), tone)
 }
 
+fn count(row: &Value, key: &str) -> i64 {
+    row.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn job(row: &Value) -> (String, Option<Tone>) {
+    let (word, tone) = job_status(count(row, "failed"), count(row, "active"));
+    (word.to_string(), Some(tone))
+}
+
+fn cronjob(row: &Value) -> (String, Option<Tone>) {
+    let suspended = row.get("suspended") == Some(&Value::Bool(true));
+    let (word, tone) = cronjob_status(suspended);
+    (word.to_string(), Some(tone))
+}
+
 fn node(row: &Value) -> (String, Option<Tone>) {
     let cordoned = row.get("unschedulable") == Some(&Value::Bool(true));
     let (word, tone) = node_status(text(row, "status"), cordoned);
@@ -465,9 +481,16 @@ fn default(row: &Value) -> (String, Option<Tone>) {
     }
 }
 
-/// The kind whose list is the page of `screen`, when it is a list.
+/// The kind whose list is the page of `screen`, when it is a list: the
+/// first of them, for a screen that stands for more than one.
 pub fn of(screen: &str) -> Option<&'static Kind> {
-    KINDS.iter().find(|kind| kind.screen == screen)
+    on(screen).next()
+}
+
+/// The kinds `screen` stands for, in the order a reader switches between
+/// them. Nearly every screen stands for one.
+pub fn on(screen: &str) -> impl Iterator<Item = &'static Kind> + '_ {
+    KINDS.iter().filter(move |kind| kind.screen == screen)
 }
 
 /// A storage quantity as a reader says it (`formatStorageSize` in
@@ -662,6 +685,47 @@ pub const KINDS: &[Kind] = &[
             plain("ready", "Ready", 80.),
             plain("upToDate", "Up-to-date", 100.),
             plain("available", "Available", 100.),
+            AGE,
+        ],
+        facts: &[],
+    },
+    // The current app orders these two by name, namespace and age alone.
+    // A Job's status is worded from two of its fields; the column is keyed
+    // by the one that decides it first.
+    Kind {
+        screen: "jobs",
+        title: "Jobs",
+        one: "job",
+        many: "jobs",
+        capability: "k8s.listJobs",
+        answer: "jobs",
+        namespaced: true,
+        columns: &[
+            NAME,
+            NAMESPACE,
+            plain("completions", "Completions", 120.).fixed(),
+            worded("failed", "Status", 130., job).fixed(),
+            plain("duration", "Duration", 110.).fixed(),
+            plain("owner", "Owner", 200.).fixed(),
+            AGE,
+        ],
+        facts: &[],
+    },
+    Kind {
+        screen: "jobs",
+        title: "CronJobs",
+        one: "CronJob",
+        many: "CronJobs",
+        capability: "k8s.listCronJobs",
+        answer: "cronjobs",
+        namespaced: true,
+        columns: &[
+            NAME,
+            NAMESPACE,
+            plain("schedule", "Schedule", 150.).fixed(),
+            worded("suspended", "State", 130., cronjob).fixed(),
+            plain("active", "Active", 90.).fixed(),
+            plain("lastSchedule", "Last run", 110.).fixed(),
             AGE,
         ],
         facts: &[],
@@ -910,7 +974,7 @@ mod tests {
 
     use std::cmp::Ordering;
 
-    use super::{age_seconds, of, storage_size, Order, KINDS};
+    use super::{age_seconds, of, on, storage_size, Order, KINDS};
     use crate::backend::Backend;
     use crate::nav;
     use crate::status::Tone::{self, Danger, Success, Warning};
@@ -920,7 +984,6 @@ mod tests {
     const OWN: &[&str] = &[
         "overview",
         "problems",
-        "jobs",
         "incidents",
         "topology",
         "access",
@@ -938,7 +1001,13 @@ mod tests {
         for screen in &screens {
             match of(screen.id) {
                 Some(kind) => {
-                    assert_eq!(kind.title, screen.label);
+                    // A screen is called what its kind is, or names each of
+                    // the kinds it stands for.
+                    let titles: Vec<_> = on(screen.id).map(|kind| kind.title).collect();
+                    match titles[..] {
+                        [_] => assert_eq!(kind.title, screen.label),
+                        _ => assert_eq!(titles.join(" and "), screen.label),
+                    }
                     assert!(!OWN.contains(&screen.id), "{} is both", screen.id);
                 }
                 None => assert!(OWN.contains(&screen.id), "{} opens nothing", screen.id),
@@ -973,6 +1042,13 @@ mod tests {
         if path.ends_with("/nodes") {
             item["status"] =
                 json!({ "addresses": [{ "type": "InternalIP", "address": "10.0.0.7" }] });
+        }
+        let run = json!({ "template": { "spec": { "containers": [] } } });
+        if path.ends_with("/jobs") {
+            item["spec"] = run.clone();
+        }
+        if path.ends_with("/cronjobs") {
+            item["spec"] = json!({ "schedule": "*/5 * * * *", "jobTemplate": { "spec": run } });
         }
         json!({ "apiVersion": "v1", "kind": "List", "metadata": {}, "items": [item] })
     }
@@ -1238,6 +1314,14 @@ mod tests {
                 ("nodes", "internalIp"),
                 ("namespaces", "labels"),
                 ("events", "message"),
+                ("jobs", "completions"),
+                ("jobs", "failed"),
+                ("jobs", "duration"),
+                ("jobs", "owner"),
+                ("jobs", "schedule"),
+                ("jobs", "suspended"),
+                ("jobs", "active"),
+                ("jobs", "lastSchedule"),
             ]
         );
     }
@@ -1331,6 +1415,101 @@ mod tests {
     }
 
     use crate::fixtures::event;
+
+    /// A Job as `k8s.listJobs` describes one.
+    fn job(failed: i64, active: i64) -> Value {
+        json!({
+            "name": "cart-sync-29978885", "namespace": "checkout", "completions": "1/1",
+            "active": active, "failed": failed, "duration": "7s", "owner": "cart-sync",
+            "created": "2026-12-31T09:55:00Z", "age": "5m", "createdAt": "2026-12-31T09:55:00Z",
+        })
+    }
+
+    /// A CronJob as `k8s.listCronJobs` describes one.
+    fn cronjob(suspended: bool) -> Value {
+        json!({
+            "name": "cart-sync", "namespace": "checkout", "schedule": "*/5 * * * *",
+            "suspended": suspended, "active": 0, "lastSchedule": "2m",
+            "created": "2026-10-24T08:00:00Z", "age": "67d", "createdAt": "2026-10-24T08:00:00Z",
+        })
+    }
+
+    #[test]
+    fn a_job_is_a_row_of_how_far_it_got_and_who_started_it() {
+        assert_eq!(
+            shown("jobs", job(0, 0)),
+            [
+                "cart-sync-29978885",
+                "checkout",
+                "1/1",
+                "Complete",
+                "7s",
+                "cart-sync",
+                "5m"
+            ]
+        );
+        assert_eq!(
+            cell("jobs", "failed", job(2, 1)),
+            ("Failed".to_string(), Some(Tone::Danger))
+        );
+        assert_eq!(
+            cell("jobs", "failed", job(0, 1)),
+            ("Active".to_string(), Some(Tone::Warning))
+        );
+        // One still running has no duration yet, and one nobody owns no owner.
+        let mut alone = job(0, 1);
+        alone["duration"] = json!("");
+        alone["owner"] = json!("");
+        assert_eq!(shown("jobs", alone)[4..6], ["—", "—"]);
+        assert_eq!(of("jobs").unwrap().about(&job(0, 0)), "Job · checkout");
+    }
+
+    #[test]
+    fn a_cronjob_is_a_row_of_its_schedule_and_whether_it_runs() {
+        let cronjobs = on("jobs").nth(1).expect("the second kind of the screen");
+        assert_eq!(cronjobs.title, "CronJobs");
+        let shown = |row: &Value| -> Vec<String> {
+            let cells = cronjobs.columns.iter().map(|column| column.show(row).0);
+            cells.collect()
+        };
+        assert_eq!(
+            shown(&cronjob(false)),
+            [
+                "cart-sync",
+                "checkout",
+                "*/5 * * * *",
+                "Active",
+                "0",
+                "2m",
+                "67d"
+            ]
+        );
+        let state = &cronjobs.columns[3];
+        assert_eq!(state.heading, "State");
+        assert_eq!(
+            state.show(&cronjob(true)),
+            ("Suspended".to_string(), Some(Tone::Neutral))
+        );
+        // One that never ran.
+        let mut new = cronjob(false);
+        new["lastSchedule"] = json!("");
+        assert_eq!(shown(&new)[5], "—");
+        assert_eq!(cronjobs.about(&new), "CronJob · checkout");
+    }
+
+    #[test]
+    fn a_screen_stands_for_one_kind_but_the_one_for_jobs_and_cronjobs() {
+        let titles = |screen: &str| -> Vec<_> { on(screen).map(|kind| kind.title).collect() };
+        assert_eq!(titles("jobs"), ["Jobs", "CronJobs"]);
+        assert_eq!(of("jobs").unwrap().title, "Jobs");
+        assert_eq!(titles("pods"), ["Pods"]);
+        assert_eq!(titles("overview"), [""; 0]);
+        // What a reader switches by is the capability, which no two share.
+        let mut asked: Vec<_> = KINDS.iter().map(|kind| kind.capability).collect();
+        asked.sort_unstable();
+        asked.dedup();
+        assert_eq!(asked.len(), KINDS.len());
+    }
 
     #[test]
     fn an_event_is_a_row_of_its_reason_and_what_it_is_about_with_a_warning_toned() {

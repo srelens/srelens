@@ -42,9 +42,9 @@ use crate::components::{
     nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
     StateLine,
 };
-use crate::kinds;
+use crate::kinds::{self, Kind};
 use crate::nav::{self, Screen};
-use crate::resources::ResourceList;
+use crate::resources::{ResourceList, Switched};
 use crate::settings::{self, Mark, Mode};
 use crate::theme;
 
@@ -79,14 +79,19 @@ pub struct Shell {
     /// A cluster's lists all open on its own, whatever the kind. For the
     /// session: this app saves nothing.
     scopes: HashMap<String, Vec<String>>,
+    /// The kind the reader switched to on a screen that stands for more
+    /// than one. It counts while that screen is the page, and again when
+    /// the reader comes back to it.
+    part: Option<&'static Kind>,
     /// The groups of the navigation that show their heading alone, by label.
     closed: HashSet<&'static str>,
     /// Where the navigation is scrolled to.
     nav_scroll: ListState,
 }
 
-/// What a list on the page was opened for: the kind's screen, what its
-/// cluster is asked by, and the cluster's name.
+/// What a list on the page was opened for: the capability its kind is
+/// read by, which no two kinds share, what its cluster is asked by, and the
+/// cluster's name.
 type Listed = (&'static str, String, String);
 
 impl Shell {
@@ -106,6 +111,7 @@ impl Shell {
             screen: None,
             list: None,
             scopes: HashMap::new(),
+            part: None,
             closed: nav::GROUPS
                 .iter()
                 .filter(|group| !group.open)
@@ -224,19 +230,22 @@ impl Shell {
                 // pinned ID whose cluster is gone. One that has none (a path
                 // that could not be made absolute) is asked by name.
                 let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
-                Some((screen.id, asks.clone(), cluster.name.clone()))
+                // The screen's kind: the one the reader switched to there,
+                // or its first.
+                let switched = self.part.filter(|kind| kind.screen == screen.id);
+                let kind = switched.or_else(|| kinds::of(screen.id));
+                kind.map(|kind| (kind, asks.clone(), cluster.name.clone()))
             }
             _ => None,
         };
 
-        let list = wanted.filter(|(screen, ..)| kinds::of(screen).is_some());
-        if self.list.as_ref().map(|(of, _)| of) != list.as_ref() {
+        let list = wanted.map(|(kind, asks, name)| ((kind.capability, asks, name), kind));
+        if self.list.as_ref().map(|(of, _)| of) != list.as_ref().map(|(of, _)| of) {
             // What a credential that may not list namespaces is shown.
             let declared = self.current().map(|cluster| cluster.namespace.clone());
             let declared = declared.unwrap_or_default();
-            self.list = list.map(|of| {
-                let (screen, asks, name) = of.clone();
-                let kind = kinds::of(screen).expect("kept only when it is a kind");
+            self.list = list.map(|(of, kind)| {
+                let (_, asks, name) = of.clone();
                 let chosen = self.scopes.get(&asks).cloned().unwrap_or_default();
                 let list = cx.new(|cx| {
                     let mut list = ResourceList::new(kind, name, asks.clone(), &chosen, window, cx)
@@ -246,6 +255,13 @@ impl Shell {
                 });
                 cx.subscribe(&list, move |this, _, chosen: &Chosen, _| {
                     this.scopes.insert(asks.clone(), chosen.0.clone());
+                })
+                .detach();
+                // The list stays the kind it is: the next frame opens the
+                // one it says was asked for.
+                cx.subscribe(&list, |this, _, to: &Switched, cx| {
+                    this.part = Some(to.0);
+                    cx.notify();
                 })
                 .detach();
                 (of, list)
@@ -1955,6 +1971,152 @@ mod tests {
             assert!(pane(cx).is_some());
             see(cx, &opened, |window, cx| window.press("escape", cx));
             assert_eq!(pane(cx), None);
+        }
+    }
+
+    /// The one screen that stands for two kinds: the frame opens the kind
+    /// the list says was asked for, on what the reader chose for the
+    /// cluster, and comes back to it.
+    #[gpui_kit::test]
+    fn the_screen_for_jobs_and_cronjobs_switches_between_them_on_what_the_reader_chose(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked: Arc<Mutex<Vec<(&'static str, Value)>>> = Arc::default();
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(move |kind, input| {
+                if kind.screen != "namespaces" {
+                    let asked = (kind.capability, input.clone());
+                    record.lock().unwrap().push(asked);
+                }
+                Ok(one_of(kind))
+            }))
+        });
+        cx.executor().allow_parking();
+        let last = || asked.lock().unwrap().last().cloned().unwrap();
+        let kinds = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| {
+                let tabs = window.within("list").find_all_by_role(Role::Tab);
+                let shown = tabs.iter().filter(|tab| tab.selected() == Some(true));
+                labels(shown.cloned().collect())
+            })
+        };
+        let press_kind = |cx: &mut TestAppContext, title: &str| {
+            see(cx, &opened, |window, cx| {
+                let tabs = window.within("list").find_all_by_role(Role::Tab);
+                let tab = tabs.iter().find(|tab| tab.label() == Some(title));
+                let at = tab.expect("offered").bounds().center();
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            })
+        };
+        let every = json!({ "context": "beta", "namespace": "" });
+        let chose = json!({ "context": "beta", "namespace": "a-namespace" });
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Jobs and CronJobs", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        assert_eq!(last(), ("k8s.listJobs", every));
+        assert_eq!(kinds(cx), ["Jobs"]);
+        choose(cx, &opened, "a-namespace");
+        until(cx, &opened, |_| last() == ("k8s.listJobs", chose.clone()));
+
+        press_kind(cx, "CronJobs");
+        until(cx, &opened, |_| last().0 == "k8s.listCronJobs");
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        assert_eq!(last(), ("k8s.listCronJobs", chose.clone()));
+        assert_eq!(kinds(cx), ["CronJobs"]);
+        assert_eq!(chosen(cx, &opened), "Namespaces: a-namespace");
+        see(cx, &opened, |window, _| {
+            assert_eq!(pod_rows(window).len(), 1);
+            let headings = window.within("page").find_all_by_role(Role::ColumnHeader);
+            assert!(labels(headings).contains(&"Schedule".to_string()));
+        });
+
+        // Another screen and back: the kind the reader left it on.
+        let read = asked.lock().unwrap().len();
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |_| last().0 == "k8s.listPods");
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Jobs and CronJobs", cx)
+        });
+        until(cx, &opened, |_| asked.lock().unwrap().len() == read + 2);
+        assert_eq!(last(), ("k8s.listCronJobs", chose.clone()));
+        assert_eq!(kinds(cx), ["CronJobs"]);
+        press_kind(cx, "Jobs");
+        until(cx, &opened, |_| last() == ("k8s.listJobs", chose.clone()));
+        assert_eq!(kinds(cx), ["Jobs"]);
+    }
+
+    /// The switch between kinds is one more row above the table: in the
+    /// frame, at the window the app opens with and at the smallest it
+    /// allows, it is in the page, and going from one kind to the other
+    /// moves nothing above the table.
+    #[gpui_kit::test]
+    fn the_switch_between_kinds_fits_the_page_and_moves_nothing_when_it_is_pressed(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        listing_kinds(cx);
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Jobs and CronJobs", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        let shown = |window: &mut Window| {
+            let tabs = window.within("list").find_all_by_role(Role::Tab);
+            let shown = tabs.into_iter().filter(|tab| tab.selected() == Some(true));
+            labels(shown.collect())
+        };
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            let mut above = Vec::new();
+            for kind in ["CronJobs", "Jobs"] {
+                see(cx, &opened, |window, cx| {
+                    let tabs = window.within("list").find_all_by_role(Role::Tab);
+                    let tab = tabs.iter().find(|tab| tab.label() == Some(kind));
+                    let at = tab.expect("offered").bounds().center();
+                    window.pointer_down(at, MouseButton::Left, cx);
+                    window.pointer_up(at, MouseButton::Left, cx);
+                });
+                until(cx, &opened, |window| {
+                    shown(window) == [kind] && !pod_rows(window).is_empty()
+                });
+                above.push(see(cx, &opened, |window, _| {
+                    let page = window.find("page").bounds();
+                    let inside = window.within("list");
+                    let tabs = inside.find_all_by_role(Role::Tab);
+                    let mut above = vec![
+                        inside.find_all_by_role(Role::ComboBox).remove(0).bounds(),
+                        inside.find("refresh").bounds(),
+                        inside.find("filter").bounds(),
+                    ];
+                    above.extend(tabs.iter().map(|tab| tab.bounds()));
+                    for one in &above {
+                        assert!(
+                            one.left() >= page.left() && one.right() <= page.right(),
+                            "{wide} {kind}: {one:?} outside {page:?}"
+                        );
+                    }
+                    let headings = inside.find_all_by_role(Role::ColumnHeader);
+                    let last = headings.last().unwrap();
+                    if wide > 1000. {
+                        // No column of either kind is off to the side in
+                        // the window the app opens with. In the smallest
+                        // the table scrolls sideways.
+                        assert_eq!(last.label(), Some("Age"));
+                        assert!(
+                            last.bounds().right() <= page.right(),
+                            "{kind}: {:?} {page:?}",
+                            last.bounds()
+                        );
+                    }
+                    // And where the table starts.
+                    (above, headings[0].bounds().origin)
+                }));
+            }
+            assert_eq!(above[0], above[1], "{wide}");
         }
     }
 

@@ -135,10 +135,43 @@ fn is_count(text: &str) -> bool {
         .is_some_and(|(done, of)| digits(done) && digits(of))
 }
 
+/// A Job's status word and tone (`jobStatus` in `k8sStatus.ts`), from how
+/// many of its pods failed and how many are running. One with neither is
+/// said to be complete, as the current app says it, whatever it completed.
+pub fn job_status(failed: i64, active: i64) -> (&'static str, Tone) {
+    match (failed, active) {
+        (1.., _) => ("Failed", Tone::Danger),
+        (_, 1..) => ("Active", Tone::Warning),
+        _ => ("Complete", Tone::Success),
+    }
+}
+
+/// A CronJob's state (`cronJobStatus`): suspended or not. How its runs
+/// went is said of the Jobs it made.
+pub fn cronjob_status(suspended: bool) -> (&'static str, Tone) {
+    match suspended {
+        true => ("Suspended", Tone::Neutral),
+        false => ("Active", Tone::Success),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Tone::{Danger, Neutral, Success, Warning};
-    use super::{node_status, phase_tone, pod_status, Tone};
+    use super::{cronjob_status, job_status, node_status, phase_tone, pod_status, Tone};
+
+    #[test]
+    fn a_job_has_failed_if_any_pod_did_and_is_else_active_or_complete() {
+        assert_eq!(job_status(1, 2), ("Failed", Danger));
+        assert_eq!(job_status(0, 2), ("Active", Warning));
+        assert_eq!(job_status(0, 0), ("Complete", Success));
+    }
+
+    #[test]
+    fn a_cronjob_is_suspended_or_active() {
+        assert_eq!(cronjob_status(true), ("Suspended", Neutral));
+        assert_eq!(cronjob_status(false), ("Active", Success));
+    }
 
     /// A row from before the backend sent kubectl's word.
     fn from_phase(phase: &str, waiting_reason: &str) -> (String, Tone) {
