@@ -285,9 +285,9 @@ impl ResourceList {
     /// Ask the backend for the cluster's rows and show them when they arrive.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.show(Read::Reading, Vec::new(), cx);
-        let listed = cx.global::<Backend>().list(self.kind, &self.asks);
+        let listed = cx.global::<Backend>().list(self.kind, &self.asks, &[]);
         cx.spawn(async move |this, cx| {
-            let result = listed.await;
+            let result = listed.await.map(|listed| listed.rows);
             // The reader may have left the screen, or chosen another cluster,
             // while the list was read: then there is nothing to show it on.
             this.update(cx, |this, cx| this.loaded(result, cx)).ok();

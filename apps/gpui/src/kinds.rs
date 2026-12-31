@@ -819,8 +819,9 @@ mod tests {
         let mut undated = Vec::new();
         for kind in KINDS {
             let rows = backend
-                .wait(backend.list(kind, "kind-demo"))
-                .unwrap_or_else(|error| panic!("{}: {error}", kind.screen));
+                .wait(backend.list(kind, "kind-demo", &[]))
+                .unwrap_or_else(|error| panic!("{}: {error}", kind.screen))
+                .rows;
             assert_eq!(rows.len(), 1, "{}", kind.screen);
             for column in kind.columns {
                 assert!(

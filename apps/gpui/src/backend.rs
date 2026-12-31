@@ -18,6 +18,15 @@ use srelens_kube::contexts::{ContextDto, ListContextsOut};
 
 use crate::kinds::Kind;
 
+/// What a read of a list came back with.
+#[derive(Debug, PartialEq)]
+pub struct Listed {
+    pub rows: Vec<Value>,
+    /// The chosen namespaces that could not be read, each with the cluster's
+    /// reason. The rows are those of the others.
+    pub unread: Vec<(String, String)>,
+}
+
 /// The part of `settings.get`'s answer this app reads. The registry keeps its
 /// own type for it private, and the rest of the answer describes the file.
 #[derive(serde::Deserialize)]
@@ -89,29 +98,74 @@ impl Backend {
         }
     }
 
-    /// The rows of `kind` in `cluster`, each as the capability describes it:
-    /// from every namespace, for a kind that lives in one. `cluster` is the
-    /// pinned ID [`Backend::clusters`] listed it with, which names that
-    /// cluster and no other; the name it is listed under also reads, but can
-    /// come to mean another cluster.
+    /// The rows of `kind` in `cluster`, each as the capability describes it.
+    ///
+    /// A kind that lives in a namespace is read from each of `namespaces`,
+    /// once, and the answers are put together in the order they were chosen
+    /// (the current app's `scopesFor`); with none chosen it is read from all
+    /// of them in one go. A namespace that could not be read is named in the
+    /// answer beside the rows of the others, and the read fails, with the
+    /// first reason, only when nothing could be read.
+    ///
+    /// `cluster` is the pinned ID [`Backend::clusters`] listed it with, which
+    /// names that cluster and no other; the name it is listed under also
+    /// reads, but can come to mean another cluster.
     pub fn list(
         &self,
         kind: &'static Kind,
         cluster: &str,
-    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send + 'static {
-        let mut input = json!({ "context": cluster });
-        if kind.namespaced {
-            // Every namespace: choosing some of them comes with the picker.
-            input["namespace"] = json!("");
+        namespaces: &[String],
+    ) -> impl Future<Output = Result<Listed, String>> + Send + 'static {
+        // What to ask for: the cluster, every namespace of it, or each one
+        // chosen.
+        let mut scopes: Vec<Option<String>> = Vec::new();
+        match (kind.namespaced, namespaces) {
+            (false, _) => scopes.push(None),
+            (true, []) => scopes.push(Some(String::new())),
+            (true, chosen) => {
+                for namespace in chosen.iter().cloned().map(Some) {
+                    if !scopes.contains(&namespace) {
+                        scopes.push(namespace);
+                    }
+                }
+            }
         }
-        let answered = self.call::<Value>(kind.capability, input);
+        // Every read is on its way before the first is waited for.
+        let reads: Vec<_> = scopes
+            .into_iter()
+            .map(|scope| {
+                let mut input = json!({ "context": cluster });
+                if let Some(namespace) = &scope {
+                    input["namespace"] = json!(namespace);
+                }
+                let read = self.call::<Value>(kind.capability, input);
+                (scope.unwrap_or_default(), read)
+            })
+            .collect();
         async move {
-            match answered.await?.get_mut(kind.answer).map(Value::take) {
-                Some(Value::Array(rows)) => Ok(rows),
-                _ => Err(format!(
-                    "{} answered without its {}",
-                    kind.capability, kind.answer
-                )),
+            let asked = reads.len();
+            let mut listed = Listed {
+                rows: Vec::new(),
+                unread: Vec::new(),
+            };
+            for (namespace, read) in reads {
+                let rows = read.await.and_then(|mut answer| {
+                    match answer.get_mut(kind.answer).map(Value::take) {
+                        Some(Value::Array(rows)) => Ok(rows),
+                        _ => Err(format!(
+                            "{} answered without its {}",
+                            kind.capability, kind.answer
+                        )),
+                    }
+                });
+                match rows {
+                    Ok(rows) => listed.rows.extend(rows),
+                    Err(reason) => listed.unread.push((namespace, reason)),
+                }
+            }
+            match listed.unread.len() == asked {
+                true => Err(listed.unread.remove(0).1),
+                false => Ok(listed),
             }
         }
     }
@@ -169,8 +223,8 @@ mod tests {
     use srelens_capability::Registry;
     use srelens_kube::client_cache::ClientCache;
 
-    use super::Backend;
-    use crate::fixtures::{backend_listing_pods, pod, pods};
+    use super::{Backend, Listed};
+    use crate::fixtures::{backend_listing_kinds, backend_listing_pods, pod, pods};
     use crate::kinds::{self, Kind};
     use srelens_kube::contexts::ContextDto;
 
@@ -315,7 +369,9 @@ users:
             ]))
         });
 
-        let rows = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap();
+        let rows = read(&backend, |b| b.list(pods_kind(), "kind-demo", &[]))
+            .unwrap()
+            .rows;
 
         assert_eq!(
             *asked.lock().unwrap(),
@@ -348,11 +404,128 @@ users:
         kinds::of("pods").unwrap()
     }
 
+    fn chosen(namespaces: &[&str]) -> Vec<String> {
+        namespaces.iter().map(|one| one.to_string()).collect()
+    }
+
+    /// A cluster where each namespace has one pod, named after it, and
+    /// `refused` may not be read. Answers with what it was asked, in order.
+    fn a_pod_in_each(refused: &'static [&'static str]) -> (Backend, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        let backend = backend_listing_pods(vec![], move |input| {
+            let namespace = input["namespace"].as_str().unwrap().to_string();
+            record.lock().unwrap().push(namespace.clone());
+            match refused.contains(&namespace.as_str()) {
+                true => Err(format!("pods is forbidden in {namespace}")),
+                false => Ok(pods(&[pod(
+                    &namespace,
+                    &format!("{namespace}-pod"),
+                    "Running",
+                    "Running",
+                )])),
+            }
+        });
+        (backend, asked)
+    }
+
+    fn names(listed: &Listed) -> Vec<&str> {
+        listed
+            .rows
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_list_of_chosen_namespaces_asks_for_each_once_and_puts_the_answers_together() {
+        let (backend, asked) = a_pod_in_each(&[]);
+
+        let listed = read(&backend, |b| {
+            b.list(
+                pods_kind(),
+                "kind-demo",
+                &chosen(&["payments", "checkout", "payments"]),
+            )
+        })
+        .unwrap();
+
+        // In the order they were chosen, whichever answered first.
+        assert_eq!(names(&listed), ["payments-pod", "checkout-pod"]);
+        assert_eq!(listed.unread, []);
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, ["checkout", "payments"]);
+    }
+
+    #[test]
+    fn a_namespace_that_could_not_be_read_is_named_beside_the_rows_of_the_others() {
+        let (backend, _) = a_pod_in_each(&["checkout", "batch"]);
+
+        let listed = read(&backend, |b| {
+            b.list(
+                pods_kind(),
+                "kind-demo",
+                &chosen(&["checkout", "payments", "batch"]),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(names(&listed), ["payments-pod"]);
+        assert_eq!(
+            listed.unread,
+            [
+                (
+                    "checkout".to_string(),
+                    "pods is forbidden in checkout".to_string()
+                ),
+                (
+                    "batch".to_string(),
+                    "pods is forbidden in batch".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_fails_only_when_no_chosen_namespace_could_be_read_and_gives_the_first_reason() {
+        let (backend, _) = a_pod_in_each(&["checkout", "batch"]);
+
+        let error = read(&backend, |b| {
+            b.list(pods_kind(), "kind-demo", &chosen(&["checkout", "batch"]))
+        })
+        .unwrap_err();
+
+        assert_eq!(error, "pods is forbidden in checkout");
+    }
+
+    #[test]
+    fn a_kind_that_lives_in_no_namespace_is_asked_for_once_whatever_is_chosen() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        let backend = backend_listing_kinds(move |kind, input| {
+            record.lock().unwrap().push(input.clone());
+            Ok(json!({ kind.answer: [{ "name": "node-a" }] }))
+        });
+
+        let listed = read(&backend, |b| {
+            b.list(
+                kinds::of("nodes").unwrap(),
+                "kind-demo",
+                &chosen(&["payments", "checkout"]),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(names(&listed), ["node-a"]);
+        assert_eq!(*asked.lock().unwrap(), [json!({ "context": "kind-demo" })]);
+    }
+
     #[test]
     fn an_answer_without_the_kinds_rows_is_a_failure_not_an_empty_list() {
         let backend = backend_listing_pods(vec![], |_| Ok(json!({ "items": [] })));
 
-        let error = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap_err();
+        let error = read(&backend, |b| b.list(pods_kind(), "kind-demo", &[])).unwrap_err();
 
         assert_eq!(error, "k8s.listPods answered without its pods");
     }
@@ -363,7 +536,7 @@ users:
             Err("pods is forbidden: User \"dev\" cannot list resource \"pods\"".into())
         });
 
-        let error = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap_err();
+        let error = read(&backend, |b| b.list(pods_kind(), "kind-demo", &[])).unwrap_err();
 
         assert_eq!(
             error,
@@ -395,7 +568,9 @@ users:
             requests
         });
 
-        let rows = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap();
+        let rows = read(&backend, |b| b.list(pods_kind(), "kind-demo", &[]))
+            .unwrap()
+            .rows;
 
         let asked: Vec<_> = requests
             .lock()
@@ -405,6 +580,20 @@ users:
             .collect();
         assert_eq!(asked, ["/api/v1/pods"]);
         assert_eq!(rows.len(), 1);
+
+        // A chosen namespace is asked for where the cluster keeps it.
+        requests.lock().unwrap().clear();
+        read(&backend, |b| {
+            b.list(pods_kind(), "kind-demo", &chosen(&["payments"]))
+        })
+        .unwrap();
+        let asked: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(asked, ["/api/v1/namespaces/payments/pods"]);
         // As the list shows it: the columns of the kind, in order, bar the
         // age, which moves.
         let shown: Vec<_> = pods_kind()
