@@ -29,11 +29,13 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::SelectionKey;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, SharedString, Window};
 use serde_json::Value;
+use std::hash::{Hash as _, Hasher as _};
 
 use crate::backend::Backend;
 use crate::components::{ReadFailure, StateLine, StatusMark};
@@ -57,6 +59,9 @@ struct Row {
     order: Vec<Order>,
     /// Everything the row shows, in small letters: what a filter looks in.
     said: String,
+    /// Which resource this is, whatever row it is shown in: its namespace
+    /// and name, hashed.
+    id: u64,
 }
 
 impl Row {
@@ -67,7 +72,11 @@ impl Row {
         };
         let cells: Vec<(SharedString, Option<Tone>)> = kind.columns.iter().map(cell).collect();
         let said: Vec<String> = cells.iter().map(|(text, _)| text.to_lowercase()).collect();
+        let named = |key: &str| resource.get(key).and_then(Value::as_str);
+        let mut id = std::hash::DefaultHasher::new();
+        (named("namespace"), named("name")).hash(&mut id);
         Self {
+            id: id.finish(),
             // A line apart, so no filter matches across two cells.
             said: said.join("\n"),
             cells,
@@ -177,6 +186,11 @@ impl TableDelegate for Rows {
         }
     }
 
+    /// The kit follows a picked row by this through its own ordering.
+    fn row_key(&self, row_ix: usize, _: &App) -> Option<SelectionKey> {
+        Some(self.row(row_ix).id.into())
+    }
+
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
         Some(self.row(row_ix).cells[col_ix].0.clone())
     }
@@ -246,13 +260,7 @@ impl ResourceList {
         cx.subscribe(&filter, |this, filter, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let typed = filter.read(cx).value().trim().to_string();
-                this.table.update(cx, |table, cx| {
-                    let shown = table.delegate_mut();
-                    shown.filter = typed;
-                    shown.arrange();
-                    cx.notify();
-                });
-                cx.notify();
+                this.rearrange(cx, |rows| rows.filter = typed);
             }
         })
         .detach();
@@ -263,7 +271,13 @@ impl ResourceList {
             read: Read::Reading,
             // With more than one column to order by, the kit also lets the
             // keyboard reach a heading's control.
-            table: cx.new(|cx| TableState::new(rows, window, cx).multi_sort(true)),
+            // A press on a heading orders the list. It does not pick the
+            // column, which would also let go of the row the reader picked.
+            table: cx.new(|cx| {
+                TableState::new(rows, window, cx)
+                    .multi_sort(true)
+                    .col_selectable(false)
+            }),
             filter,
         }
     }
@@ -296,11 +310,31 @@ impl ResourceList {
     fn show(&mut self, read: Read, rows: Vec<Row>, cx: &mut Context<Self>) {
         let reading = matches!(read, Read::Reading);
         self.read = read;
-        self.table.update(cx, |table, cx| {
-            let shown = table.delegate_mut();
+        self.rearrange(cx, |shown| {
             shown.read = rows;
             shown.reading = reading;
-            shown.arrange();
+        });
+    }
+
+    /// Change what the rows shown are worked out from, and work them out
+    /// again. The row the reader picked is the one picked after, when it is
+    /// still shown, and nothing is picked in its place when it is not.
+    fn rearrange(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Rows)) {
+        self.table.update(cx, |table, cx| {
+            let rows = table.delegate();
+            let picked = table
+                .selected_row()
+                .filter(|&row| row < rows.shown.len())
+                .map(|row| rows.row(row).id);
+            let rows = table.delegate_mut();
+            change(rows);
+            rows.arrange();
+            let now =
+                picked.and_then(|id| (0..rows.shown.len()).find(|&row| rows.row(row).id == id));
+            match now {
+                Some(row) => table.set_selected_row(row, cx),
+                None => table.clear_selection(cx),
+            }
             cx.notify();
         });
         cx.notify();
@@ -405,14 +439,15 @@ mod tests {
 
     use gpui_kit::base::test_support::texts;
     use gpui_kit::base::Root;
-    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
     use gpui_kit::{
-        px, size, App, AppContext, Entity, Modifiers, Role, TestAppContext, Window, WindowHandle,
+        px, size, App, AppContext, Entity, Modifiers, MouseButton, Role, TestAppContext, Window,
+        WindowHandle,
     };
     use serde_json::{json, Value};
 
     use super::ResourceList;
-    use crate::fixtures::backend_listing_kinds;
+    use crate::fixtures::{backend_listing_kinds, pod};
     use crate::kinds;
 
     type Opened = (WindowHandle<Root>, Entity<ResourceList>);
@@ -592,6 +627,106 @@ mod tests {
                 assert!(words.iter().any(|drawn| drawn == word), "{word}: {words:?}");
             }
             assert_eq!(label(window, "list-count").as_deref(), Some("3 nodes"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pods_are_a_list_like_any_other_with_kubectls_word_for_each(cx: &mut TestAppContext) {
+        // A row from a backend that sends no kubectl word: the word is worked
+        // out as the current app does.
+        let mut creating = pod("batch", "import-x2k", "Pending", "");
+        creating["waitingReason"] = json!("ContainerCreating");
+        let opened = showing(
+            cx,
+            "pods",
+            Ok(vec![
+                pod("payments", "api-7d9", "Running", "Running"),
+                pod("payments", "legacy-4wc", "Running", "CrashLoopBackOff"),
+                creating,
+            ]),
+        );
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                rows(window),
+                [
+                    "api-7d9, payments, Running, 1/1, 0, 3d",
+                    "legacy-4wc, payments, CrashLoopBackOff, 0/1, 7, 3d",
+                    "import-x2k, batch, ContainerCreating, 0/1, 7, 3d",
+                ]
+            );
+            let columns: Vec<_> = window
+                .find_all_by_role(Role::ColumnHeader)
+                .iter()
+                .map(|column| column.label().unwrap_or_default().to_string())
+                .collect();
+            assert_eq!(
+                columns,
+                ["Name", "Namespace", "Status", "Ready", "Restarts", "Age"]
+            );
+            // The status is drawn as its word, after its dot.
+            let words = drawn(window);
+            for word in ["Running", "CrashLoopBackOff", "ContainerCreating"] {
+                assert!(words.iter().any(|drawn| drawn == word), "{word}: {words:?}");
+            }
+            assert!(words.iter().any(|drawn| drawn == "Pods"));
+            assert_eq!(label(window, "list-count").as_deref(), Some("3 pods"));
+        });
+    }
+
+    /// The names of the rows that are picked.
+    fn picked(window: &mut Window) -> Vec<String> {
+        window
+            .find_all_by_role(Role::Row)
+            .iter()
+            .filter(|row| row.selected() == Some(true))
+            .filter_map(|row| row.label())
+            .map(|row| row.split(", ").next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_row_a_reader_picked_is_still_the_one_picked_when_the_rows_move(cx: &mut TestAppContext) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        see(cx, &opened, |window, cx| {
+            let api = window
+                .find_all_by_role(Role::Row)
+                .iter()
+                .find(|row| row.label().is_some_and(|label| label.starts_with("api, ")))
+                .map(|row| row.bounds().center())
+                .unwrap();
+            window.pointer_down(api, MouseButton::Left, cx);
+            window.pointer_up(api, MouseButton::Left, cx);
+        });
+        see(cx, &opened, |window, cx| {
+            assert_eq!(picked(window), ["api"]);
+            // Put in order, the second row is another deployment.
+            window.click(("icon-sort", 0usize), cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["web", "cart", "api"]);
+            assert_eq!(picked(window), ["api"]);
+        });
+        // Narrowed to it, it is the first row.
+        filter(cx, &opened, "pay");
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["api"]);
+            assert_eq!(picked(window), ["api"]);
+        });
+        see(cx, &opened, |window, cx| window.click("clean", cx));
+        see(cx, &opened, |window, _| assert_eq!(picked(window), ["api"]));
+        // New rows, with one before it.
+        let mut more = three();
+        more.push(deployment("payments", "zebra", "1/1"));
+        cx.update(|cx| opened.1.update(cx, |list, cx| list.loaded(Ok(more), cx)));
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["zebra", "web", "cart", "api"]);
+            assert_eq!(picked(window), ["api"]);
+        });
+        // Narrowed away from it, nothing else is picked in its place.
+        filter(cx, &opened, "checkout");
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["web", "cart"]);
+            assert!(picked(window).is_empty());
         });
     }
 
