@@ -129,6 +129,87 @@ pub fn pods(pods: &[Value]) -> Value {
     json!({ "pods": pods })
 }
 
+/// What the overview reads besides lists.
+const OVERVIEW_READS: [&str; 4] = [
+    "k8s.clusterInfo",
+    "k8s.clusterFacts",
+    "k8s.podOverview",
+    "k8s.countResources",
+];
+
+/// A backend where `answer` stands in for the clusters, for everything the
+/// overview reads and every list of the table: it is given the capability
+/// and what it was asked, and says what comes back. No test connects.
+pub fn backend_answering(
+    answer: impl Fn(&'static str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+) -> Backend {
+    let mut registry = registry_over(vec![]);
+    let answer = std::sync::Arc::new(answer);
+    let lists = KINDS.iter().map(|kind| kind.capability);
+    for capability in OVERVIEW_READS.into_iter().chain(lists) {
+        let answer = answer.clone();
+        registry.register(Capability::read_only(
+            capability,
+            "stands in for a cluster",
+            move |asked| {
+                let answer = answer.clone();
+                async move { answer(capability, &asked).map_err(CapabilityError::Handler) }
+            },
+        ));
+    }
+    Backend::new(registry).unwrap()
+}
+
+/// What a small cluster in good order but for two pods answers the overview
+/// with, for [`backend_answering`]: three nodes, 38 pods, and no rows in any
+/// other list.
+pub fn a_cluster(capability: &'static str, asked: &Value) -> Result<Value, String> {
+    let pod = |name: &str, phase: &str, status: &str| {
+        json!({ "name": name, "namespace": "payments", "phase": phase, "status": status,
+            "waitingReason": if phase == "Running" { status } else { "" } })
+    };
+    Ok(match capability {
+        "k8s.clusterInfo" => json!({
+            "context": asked["context"], "reachable": true, "version": "v1.36.1", "error": null,
+        }),
+        "k8s.clusterFacts" => json!({
+            "context": asked["context"], "provider": "kind", "region": "",
+            "metricsServer": { "state": "present", "version": "v1beta1" },
+        }),
+        "k8s.podOverview" => json!({
+            "total": 38, "byNode": [], "truncated": false, "readyRestarts": [],
+            "unsettled": [
+                pod("ledger-worker", "Running", "CrashLoopBackOff"),
+                pod("checkout-api", "Pending", "Pending"),
+                pod("cart-sync", "Succeeded", "Completed"),
+            ],
+        }),
+        "k8s.countResources" => {
+            let count = |kind: &Value| match kind["kind"].as_str() {
+                Some("Pod") => 38,
+                Some("Deployment") => 16,
+                Some("StatefulSet") => 2,
+                Some("DaemonSet") => 3,
+                _ => 21,
+            };
+            let kinds = asked["kinds"].as_array().cloned().unwrap_or_default();
+            let counts: Vec<Value> = kinds
+                .iter()
+                .map(|kind| json!({ "kind": kind["kind"], "group": kind["group"], "count": count(kind) }))
+                .collect();
+            json!({ "counts": counts })
+        }
+        "k8s.listNodes" => {
+            let node = |name: &str| json!({ "name": name, "status": "Ready", "age": "9d" });
+            json!({ "nodes": [node("control-plane"), node("worker"), node("worker2")] })
+        }
+        list => {
+            let kind = KINDS.iter().find(|kind| kind.capability == list);
+            json!({ kind.map_or("rows", |kind| kind.answer): [] })
+        }
+    })
+}
+
 /// A backend where `answer` stands in for the clusters, for every kind of
 /// the table: it is given the kind and what its list capability was asked,
 /// and says what comes back. No test connects.

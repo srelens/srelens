@@ -9,6 +9,7 @@ mod fixtures;
 pub mod kinds;
 pub mod marks;
 pub mod nav;
+pub mod overview;
 pub mod resources;
 pub mod settings;
 pub mod shell;

@@ -1,0 +1,1303 @@
+//! The overview of one cluster (#1184): the first screen of a cluster, and
+//! the first that is not a list.
+//!
+//! It is made of parts, each read on its own and each saying its own state:
+//! there is no moment when "the overview" is loaded or has failed as a whole.
+//! What could not be read is said once, above the parts, with the reason in
+//! the words of whatever failed; parts that failed for one reason share one
+//! notice, since an unreachable cluster fails all of them alike.
+//!
+//! A count that could not be had is never drawn as zero: a refused count and
+//! an empty cluster are the same picture and opposite facts.
+
+use std::future::Future;
+
+use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::{div, px, relative, Context, EventEmitter, SharedString, Window};
+use serde_json::{json, Value};
+
+use crate::backend::Backend;
+use crate::components::{CountRow, ErrorNotice, Facts, Stat, StateLine};
+use crate::kinds;
+use crate::status::{pod_status, Tone};
+
+/// What stands for a figure there is none of yet.
+const NO_FIGURE: &str = "—";
+
+/// A kind the overview counts: where the API serves it, and the screen that
+/// lists it. Said in full so that counting asks the cluster nothing about
+/// what kinds it has.
+struct Counted {
+    kind: &'static str,
+    group: &'static str,
+    plural: &'static str,
+    screen: &'static str,
+}
+
+const fn counted(
+    kind: &'static str,
+    group: &'static str,
+    plural: &'static str,
+    screen: &'static str,
+) -> Counted {
+    Counted {
+        kind,
+        group,
+        plural,
+        screen,
+    }
+}
+
+/// The design's "Objects by kind", in its order.
+const COUNTED: &[Counted] = &[
+    counted("Pod", "", "pods", "pods"),
+    counted("Deployment", "apps", "deployments", "deployments"),
+    counted("StatefulSet", "apps", "statefulsets", "statefulsets"),
+    counted("DaemonSet", "apps", "daemonsets", "daemonsets"),
+    counted("Service", "", "services", "services"),
+];
+
+/// Whether the cluster serves metrics. Not being able to ask is not the
+/// same as there being none.
+#[derive(Debug, PartialEq)]
+enum Metrics {
+    /// With the version of the metrics API it serves, where it said one.
+    Served(String),
+    NotServed,
+    Unasked,
+}
+
+/// What `k8s.clusterFacts` says of a cluster. An empty provider or region
+/// is one the cluster did not give.
+#[derive(Debug, PartialEq)]
+struct ControlPlane {
+    provider: String,
+    region: String,
+    metrics: Metrics,
+}
+
+/// How a figure stands, and in what tone; nothing where there is nothing to
+/// say, as of no pods at all.
+type Stands = Option<(String, Tone)>;
+
+fn text<'a>(of: &'a Value, key: &str) -> &'a str {
+    of[key].as_str().unwrap_or_default()
+}
+
+/// The server's version from `k8s.clusterInfo`, which answers a cluster it
+/// could not reach with the reason and no version.
+fn version(answer: &Value) -> Result<String, String> {
+    match (answer["reachable"].as_bool(), answer["version"].as_str()) {
+        (Some(true), Some(version)) => Ok(version.to_string()),
+        _ => Err(match text(answer, "error") {
+            "" => "k8s.clusterInfo answered without a version".to_string(),
+            reason => reason.to_string(),
+        }),
+    }
+}
+
+fn control_plane(answer: &Value) -> ControlPlane {
+    let metrics = &answer["metricsServer"];
+    ControlPlane {
+        provider: text(answer, "provider").to_string(),
+        region: text(answer, "region").to_string(),
+        metrics: match text(metrics, "state") {
+            "present" => Metrics::Served(text(metrics, "version").to_string()),
+            "absent" => Metrics::NotServed,
+            _ => Metrics::Unasked,
+        },
+    }
+}
+
+/// How many nodes, and whether all are ready, from the rows of
+/// `k8s.listNodes`.
+fn nodes(rows: &[Value]) -> (usize, Stands) {
+    let unready = rows.iter().filter(|row| text(row, "status") != "Ready");
+    let unready = unready.count();
+    let cordoned = rows.iter().filter(|row| row["unschedulable"] == true);
+    let cordoned = cordoned.count();
+    let ready = match unready {
+        0 => "All ready".to_string(),
+        some => format!("{some} not ready"),
+    };
+    let stands = match (rows.len(), unready, cordoned) {
+        (0, ..) => None,
+        (_, 0, 0) => Some((ready, Tone::Success)),
+        (_, 0, _) => Some((format!("{ready}, {cordoned} cordoned"), Tone::Warning)),
+        (_, _, 0) => Some((ready, Tone::Danger)),
+        _ => Some((format!("{ready}, {cordoned} cordoned"), Tone::Danger)),
+    };
+    (rows.len(), stands)
+}
+
+/// How many pods, and how many of them the pods list would flag, from
+/// `k8s.podOverview`: every pod of the cluster, with each that is not
+/// simply running described.
+fn pods(answer: &Value) -> Result<(i64, Stands), String> {
+    let total = answer["total"].as_i64();
+    let total = total.ok_or("k8s.podOverview answered without its total")?;
+    // The pods list's own reading of each, so that one counted here is one
+    // that list marks.
+    let tones = answer["unsettled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|pod| {
+            pod_status(
+                text(pod, "phase"),
+                text(pod, "status"),
+                text(pod, "waitingReason"),
+            )
+            .1
+        });
+    let flagged: Vec<Tone> = tones
+        .filter(|tone| matches!(tone, Tone::Danger | Tone::Warning))
+        .collect();
+    let worst = match flagged.contains(&Tone::Danger) {
+        true => Tone::Danger,
+        false => Tone::Warning,
+    };
+    let cut = answer["truncated"] == true;
+    let stands = match (total, flagged.len(), cut) {
+        (0, ..) | (_, 0, true) => None,
+        (_, 0, false) => Some(("All ready".to_string(), Tone::Success)),
+        (_, some, true) => Some((format!("At least {some} not ready"), worst)),
+        (_, some, false) => Some((format!("{some} not ready"), worst)),
+    };
+    Ok((total, stands))
+}
+
+/// The count of each of [`COUNTED`], or why that one could not be counted,
+/// from `k8s.countResources`.
+fn counts(answer: &Value) -> Result<Vec<Result<i64, String>>, String> {
+    match answer["counts"].as_array() {
+        Some(counts) if counts.len() == COUNTED.len() => Ok(counts
+            .iter()
+            .map(|one| match (one["count"].as_i64(), text(one, "error")) {
+                (Some(count), _) => Ok(count),
+                (None, "") => Err("k8s.countResources gave no count and no reason".to_string()),
+                (None, reason) => Err(reason.to_string()),
+            })
+            .collect()),
+        _ => Err("k8s.countResources answered without its counts".to_string()),
+    }
+}
+
+/// What to say of the parts that could not be read: one sentence for each
+/// reason, naming every part that failed for it, in the order given.
+fn unread(failed: &[(String, String)]) -> Vec<(String, String)> {
+    let mut reasons: Vec<&String> = Vec::new();
+    for (_, reason) in failed {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    let said = |reason: &String| {
+        let parts = failed.iter().filter(|(_, why)| why == reason);
+        let parts: Vec<&str> = parts.map(|(what, _)| what.as_str()).collect();
+        let list = match parts.split_last() {
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        let mut letters = list.chars();
+        let first = letters.next().map(|first| first.to_uppercase().to_string());
+        let sentence = format!(
+            "{}{} could not be read.",
+            first.unwrap_or_default(),
+            letters.as_str()
+        );
+        (sentence, reason.clone())
+    };
+    reasons.into_iter().map(said).collect()
+}
+
+/// What `k8s.countResources` is asked of `cluster`: each of [`COUNTED`], in
+/// every namespace.
+fn count_input(cluster: &str) -> Value {
+    let kinds: Vec<Value> = COUNTED
+        .iter()
+        .map(|one| {
+            json!({
+                "kind": one.kind, "group": one.group, "version": "v1",
+                "plural": one.plural, "namespaced": true,
+            })
+        })
+        .collect();
+    json!({ "context": cluster, "kinds": kinds })
+}
+
+/// One part of the overview: being read, read, or not read and why.
+enum Part<T> {
+    Reading,
+    Done(T),
+    Failed(String),
+}
+
+impl<T> From<Result<T, String>> for Part<T> {
+    fn from(read: Result<T, String>) -> Self {
+        match read {
+            Ok(read) => Part::Done(read),
+            Err(reason) => Part::Failed(reason),
+        }
+    }
+}
+
+/// The answer to one of the overview's reads.
+enum Arrived {
+    Version(Result<String, String>),
+    Plane(Result<ControlPlane, String>),
+    Nodes(Result<(usize, Stands), String>),
+    Pods(Result<(i64, Stands), String>),
+    Counts(Result<Vec<Result<i64, String>>, String>),
+}
+
+/// The reader asked for the list of a screen, by pressing its count.
+pub struct Open(pub &'static str);
+
+/// The overview of one cluster.
+pub struct Overview {
+    /// The cluster's name, as the navigation shows it.
+    cluster: String,
+    /// What the backend is asked for it by: its pinned ID.
+    asks: String,
+    /// How many times it was read: an answer to an earlier read is late.
+    asked: usize,
+    version: Part<String>,
+    plane: Part<ControlPlane>,
+    nodes: Part<(usize, Stands)>,
+    pods: Part<(i64, Stands)>,
+    counts: Part<Vec<Result<i64, String>>>,
+}
+
+impl EventEmitter<Open> for Overview {}
+
+impl Overview {
+    pub fn new(cluster: impl Into<String>, asks: impl Into<String>) -> Self {
+        Self {
+            cluster: cluster.into(),
+            asks: asks.into(),
+            asked: 0,
+            version: Part::Reading,
+            plane: Part::Reading,
+            nodes: Part::Reading,
+            pods: Part::Reading,
+            counts: Part::Reading,
+        }
+    }
+
+    /// Ask the backend for every part, each on its own, and show each as it
+    /// arrives.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        *self = Self {
+            asked: self.asked + 1,
+            ..Self::new(self.cluster.clone(), self.asks.clone())
+        };
+        let backend = cx.global::<Backend>();
+        let cluster = json!({ "context": self.asks });
+        let ask = |capability, input| backend.call::<Value>(capability, input);
+        // Every read is on its way before any is waited for.
+        let info = ask("k8s.clusterInfo", cluster.clone());
+        let facts = ask("k8s.clusterFacts", cluster.clone());
+        let overview = ask("k8s.podOverview", cluster);
+        let counted = ask("k8s.countResources", count_input(&self.asks));
+        let listed = kinds::of("nodes").expect("nodes are a kind");
+        let listed = backend.list(listed, &self.asks, &[]);
+
+        self.when(cx, async {
+            Arrived::Version(info.await.and_then(|answer| version(&answer)))
+        });
+        self.when(cx, async {
+            Arrived::Plane(facts.await.map(|answer| control_plane(&answer)))
+        });
+        self.when(cx, async {
+            Arrived::Nodes(listed.await.map(|listed| nodes(&listed.rows)))
+        });
+        self.when(cx, async {
+            Arrived::Pods(overview.await.and_then(|answer| pods(&answer)))
+        });
+        self.when(cx, async {
+            Arrived::Counts(counted.await.and_then(|answer| counts(&answer)))
+        });
+        cx.notify();
+    }
+
+    /// Show what `read` comes back with, as an answer to this time of
+    /// asking.
+    fn when(&self, cx: &mut Context<Self>, read: impl Future<Output = Arrived> + 'static) {
+        let asked = self.asked;
+        cx.spawn(async move |this, cx| {
+            let part = read.await;
+            // The reader may have left the overview meanwhile.
+            this.update(cx, |this, cx| this.arrived(asked, part, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// The answer to one read of the time numbered `asked`. One of an
+    /// earlier time is late: the reader asked again since.
+    fn arrived(&mut self, asked: usize, part: Arrived, cx: &mut Context<Self>) {
+        if asked != self.asked {
+            return;
+        }
+        match part {
+            Arrived::Version(read) => self.version = read.into(),
+            Arrived::Plane(read) => self.plane = read.into(),
+            Arrived::Nodes(read) => self.nodes = read.into(),
+            Arrived::Pods(read) => self.pods = read.into(),
+            Arrived::Counts(read) => self.counts = read.into(),
+        }
+        cx.notify();
+    }
+
+    /// The cluster this is about, with what is known of it so far.
+    fn of(&self) -> String {
+        let mut of = vec![self.cluster.as_str()];
+        if let Part::Done(plane) = &self.plane {
+            of.push(&plane.provider);
+        }
+        if let Part::Done(version) = &self.version {
+            of.push(version);
+        }
+        of.retain(|part| !part.is_empty());
+        of.join(" · ")
+    }
+
+    /// Each part that could not be read, and why.
+    fn failed(&self) -> Vec<(String, String)> {
+        fn why<T>(part: &Part<T>) -> Option<&String> {
+            match part {
+                Part::Failed(reason) => Some(reason),
+                _ => None,
+            }
+        }
+        let parts = [
+            ("the server's version", why(&self.version)),
+            ("the control plane's facts", why(&self.plane)),
+            ("the nodes", why(&self.nodes)),
+            ("the pods", why(&self.pods)),
+            ("the counts", why(&self.counts)),
+        ];
+        let mut failed: Vec<(String, String)> = parts
+            .into_iter()
+            .filter_map(|(what, why)| Some((what.to_string(), why?.clone())))
+            .collect();
+        if let Part::Done(counts) = &self.counts {
+            for (one, count) in COUNTED.iter().zip(counts) {
+                if let Err(reason) = count {
+                    failed.push((format!("the count of {}", one.title()), reason.clone()));
+                }
+            }
+        }
+        failed
+    }
+
+    fn figure<N: ToString>(
+        id: &'static str,
+        counts: &'static str,
+        part: &Part<(N, Stands)>,
+    ) -> Stat {
+        match part {
+            Part::Reading => Stat::new(id, counts, NO_FIGURE).stands("Reading", Tone::Neutral),
+            Part::Failed(_) => Stat::new(id, counts, NO_FIGURE).stands("Not read", Tone::Danger),
+            Part::Done((figure, stands)) => {
+                let stat = Stat::new(id, counts, figure.to_string());
+                match stands {
+                    Some((said, tone)) => stat.stands(said.clone(), *tone),
+                    None => stat,
+                }
+            }
+        }
+    }
+
+    fn render_plane(&self) -> Facts {
+        let facts = Facts::new("plane").fact(
+            "Version",
+            match &self.version {
+                Part::Reading => "Reading".to_string(),
+                Part::Done(version) => version.clone(),
+                Part::Failed(_) => "Not read".to_string(),
+            },
+        );
+        let plane = match &self.plane {
+            Part::Reading => return facts.fact("Metrics", "Reading"),
+            Part::Failed(_) => return facts.fact("Metrics", "Not read"),
+            Part::Done(plane) => plane,
+        };
+        // What the cluster did not give is left out: a word in its place
+        // would look like an answer.
+        let given = [("Provider", &plane.provider), ("Region", &plane.region)];
+        let facts = given
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .fold(facts, |facts, (name, value)| {
+                facts.fact(name, value.clone())
+            });
+        facts.fact(
+            "Metrics",
+            match &plane.metrics {
+                Metrics::Served(version) => format!("metrics-server {version}").trim().to_string(),
+                Metrics::NotServed => "Not served".to_string(),
+                Metrics::Unasked => "Could not be asked".to_string(),
+            },
+        )
+    }
+
+    fn render_counts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = COUNTED.iter().enumerate().map(|(at, one)| {
+            let count = match &self.counts {
+                Part::Reading => "Reading".to_string(),
+                Part::Done(counts) => match &counts[at] {
+                    Ok(count) => count.to_string(),
+                    Err(_) => "Not counted".to_string(),
+                },
+                Part::Failed(_) => "Not counted".to_string(),
+            };
+            let screen = one.screen;
+            CountRow::new(
+                SharedString::from(format!("count-{screen}")),
+                one.title(),
+                count,
+                cx.listener(move |_, _, _, cx| cx.emit(Open(screen))),
+            )
+        });
+        // As wide as the design's rail, however wide the page.
+        v_flex()
+            .id("counts")
+            .test_support()
+            .max_w(px(320.))
+            .px_3()
+            .py_1p5()
+            .children(rows)
+    }
+}
+
+impl Counted {
+    /// What the row is called: the title of the list it opens.
+    fn title(&self) -> &'static str {
+        kinds::of(self.screen).map_or(self.kind, |kind| kind.title)
+    }
+}
+
+impl Render for Overview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let line = cx.theme().border;
+        let head = h_flex()
+            // As the head of a list, so nothing moves between screens.
+            .h(px(32.))
+            .flex_none()
+            .mx_5()
+            .mt_4()
+            .gap_3()
+            .child(
+                Label::new("Cluster overview")
+                    .text_xl()
+                    .font_semibold()
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(StateLine::new("overview-of", self.of()).one_line()),
+            )
+            .child(
+                Button::new("refresh")
+                    .outline()
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+            );
+
+        let unread = unread(&self.failed());
+        let unread = unread.into_iter().enumerate().map(|(at, (said, reason))| {
+            v_flex()
+                .gap_2()
+                .child(StateLine::new(
+                    SharedString::from(format!("unread-{at}")),
+                    said,
+                ))
+                .child(ErrorNotice::new(
+                    SharedString::from(format!("unread-reason-{at}")),
+                    reason,
+                ))
+        });
+        let tile = |stat: Stat| {
+            div()
+                .w(relative(0.2))
+                .min_w(px(180.))
+                .border_r_1()
+                .border_color(line)
+                .child(stat)
+        };
+        let tiles = h_flex()
+            .flex_none()
+            .border_y_1()
+            .border_color(line)
+            .child(tile(Self::figure("stat-nodes", "Nodes", &self.nodes)))
+            .child(tile(Self::figure("stat-pods", "Pods", &self.pods)));
+        let section = |title: &'static str| {
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .px_5()
+                .py_2p5()
+                .border_b_1()
+                .border_color(line)
+                .child(Label::new(title).font_semibold())
+        };
+
+        v_flex().size_full().child(head).child(
+            // The room under the head is inside what scrolls: a margin
+            // on it would push its foot below the page.
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .pt_4()
+                .child(v_flex().flex_none().mx_5().mb_4().gap_3().children(unread))
+                .child(tiles)
+                .child(section("Control plane"))
+                .child(div().flex_none().px_5().py_3().child(self.render_plane()))
+                .child(
+                    section("Objects by kind")
+                        .border_t_1()
+                        .child(StateLine::new("counts-of", "In every namespace")),
+                )
+                .child(div().flex_none().child(self.render_counts(cx)))
+                .overflow_y_scrollbar(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use gpui_kit::base::test_support::texts;
+    use gpui_kit::base::Root;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{px, size, App, ElementId, Entity, Role, TestAppContext, Window, WindowHandle};
+    use serde_json::{json, Value};
+    use srelens_kube::client_cache::ClientCache;
+    use srelens_kube::test_support::{fake_api, Seen};
+
+    use super::{
+        control_plane, count_input, counts, nodes, pods, unread, version, Arrived, ControlPlane,
+        Metrics, Open, Overview,
+    };
+    use crate::backend::Backend;
+    use crate::fixtures::{a_cluster, backend_answering};
+    use crate::kinds;
+    use crate::status::Tone;
+
+    type Opened = (WindowHandle<Root>, Entity<Overview>);
+
+    /// The overview of `kind-demo`, alone in a window, with nothing asked.
+    fn open(cx: &mut TestAppContext) -> Opened {
+        cx.update(gpui_kit::init);
+        let mut overview = None;
+        let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|_| Overview::new("kind-demo", "/k/config#kind-demo"));
+            overview = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (window, overview.unwrap())
+    }
+
+    fn see<R>(
+        cx: &mut TestAppContext,
+        opened: &Opened,
+        look: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> R {
+        cx.update_window(opened.0.into(), |_, window, cx| {
+            window.render_frame(cx);
+            look(window, cx)
+        })
+        .unwrap()
+    }
+
+    /// Wait for an answer from the backend's own threads, in real time.
+    fn until(cx: &mut TestAppContext, opened: &Opened, done: impl Fn(&mut Window) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if see(cx, opened, |window, _| done(window)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the screen never got there");
+    }
+
+    type Asked = Arc<Mutex<Vec<(&'static str, Value)>>>;
+
+    /// Stand in for the clusters with `answer`. Gives what was asked.
+    fn answering(
+        cx: &mut TestAppContext,
+        answer: impl Fn(&'static str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Asked {
+        let asked = Asked::default();
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_answering(move |capability, input| {
+                record.lock().unwrap().push((capability, input.clone()));
+                answer(capability, input)
+            }))
+        });
+        cx.executor().allow_parking();
+        asked
+    }
+
+    /// Read the overview and wait until no part is still being read.
+    fn read(cx: &mut TestAppContext, opened: &Opened) {
+        cx.update(|cx| opened.1.update(cx, |overview, cx| overview.load(cx)));
+        until(cx, opened, |window| {
+            let parts = said(window);
+            !parts.is_empty() && parts.iter().all(|part| !part.contains("Reading"))
+        });
+    }
+
+    fn label(window: &Window, id: &'static str) -> Option<String> {
+        window
+            .try_find(id)
+            .and_then(|found| found.label().map(str::to_string))
+    }
+
+    /// The figures, then the facts, then the counts, as a reader meets them.
+    fn said(window: &mut Window) -> Vec<String> {
+        let mut said: Vec<String> = ["stat-nodes", "stat-pods"]
+            .into_iter()
+            .filter_map(|id| label(window, id))
+            .collect();
+        said.extend(facts(window));
+        said.extend(rows(window));
+        said
+    }
+
+    /// The control plane's facts: each name, then its value.
+    fn facts(window: &mut Window) -> Vec<String> {
+        let plane = ElementId::from("plane");
+        texts(window)
+            .iter()
+            .filter(|text| text.path().contains(&plane))
+            .map(|text| text.text().to_string())
+            .collect()
+    }
+
+    /// The counted rows, as a screen reader names them.
+    fn rows(window: &mut Window) -> Vec<String> {
+        let counts = window.within("counts");
+        counts
+            .find_all_by_role(Role::Button)
+            .iter()
+            .filter_map(|row| row.label().map(str::to_string))
+            .collect()
+    }
+
+    const READ: [&str; 9] = [
+        "Nodes: 3, All ready",
+        "Pods: 38, 2 not ready",
+        "Version",
+        "v1.36.1",
+        "Provider",
+        "kind",
+        "Metrics",
+        "metrics-server v1beta1",
+        "Pods, 38",
+    ];
+
+    #[gpui_kit::test]
+    fn every_part_says_what_was_read_of_the_cluster_by_what_it_is_asked_by(
+        cx: &mut TestAppContext,
+    ) {
+        let asked = answering(cx, a_cluster);
+        let opened = open(cx);
+        read(cx, &opened);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "overview-of").as_deref(),
+                Some("kind-demo · kind · v1.36.1")
+            );
+            let said = said(window);
+            assert_eq!(said[..9], READ);
+            assert_eq!(
+                said[9..],
+                [
+                    "Deployments, 16",
+                    "StatefulSets, 2",
+                    "DaemonSets, 3",
+                    "Services, 21"
+                ]
+            );
+            // Nothing could not be read, so nothing is said of that.
+            assert!(window.try_find("unread-0").is_none());
+            let drawn: Vec<String> = texts(window).iter().map(|t| t.text().to_string()).collect();
+            for heading in ["Cluster overview", "Control plane", "Objects by kind"] {
+                assert!(
+                    drawn.iter().any(|text| text == heading),
+                    "{heading}: {drawn:?}"
+                );
+            }
+        });
+        // Each part was asked for once, of the cluster by its pinned ID.
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort_by_key(|(capability, _)| *capability);
+        let capabilities: Vec<&str> = asked.iter().map(|(capability, _)| *capability).collect();
+        assert_eq!(
+            capabilities,
+            [
+                "k8s.clusterFacts",
+                "k8s.clusterInfo",
+                "k8s.countResources",
+                "k8s.listNodes",
+                "k8s.podOverview"
+            ]
+        );
+        for (capability, input) in &asked {
+            assert_eq!(input["context"], "/k/config#kind-demo", "{capability}");
+        }
+        // Counted where the API serves each, so the cluster is asked nothing
+        // about what kinds it has; and in every namespace.
+        assert_eq!(asked[2].1, count_input("/k/config#kind-demo"));
+        assert_eq!(
+            asked[2].1["kinds"][1],
+            json!({ "kind": "Deployment", "group": "apps", "version": "v1",
+                "plural": "deployments", "namespaced": true })
+        );
+        assert_eq!(asked[2].1.get("namespaces"), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_part_says_it_is_being_read_until_its_own_answer_arrives(cx: &mut TestAppContext) {
+        let opened = open(cx);
+        see(cx, &opened, |window, _| {
+            assert_eq!(label(window, "overview-of").as_deref(), Some("kind-demo"));
+            assert_eq!(
+                said(window),
+                [
+                    "Nodes: —, Reading",
+                    "Pods: —, Reading",
+                    "Version",
+                    "Reading",
+                    "Metrics",
+                    "Reading",
+                    "Pods, Reading",
+                    "Deployments, Reading",
+                    "StatefulSets, Reading",
+                    "DaemonSets, Reading",
+                    "Services, Reading",
+                ]
+            );
+        });
+        // The nodes arrive: the other parts are still on their way.
+        let nodes = Arrived::Nodes(Ok((3, Some(("All ready".into(), Tone::Success)))));
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |overview, cx| overview.arrived(0, nodes, cx))
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                said(window)[..2],
+                ["Nodes: 3, All ready", "Pods: —, Reading"]
+            );
+        });
+        // No pods at all is a nought with nothing said of it.
+        let pods = Arrived::Pods(Ok((0, None)));
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |overview, cx| overview.arrived(0, pods, cx))
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(said(window)[1], "Pods: 0");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_to_an_earlier_read_changes_nothing(cx: &mut TestAppContext) {
+        answering(cx, a_cluster);
+        let opened = open(cx);
+        read(cx, &opened);
+        // The read before this one answers at last.
+        let late = Arrived::Nodes(Ok((99, None)));
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |overview, cx| overview.arrived(0, late, cx))
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(said(window)[..9], READ);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_could_not_be_read_is_said_once_with_its_reason_and_reading_again_clears_it(
+        cx: &mut TestAppContext,
+    ) {
+        let down = "error trying to connect: tcp connect error: No connection could be made                     because the target machine actively refused it. (os error 10061)";
+        let forbidden = "services is forbidden: User \"dev\" cannot list resource \"services\"                          in API group \"\" at the cluster scope";
+        let mended = Arc::new(AtomicBool::new(false));
+        let now = mended.clone();
+        let asked = answering(cx, move |capability, input| {
+            if now.load(Ordering::SeqCst) {
+                return a_cluster(capability, input);
+            }
+            match capability {
+                // The counts come back, with one kind refused.
+                "k8s.countResources" => a_cluster(capability, input).map(|mut answer| {
+                    answer["counts"][4] =
+                        json!({ "kind": "Service", "group": "", "count": null, "error": forbidden });
+                    answer
+                }),
+                // A cluster not reached still answers, saying so.
+                "k8s.clusterInfo" => Ok(json!({
+                    "context": input["context"], "reachable": false, "version": null, "error": down,
+                })),
+                _ => Err(down.to_string()),
+            }
+        });
+        let opened = open(cx);
+        read(cx, &opened);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "unread-0").as_deref(),
+                Some(
+                    "The server's version, the control plane's facts, the nodes and the pods \
+                     could not be read."
+                )
+            );
+            assert_eq!(label(window, "unread-reason-0").as_deref(), Some(down));
+            assert_eq!(
+                label(window, "unread-1").as_deref(),
+                Some("The count of Services could not be read.")
+            );
+            assert_eq!(label(window, "unread-reason-1").as_deref(), Some(forbidden));
+            assert!(window.try_find("unread-2").is_none());
+            assert_eq!(label(window, "overview-of").as_deref(), Some("kind-demo"));
+            assert_eq!(
+                said(window),
+                [
+                    "Nodes: —, Not read",
+                    "Pods: —, Not read",
+                    "Version",
+                    "Not read",
+                    "Metrics",
+                    "Not read",
+                    "Pods, 38",
+                    "Deployments, 16",
+                    "StatefulSets, 2",
+                    "DaemonSets, 3",
+                    // Refused is not none.
+                    "Services, Not counted",
+                ]
+            );
+            // What was not read is said above the parts.
+            let notice = window.find("unread-0").bounds();
+            assert!(notice.bottom() <= window.find("stat-nodes").bounds().top());
+        });
+
+        // The cluster comes back, and the reader asks again.
+        mended.store(true, Ordering::SeqCst);
+        let before = asked.lock().unwrap().len();
+        see(cx, &opened, |window, cx| window.click("refresh", cx));
+        until(cx, &opened, |window| {
+            said(window).first().map(String::as_str) == Some("Nodes: 3, All ready")
+                && said(window).iter().all(|part| !part.contains("Reading"))
+        });
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("unread-0").is_none());
+            assert_eq!(said(window)[..9], READ);
+        });
+        assert_eq!(asked.lock().unwrap().len(), before + 5);
+    }
+
+    #[gpui_kit::test]
+    fn a_count_that_could_not_be_had_at_all_leaves_every_row_uncounted(cx: &mut TestAppContext) {
+        answering(cx, |capability, input| match capability {
+            "k8s.countResources" => Err("the count timed out".to_string()),
+            _ => a_cluster(capability, input),
+        });
+        let opened = open(cx);
+        read(cx, &opened);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "unread-0").as_deref(),
+                Some("The counts could not be read.")
+            );
+            assert_eq!(
+                rows(window),
+                [
+                    "Pods, Not counted",
+                    "Deployments, Not counted",
+                    "StatefulSets, Not counted",
+                    "DaemonSets, Not counted",
+                    "Services, Not counted",
+                ]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_facts_leave_out_what_the_cluster_did_not_give_and_say_how_metrics_stand(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open(cx);
+        let plane = |provider: &str, region: &str, metrics| {
+            Arrived::Plane(Ok(ControlPlane {
+                provider: provider.into(),
+                region: region.into(),
+                metrics,
+            }))
+        };
+        let mut show = |arrived: Arrived| {
+            cx.update(|cx| {
+                opened
+                    .1
+                    .update(cx, |overview, cx| overview.arrived(0, arrived, cx))
+            });
+            see(cx, &opened, |window, _| facts(window)[2..].to_vec())
+        };
+        assert_eq!(
+            show(plane("eks", "eu-central-1", Metrics::Served(String::new()))),
+            [
+                "Provider",
+                "eks",
+                "Region",
+                "eu-central-1",
+                "Metrics",
+                "metrics-server"
+            ]
+        );
+        assert_eq!(
+            show(plane("", "", Metrics::NotServed)),
+            ["Metrics", "Not served"]
+        );
+        assert_eq!(
+            show(plane("", "", Metrics::Unasked)),
+            ["Metrics", "Could not be asked"]
+        );
+        // The version stands with the facts, and names the cluster's line
+        // once it is known.
+        let version = Arrived::Version(Ok("v1.36.1".into()));
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |overview, cx| overview.arrived(0, version, cx))
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(facts(window)[..2], ["Version", "v1.36.1"]);
+            assert_eq!(
+                label(window, "overview-of").as_deref(),
+                Some("kind-demo · v1.36.1")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pressing_a_count_asks_for_the_list_of_what_it_counts(cx: &mut TestAppContext) {
+        answering(cx, a_cluster);
+        let opened = open(cx);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let hears = heard.clone();
+        cx.update(|cx| {
+            cx.subscribe(&opened.1, move |_, open: &Open, _| {
+                hears.borrow_mut().push(open.0)
+            })
+            .detach()
+        });
+        read(cx, &opened);
+        see(cx, &opened, |window, cx| {
+            window.click("count-deployments", cx);
+            window.click("count-services", cx);
+        });
+        assert_eq!(*heard.borrow(), ["deployments", "services"]);
+        // Every row opens a screen that lists a kind.
+        see(cx, &opened, |window, _| {
+            for screen in [
+                "pods",
+                "deployments",
+                "statefulsets",
+                "daemonsets",
+                "services",
+            ] {
+                assert!(kinds::of(screen).is_some(), "{screen}");
+                let id: &'static str = format!("count-{screen}").leak();
+                assert!(window.try_find(id).is_some(), "{id}");
+            }
+        });
+    }
+
+    /// The desktop host's registry, whole, over a stand-in API server: what
+    /// the overview reads of an answer is what the real capability puts
+    /// there.
+    #[test]
+    fn the_real_capabilities_answer_in_the_shapes_the_overview_reads() {
+        fn api(asked: &Seen) -> Value {
+            let listed = |items: Value| json!({ "apiVersion": "v1", "kind": "List", "metadata": {}, "items": items });
+            let pending = json!({
+                "metadata": { "name": "checkout-api", "namespace": "checkout" },
+                "status": { "phase": "Pending" },
+            });
+            match asked.path.as_str() {
+                "/version" => json!({
+                    "major": "1", "minor": "36", "gitVersion": "v1.36.1", "gitCommit": "c",
+                    "gitTreeState": "clean", "buildDate": "2026-12-01T00:00:00Z",
+                    "goVersion": "go1.26", "compiler": "gc", "platform": "linux/amd64",
+                }),
+                "/apis" => json!({ "kind": "APIGroupList", "apiVersion": "v1", "groups": [{
+                    "name": "metrics.k8s.io",
+                    "versions": [{ "groupVersion": "metrics.k8s.io/v1beta1", "version": "v1beta1" }],
+                    "preferredVersion": { "groupVersion": "metrics.k8s.io/v1beta1", "version": "v1beta1" },
+                }] }),
+                "/api/v1/nodes" => listed(json!([{
+                    "metadata": { "name": "worker", "creationTimestamp": "2026-12-27T08:00:00Z" },
+                    "spec": { "providerID": "kind://docker/demo/worker" },
+                    "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+                }])),
+                "/api/v1/pods" if asked.accept.contains("as=Table") => json!({
+                    "kind": "Table", "apiVersion": "meta.k8s.io/v1",
+                    "columnDefinitions": [
+                        { "name": "Name" }, { "name": "Ready" }, { "name": "Status" },
+                        { "name": "Restarts" }, { "name": "Age" }, { "name": "IP" }, { "name": "Node" },
+                    ],
+                    "rows": [
+                        { "cells": ["ledger-api", "1/1", "Running", "0", "9d", "10.0.0.4", "worker"] },
+                        { "cells": ["checkout-api", "0/1", "Pending", "0", "9d", "<none>", "<none>"] },
+                    ],
+                }),
+                "/api/v1/pods" if asked.query.contains("fieldSelector") => listed(json!([pending])),
+                // A count: one object, and how many more there are.
+                _ => json!({
+                    "apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadataList",
+                    "metadata": { "remainingItemCount": 4 },
+                    "items": [{ "metadata": { "name": "one", "namespace": "checkout" } }],
+                }),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ClientCache::new_many(vec![]);
+        let registry = srelens_registry::build_registry_with_paths_and_settings(
+            cache.clone(),
+            vec![],
+            Some(dir.path().join("settings.json")),
+        );
+        let backend = Backend::new(registry).unwrap();
+        backend.wait(async {
+            let (client, _) = fake_api(api);
+            cache.preload("kind-demo", client).await;
+        });
+        let ask = |capability: &'static str, input: Value| {
+            backend
+                .wait(backend.call::<Value>(capability, input))
+                .unwrap_or_else(|error| panic!("{capability}: {error}"))
+        };
+        let cluster = json!({ "context": "kind-demo" });
+
+        assert_eq!(
+            version(&ask("k8s.clusterInfo", cluster.clone())),
+            Ok("v1.36.1".to_string())
+        );
+        assert_eq!(
+            control_plane(&ask("k8s.clusterFacts", cluster.clone())),
+            ControlPlane {
+                provider: "kind".into(),
+                region: String::new(),
+                metrics: Metrics::Served("v1beta1".into()),
+            }
+        );
+        let listed = backend
+            .wait(backend.list(kinds::of("nodes").unwrap(), "kind-demo", &[]))
+            .unwrap();
+        assert_eq!(
+            nodes(&listed.rows),
+            (1, Some(("All ready".to_string(), Tone::Success)))
+        );
+        assert_eq!(
+            pods(&ask("k8s.podOverview", cluster)),
+            Ok((2, Some(("1 not ready".to_string(), Tone::Warning))))
+        );
+        assert_eq!(
+            counts(&ask("k8s.countResources", count_input("kind-demo"))),
+            Ok(vec![Ok(5); 5])
+        );
+    }
+
+    #[test]
+    fn the_version_is_the_servers_and_a_cluster_not_reached_is_a_failure_with_its_reason() {
+        let reached =
+            json!({ "context": "a", "reachable": true, "version": "v1.36.1", "error": null });
+        assert_eq!(version(&reached), Ok("v1.36.1".to_string()));
+        let refused = "error trying to connect: tcp connect error: Connection refused";
+        let unreached =
+            json!({ "context": "a", "reachable": false, "version": null, "error": refused });
+        assert_eq!(version(&unreached), Err(refused.to_string()));
+        // An answer that says neither is not a version.
+        assert_eq!(
+            version(&json!({ "context": "a" })),
+            Err("k8s.clusterInfo answered without a version".to_string())
+        );
+    }
+
+    #[test]
+    fn the_control_plane_says_metrics_served_not_served_or_not_asked() {
+        let said = |state: &str, version: &str| {
+            control_plane(&json!({
+                "context": "a", "provider": "kind", "region": "",
+                "metricsServer": { "state": state, "version": version },
+            }))
+        };
+        assert_eq!(
+            said("present", "v1beta1"),
+            ControlPlane {
+                provider: "kind".into(),
+                region: String::new(),
+                metrics: Metrics::Served("v1beta1".into()),
+            }
+        );
+        assert_eq!(said("absent", "").metrics, Metrics::NotServed);
+        assert_eq!(said("unknown", "").metrics, Metrics::Unasked);
+        // A word this build does not know is not an absence.
+        assert_eq!(said("degraded", "").metrics, Metrics::Unasked);
+        let region = control_plane(&json!({ "provider": "", "region": "eu-central-1" })).region;
+        assert_eq!(region, "eu-central-1");
+    }
+
+    #[test]
+    fn nodes_are_all_ready_or_say_how_many_are_not_and_how_many_are_cordoned() {
+        let node = |status: &str, cordoned: bool| json!({ "name": "n", "status": status, "unschedulable": cordoned });
+        let stands = |said: &str, tone| Some((said.to_string(), tone));
+        assert_eq!(nodes(&[]), (0, None));
+        assert_eq!(
+            nodes(&[node("Ready", false), node("Ready", false)]),
+            (2, stands("All ready", Tone::Success))
+        );
+        assert_eq!(
+            nodes(&[
+                node("Ready", false),
+                node("NotReady", false),
+                node("", false)
+            ]),
+            (3, stands("2 not ready", Tone::Danger))
+        );
+        // A cordoned node is ready, and worth a word.
+        assert_eq!(
+            nodes(&[node("Ready", true), node("Ready", false)]),
+            (2, stands("All ready, 1 cordoned", Tone::Warning))
+        );
+        assert_eq!(
+            nodes(&[node("Ready", true), node("NotReady", true)]),
+            (2, stands("1 not ready, 2 cordoned", Tone::Danger))
+        );
+    }
+
+    #[test]
+    fn pods_are_counted_whole_and_flagged_as_the_pods_list_flags_them() {
+        let pod = |phase: &str, status: &str, waiting: &str| json!({ "name": "p", "namespace": "n", "phase": phase, "status": status, "waitingReason": waiting });
+        let overview = |total: i64, unsettled: Vec<serde_json::Value>, truncated: bool| json!({ "total": total, "byNode": [], "unsettled": unsettled, "truncated": truncated, "readyRestarts": [] });
+        let stands = |said: &str, tone| Some((said.to_string(), tone));
+
+        // No pods at all: a nought, and nothing to say of it.
+        assert_eq!(pods(&overview(0, vec![], false)), Ok((0, None)));
+        // A finished pod is not simply running, and nothing is wrong with it.
+        let done = pod("Succeeded", "Completed", "");
+        assert_eq!(
+            pods(&overview(31, vec![done.clone()], false)),
+            Ok((31, stands("All ready", Tone::Success)))
+        );
+        let waiting = pod("Pending", "Pending", "");
+        let crashing = pod("Running", "CrashLoopBackOff", "CrashLoopBackOff");
+        assert_eq!(
+            pods(&overview(38, vec![done.clone(), waiting.clone()], false)),
+            Ok((38, stands("1 not ready", Tone::Warning)))
+        );
+        // The count takes the worse tone of those it counts.
+        assert_eq!(
+            pods(&overview(
+                38,
+                vec![waiting.clone(), crashing.clone(), done.clone()],
+                false
+            )),
+            Ok((38, stands("2 not ready", Tone::Danger)))
+        );
+        // A list cut short has not seen every pod: it found at least these,
+        // and cannot say that all are ready.
+        assert_eq!(
+            pods(&overview(900, vec![crashing], true)),
+            Ok((900, stands("At least 1 not ready", Tone::Danger)))
+        );
+        assert_eq!(pods(&overview(900, vec![done], true)), Ok((900, None)));
+        // An answer without its total counted nothing: not a nought.
+        assert_eq!(
+            pods(&json!({ "unsettled": [] })),
+            Err("k8s.podOverview answered without its total".to_string())
+        );
+    }
+
+    #[test]
+    fn each_kind_has_its_count_or_its_own_reason_and_never_a_nought_for_a_refusal() {
+        let forbidden = "services is forbidden: User \"dev\" cannot list resource \"services\"";
+        let answer = json!({ "counts": [
+            { "kind": "Pod", "group": "", "count": 38 },
+            { "kind": "Deployment", "group": "apps", "count": 0 },
+            { "kind": "StatefulSet", "group": "apps", "count": 2 },
+            { "kind": "DaemonSet", "group": "apps", "count": null },
+            { "kind": "Service", "group": "", "count": null, "error": forbidden },
+        ] });
+        assert_eq!(
+            counts(&answer),
+            Ok(vec![
+                Ok(38),
+                // The cluster's own nought.
+                Ok(0),
+                Ok(2),
+                Err("k8s.countResources gave no count and no reason".to_string()),
+                Err(forbidden.to_string()),
+            ])
+        );
+        // An answer that is not one count for each kind asked is no answer.
+        let short = json!({ "counts": [{ "kind": "Pod", "group": "", "count": 38 }] });
+        let wrong = Err("k8s.countResources answered without its counts".to_string());
+        assert_eq!(counts(&short), wrong);
+        assert_eq!(counts(&json!({})), wrong);
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_said_once_for_each_reason() {
+        let failed = |what: &str, why: &str| (what.to_string(), why.to_string());
+        assert_eq!(unread(&[]), []);
+        assert_eq!(
+            unread(&[failed("the nodes", "connection refused")]),
+            [failed("The nodes could not be read.", "connection refused")]
+        );
+        assert_eq!(
+            unread(&[
+                failed("the server's version", "connection refused"),
+                failed("the nodes", "connection refused"),
+                failed("the count of Services", "services is forbidden"),
+                failed("the pods", "connection refused"),
+            ]),
+            [
+                failed(
+                    "The server's version, the nodes and the pods could not be read.",
+                    "connection refused"
+                ),
+                failed(
+                    "The count of Services could not be read.",
+                    "services is forbidden"
+                ),
+            ]
+        );
+    }
+}

@@ -196,7 +196,7 @@ impl Backend {
     /// Every failure arrives as one sentence a screen can show: the
     /// capability's own words, an answer of another shape, or a call that was
     /// cut short. A screen has nothing different to do about the three.
-    fn call<T>(
+    pub(crate) fn call<T>(
         &self,
         id: &'static str,
         input: Value,

@@ -24,6 +24,10 @@
 //!   so that it outlives that: the keyboard stays where it was, and a kind
 //!   the cluster refuses leaves the other a press away. The frame keeps
 //!   which kind a reader left such a screen on, while the app runs.
+//! - **The overview.** The first entry of the navigation is not a list: the
+//!   frame keeps one overview for the cluster being shown, as it keeps a
+//!   list, and opens the list a count on it asks for. The count that was
+//!   pressed goes with the overview, so the keyboard is put on the list.
 //!
 //! What is shown is keyed by a cluster's key, never its name or its place on
 //! the rail: a name can change in the kubeconfig and several clusters will be
@@ -52,6 +56,7 @@ use crate::components::{
 };
 use crate::kinds::{self, Kind};
 use crate::nav::{self, Screen};
+use crate::overview::{Open, Overview};
 use crate::resources::ResourceList;
 use crate::settings::{self, Mark, Mode};
 use crate::theme;
@@ -91,6 +96,12 @@ pub struct Shell {
     /// than one. It counts while that screen is the page, and again when
     /// the reader comes back to it.
     part: Option<&'static Kind>,
+    /// The overview of the cluster being shown, with what it is asked by,
+    /// while the overview is the screen.
+    overview: Option<(String, Entity<Overview>)>,
+    /// The next list opened takes the keyboard: it was asked for from a
+    /// control that is gone by the time it is drawn.
+    land: bool,
     /// The groups of the navigation that show their heading alone, by label.
     closed: HashSet<&'static str>,
     /// Where the navigation is scrolled to.
@@ -120,6 +131,8 @@ impl Shell {
             list: None,
             scopes: HashMap::new(),
             part: None,
+            overview: None,
+            land: false,
             closed: nav::GROUPS
                 .iter()
                 .filter(|group| !group.open)
@@ -247,6 +260,7 @@ impl Shell {
             _ => None,
         };
 
+        self.keep_overview(cx);
         let list = wanted.map(|(kind, asks, name)| ((kind.capability, asks, name), kind));
         if self.list.as_ref().map(|(of, _)| of) != list.as_ref().map(|(of, _)| of) {
             // What a credential that may not list namespaces is shown.
@@ -261,6 +275,9 @@ impl Shell {
                     list.load(window, cx);
                     list
                 });
+                if std::mem::take(&mut self.land) {
+                    list.update(cx, |list, cx| list.focus(window, cx));
+                }
                 cx.subscribe(&list, move |this, _, chosen: &Chosen, _| {
                     this.scopes.insert(asks.clone(), chosen.0.clone());
                 })
@@ -268,6 +285,36 @@ impl Shell {
                 (of, list)
             });
         }
+    }
+
+    /// Open, keep or close the overview, so that there is one exactly while
+    /// the overview is the screen, and it is of the cluster being shown.
+    fn keep_overview(&mut self, cx: &mut Context<Self>) {
+        let wanted = match (self.screen, self.current()) {
+            (Some(screen), Some(cluster)) if screen.id == "overview" => {
+                let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
+                Some((asks.clone(), cluster.name.clone()))
+            }
+            _ => None,
+        };
+        if self.overview.as_ref().map(|(asks, _)| asks) == wanted.as_ref().map(|(asks, _)| asks) {
+            return;
+        }
+        self.overview = wanted.map(|(asks, name)| {
+            let overview = cx.new(|cx| {
+                let mut overview = Overview::new(name, asks.clone());
+                overview.load(cx);
+                overview
+            });
+            cx.subscribe(&overview, |this, _, open: &Open, cx| {
+                let screens = nav::GROUPS.iter().flat_map(|group| group.screens);
+                let screen = screens.into_iter().find(|screen| screen.id == open.0);
+                this.land = screen.is_some();
+                this.open(screen.or(this.screen), cx);
+            })
+            .detach();
+            (asks, overview)
+        });
     }
 
     fn current(&self) -> Option<&ContextDto> {
@@ -422,6 +469,10 @@ impl Shell {
                 .flex_1()
                 .min_h_0()
                 .children(self.list.as_ref().map(|(_, list)| list.clone())),
+            (Read::Done(_), Some(_), Some(_)) if self.overview.is_some() => v_flex()
+                .flex_1()
+                .min_h_0()
+                .children(self.overview.as_ref().map(|(_, overview)| overview.clone())),
             (Read::Done(_), Some(_), Some(screen)) => body
                 .child(heading(screen.label.into()))
                 .child(Self::state(format!(
@@ -617,8 +668,8 @@ mod tests {
     use super::Shell;
     use crate::backend::Clusters;
     use crate::fixtures::{
-        backend_listing_kinds, backend_listing_pods, backend_over, backend_with_settings, cluster,
-        event, pod, pods, TWO_CLUSTERS,
+        a_cluster, backend_answering, backend_listing_kinds, backend_listing_pods, backend_over,
+        backend_with_settings, cluster, event, pod, pods, TWO_CLUSTERS,
     };
     use crate::kinds::Kind;
     use crate::settings::Mode;
@@ -2174,6 +2225,236 @@ mod tests {
             let picker = window.within("list").find_all_by_role(Role::ComboBox);
             assert_eq!(picker[0].focused(), Some(true));
         });
+    }
+
+    type Answered = Arc<Mutex<Vec<(&'static str, Value)>>>;
+
+    /// Stand in for the clusters with `answer`, for everything the overview
+    /// reads and every list. Gives what was asked.
+    fn answering(
+        cx: &mut TestAppContext,
+        answer: impl Fn(&'static str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Answered {
+        let asked = Answered::default();
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_answering(move |capability, input| {
+                record.lock().unwrap().push((capability, input.clone()));
+                answer(capability, input)
+            }))
+        });
+        cx.executor().allow_parking();
+        asked
+    }
+
+    /// What a part of the page with this id is called, once it is there.
+    fn called(window: &mut Window, id: &'static str) -> Option<String> {
+        let found = window.within("page").try_find(id);
+        found.and_then(|found| found.label().map(str::to_string))
+    }
+
+    /// Whether the overview has read all it reads.
+    fn overview_read(window: &mut Window) -> bool {
+        let parts = ["stat-nodes", "stat-pods", "count-services"].map(|id| called(window, id));
+        let facts = texts(window).iter().any(|text| text.text() == "Reading");
+        !facts
+            && parts
+                .iter()
+                .all(|part| matches!(part, Some(said) if !said.contains("Reading")))
+    }
+
+    #[gpui_kit::test]
+    fn the_overview_is_of_the_cluster_being_shown_asked_by_its_identity_and_read_again_for_another(
+        cx: &mut TestAppContext,
+    ) {
+        let mut clusters = two();
+        clusters[1].pinned_id = Some("srelens-context:/k/config#beta".into());
+        let opened = opened_with(cx, Map::new(), Ok(clusters));
+        let asked = answering(cx, a_cluster);
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Overview", cx)
+        });
+        until(cx, &opened, overview_read);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                called(window, "overview-of").as_deref(),
+                Some("beta · kind · v1.36.1")
+            );
+            assert_eq!(
+                called(window, "stat-nodes").as_deref(),
+                Some("Nodes: 3, All ready")
+            );
+            assert_eq!(
+                called(window, "stat-pods").as_deref(),
+                Some("Pods: 38, 2 not ready")
+            );
+            assert_eq!(
+                called(window, "count-services").as_deref(),
+                Some("Services, 21")
+            );
+            assert_eq!(tabs(window), ["Overview"]);
+            assert_eq!(screen(window, "Overview").selected(), Some(true));
+        });
+        // Five reads, each of the cluster by its pinned ID.
+        let contexts = |asked: &Answered| -> Vec<String> {
+            let asked = asked.lock().unwrap();
+            let contexts = asked.iter().map(|(_, input)| input["context"].as_str());
+            contexts
+                .map(|context| context.unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(contexts(&asked), ["srelens-context:/k/config#beta"; 5]);
+
+        // Another cluster is chosen: the overview is read again, of it. It
+        // has no pinned ID, so it is asked by name.
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        until(cx, &opened, |window| {
+            overview_read(window)
+                && called(window, "overview-of").as_deref() == Some("alpha · kind · v1.36.1")
+        });
+        assert_eq!(contexts(&asked)[5..], ["alpha"; 5]);
+    }
+
+    #[gpui_kit::test]
+    fn a_count_on_the_overview_opens_its_list_and_the_keyboard_goes_to_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        answering(cx, a_cluster);
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Overview", cx)
+        });
+        until(cx, &opened, overview_read);
+
+        // Tab reaches the count; Enter presses it.
+        let press = |cx: &mut TestAppContext, key: &str| {
+            see(cx, &opened, |window, cx| window.press(key, cx));
+        };
+        let on_the_count = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| {
+                window.find("count-deployments").focused() == Some(true)
+            })
+        };
+        for _ in 0..80 {
+            press(cx, "tab");
+            if on_the_count(cx) {
+                break;
+            }
+        }
+        assert!(on_the_count(cx));
+        press(cx, "enter");
+        until(cx, &opened, |window| {
+            window.within("page").try_find("list-count").is_some()
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Deployments"]);
+            assert_eq!(screen(window, "Deployments").selected(), Some(true));
+            assert_eq!(screen(window, "Overview").selected(), Some(false));
+            // The row that was pressed is gone with the overview: the
+            // keyboard is in the list it opened, not nowhere.
+            let focused = window.elements().into_iter();
+            let focused: Vec<_> = focused
+                .filter(|element| element.try_focused() == Ok(Some(true)))
+                .collect();
+            let list = gpui_kit::ElementId::from("list");
+            assert!(
+                focused.iter().any(|element| element.path().contains(&list)),
+                "{:?}",
+                focused
+                    .iter()
+                    .map(|element| element.path().to_vec())
+                    .collect::<Vec<_>>()
+            );
+        });
+    }
+
+    /// The overview in the frame, at the window the app opens with and at
+    /// the smallest it allows, with the longest of what it can say above its
+    /// parts: a long cluster name beside the heading, and every part
+    /// refused, each for its own long reason.
+    #[gpui_kit::test]
+    fn the_overview_keeps_what_it_says_inside_the_page_and_scrolls_to_what_does_not_fit(
+        cx: &mut TestAppContext,
+    ) {
+        const NAME: &str =
+            "arn:aws:eks:eu-central-1:000000000000:cluster/payments-production-blue-a-very-long-name";
+        const REFUSAL: &str = "is forbidden: User \"system:serviceaccount:payments:overview-viewer\" cannot list resource at the cluster scope: RBAC: clusterrole.rbac.authorization.k8s.io \"view-everything\" not found";
+        let mut long = cluster("/k/config", NAME);
+        long.is_current = true;
+        let opened = opened_with(cx, Map::new(), Ok(vec![long]));
+        answering(cx, |capability, _| Err(format!("{capability} {REFUSAL}")));
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Overview", cx)
+        });
+        until(cx, &opened, overview_read);
+
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, cx| {
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                // The head: all of it in the page, the name cut to fit
+                // between the heading and Refresh, and still said whole.
+                let (of, refresh) = (inside.find("overview-of"), inside.find("refresh"));
+                assert_eq!(of.label(), Some(NAME));
+                for one in [of.bounds(), refresh.bounds()] {
+                    assert!(
+                        one.left() >= page.left()
+                            && one.right() <= page.right()
+                            && one.top() >= page.top()
+                            && one.bottom() <= page.bottom(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+                assert!(of.bounds().right() <= refresh.bounds().left());
+                assert_eq!(of.bounds().size.height, px(20.));
+                // Each part's own reason, none wider than the page.
+                for at in 0..5 {
+                    let id: &'static str = format!("unread-reason-{at}").leak();
+                    let why = inside.find(id).bounds();
+                    assert!(
+                        why.left() >= page.left() && why.right() <= page.right(),
+                        "{wide}: {why:?} outside {page:?}"
+                    );
+                }
+                assert!(inside.try_find("unread-5").is_none());
+                let tile = inside.find("stat-pods").bounds();
+                assert!(tile.left() >= page.left() && tile.right() <= page.right());
+
+                // Five reasons are more than the page is tall: the last row
+                // is below it, and the wheel brings it in.
+                let last =
+                    |window: &mut Window| window.within("page").find("count-services").bounds();
+                assert!(
+                    last(window).bottom() > page.bottom(),
+                    "{wide}: {:?}",
+                    last(window)
+                );
+                window.scroll(
+                    "unread-0",
+                    ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                    cx,
+                );
+                window.render_frame(cx);
+                let row = last(window);
+                assert!(
+                    row.bottom() <= page.bottom() && row.top() >= page.top(),
+                    "{wide}: {row:?} outside {page:?}"
+                );
+                assert!(row.left() >= page.left() && row.right() <= page.right());
+                // The head stays where it was.
+                assert_eq!(
+                    window.within("page").find("refresh").bounds(),
+                    refresh.bounds()
+                );
+                window.scroll(
+                    "count-services",
+                    ScrollDelta::Pixels(point(px(0.), px(4000.))),
+                    cx,
+                );
+            });
+        }
     }
 
     /// The switch between kinds is one more row above the table: in the

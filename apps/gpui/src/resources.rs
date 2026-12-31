@@ -630,6 +630,13 @@ impl ResourceList {
         self.kind
     }
 
+    /// Put the keyboard on the table: for a list opened from a control that
+    /// is gone once the list is drawn.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table
+            .update(cx, |table, cx| table.focus_handle(cx).focus(window, cx));
+    }
+
     /// Close the pane: let go of the row, and leave the keyboard on the
     /// table it was picked in.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {

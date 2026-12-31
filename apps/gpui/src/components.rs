@@ -100,6 +100,7 @@ impl RenderOnce for ClusterMark {
 pub struct StateLine {
     id: ElementId,
     text: SharedString,
+    one_line: bool,
 }
 
 impl StateLine {
@@ -107,7 +108,18 @@ impl StateLine {
         Self {
             id: id.into(),
             text: text.into(),
+            one_line: false,
         }
+    }
+}
+
+impl StateLine {
+    /// Keep it to one line, cut where it does not fit what holds it: for a
+    /// line beside a heading, where a second line has no room. A screen
+    /// reader still hears all of it.
+    pub fn one_line(mut self) -> Self {
+        self.one_line = true;
+        self
     }
 }
 
@@ -118,7 +130,12 @@ impl RenderOnce for StateLine {
             .test_support()
             .role(Role::Status)
             .aria_label(self.text.clone())
-            .child(Label::new(self.text).text_color(cx.theme().muted_foreground))
+            .when(self.one_line, |line| line.min_w_0())
+            .child(
+                Label::new(self.text)
+                    .text_color(cx.theme().muted_foreground)
+                    .when(self.one_line, |text| text.truncate()),
+            )
     }
 }
 
@@ -486,6 +503,126 @@ impl RenderOnce for Facts {
     }
 }
 
+/// One figure about a thing, as the design draws a tile: what it counts in
+/// small, how many in large, and under that a line on how it stands, with
+/// the dot of its tone.
+///
+/// It knows nothing of reading: a screen that has no figure yet hands it a
+/// dash and says so in the line.
+#[derive(IntoElement)]
+pub struct Stat {
+    id: ElementId,
+    counts: SharedString,
+    figure: SharedString,
+    stands: Option<(SharedString, Tone)>,
+}
+
+impl Stat {
+    pub fn new(
+        id: impl Into<ElementId>,
+        counts: impl Into<SharedString>,
+        figure: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            counts: counts.into(),
+            figure: figure.into(),
+            stands: None,
+        }
+    }
+
+    /// How the figure stands, such as "All ready".
+    pub fn stands(mut self, said: impl Into<SharedString>, tone: Tone) -> Self {
+        self.stands = Some((said.into(), tone));
+        self
+    }
+}
+
+impl RenderOnce for Stat {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let said = match &self.stands {
+            Some((stands, _)) => format!("{}: {}, {stands}", self.counts, self.figure),
+            None => format!("{}: {}", self.counts, self.figure),
+        };
+        v_flex()
+            .id(self.id)
+            .test_support()
+            .role(Role::Group)
+            .aria_label(said)
+            // The design's tile: 14px by 16px around it, 4px between lines,
+            // what it counts at 11px in capitals, the figure at 24px.
+            .px_4()
+            .py(px(14.))
+            .gap_1()
+            .child(
+                Label::new(self.counts.to_uppercase())
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Label::new(self.figure)
+                    .text_2xl()
+                    .line_height(px(28.))
+                    .font_semibold(),
+            )
+            .children(
+                self.stands
+                    .map(|(stands, tone)| StatusMark::new(stands, tone)),
+            )
+    }
+}
+
+/// A row that names a thing and says how many of it there are, and opens
+/// what it counts when pressed.
+#[derive(IntoElement)]
+pub struct CountRow {
+    id: ElementId,
+    name: SharedString,
+    count: SharedString,
+    open: OnClick,
+}
+
+impl CountRow {
+    /// `count` is said as it is given: a number, or why there is none.
+    pub fn new(
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        count: impl Into<SharedString>,
+        open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            count: count.into(),
+            open: Box::new(open),
+        }
+    }
+}
+
+impl RenderOnce for CountRow {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        // The kit's button: it takes Tab, Enter and Space, and says it is
+        // one. Its own label would sit in the middle, so the row lays out
+        // its two ends itself and names itself whole.
+        let muted = cx.theme().muted_foreground;
+        Button::new(self.id)
+            .ghost()
+            .w_full()
+            .accessibility_label(format!("{}, {}", self.name, self.count))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .gap_4()
+                    .child(Label::new(self.name))
+                    .child(Label::new(self.count).text_color(muted)),
+            )
+            .on_click(self.open)
+    }
+}
+
 /// How wide the design draws a pane beside a page.
 const SIDE_PANE_WIDTH: f32 = 372.;
 /// The most of what holds it that a pane takes: the page keeps the larger
@@ -703,8 +840,8 @@ mod tests {
     };
 
     use super::{
-        nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, NamespacePicker, NavList,
-        NavTitle, ReadFailure, SidePane, StateLine, StatusMark,
+        nav_heading, nav_row, Chosen, ClusterMark, CountRow, ErrorNotice, Facts, NamespacePicker,
+        NavList, NavTitle, ReadFailure, SidePane, Stat, StateLine, StatusMark,
     };
     use crate::status::Tone;
     use gpui_kit::assets::IconName;
@@ -1123,6 +1260,127 @@ mod tests {
             assert!(long_value.bounds().size.width > px(300.));
             assert_eq!(long_name.bounds().top(), long_value.bounds().top());
             assert!(window.find("facts").bounds().size.width <= px(300.));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_figure_says_what_it_counts_how_many_and_how_that_stands(cx: &mut TestAppContext) {
+        let window = alone(cx, || {
+            div()
+                .child(Stat::new("nodes", "Nodes", "3").stands("All ready", Tone::Success))
+                .child(Stat::new("pods", "Pods running", "30"))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            // What it counts is drawn in capitals, as the design's tiles.
+            assert_eq!(
+                drawn(window),
+                ["NODES", "3", "All ready", "PODS RUNNING", "30"]
+            );
+            // One thing to a screen reader, said whole.
+            let tile = window.find("nodes");
+            assert_eq!(tile.role(), Some(Role::Group));
+            assert_eq!(tile.label(), Some("Nodes: 3, All ready"));
+            assert_eq!(window.find("pods").label(), Some("Pods running: 30"));
+
+            let rows = texts(window);
+            let [counts, figure, stands] = [0, 1, 2].map(|ix| rows[ix].bounds());
+            // What it counts, the figure under it and larger, then how it
+            // stands, after the dot of its tone.
+            assert!(counts.bottom() <= figure.top() && figure.bottom() <= stands.top());
+            assert!(
+                figure.size.height >= counts.size.height * 1.5,
+                "{figure:?} {counts:?}"
+            );
+            assert_eq!(counts.left(), figure.left());
+            let dot = window.within("nodes").find("status-dot").bounds();
+            assert!(dot.left() >= counts.left() && dot.right() < stands.left());
+            // One without that line has no dot either.
+            assert!(window.within("pods").try_find("status-dot").is_none());
+            for text in [counts, figure, stands] {
+                assert!(tile.bounds().contains(&text.origin), "{text:?}");
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_counted_row_names_a_thing_says_how_many_and_opens_it_from_the_pointer_or_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = Rc::new(Cell::new(0));
+        let count = opened.clone();
+        let window = alone(cx, move || {
+            let (first, second) = (count.clone(), count.clone());
+            div()
+                .w(px(300.))
+                .child(CountRow::new("count-pods", "Pods", "38", move |_, _, _| {
+                    first.set(first.get() + 1)
+                }))
+                .child(CountRow::new(
+                    "count-services",
+                    "Services",
+                    "Could not be counted",
+                    move |_, _, _| second.set(second.get() + 100),
+                ))
+                .into_any_element()
+        });
+        see(cx, window, |window, cx| {
+            assert_eq!(
+                drawn(window),
+                ["Pods", "38", "Services", "Could not be counted"]
+            );
+            let row = window.find("count-pods");
+            assert_eq!(row.role(), Some(Role::Button));
+            assert_eq!(row.label(), Some("Pods, 38"));
+            assert_eq!(
+                window.find("count-services").label(),
+                Some("Services, Could not be counted")
+            );
+            // As wide as what holds it: the name at one end, the count at
+            // the other, on one line.
+            assert_eq!(row.bounds().size.width, px(300.));
+            let rows = texts(window);
+            let (name, count) = (rows[0].bounds(), rows[1].bounds());
+            assert!(name.right() < count.left());
+            assert!(count.right() > row.bounds().right() - px(24.), "{count:?}");
+            assert!(name.top() < count.bottom() && count.top() < name.bottom());
+            window.click("count-pods", cx);
+        });
+        assert_eq!(opened.get(), 1);
+        // Tab reaches the rows in order, and Enter presses the one it is on.
+        see(cx, window, |window, cx| {
+            window.press("tab", cx);
+            window.press("tab", cx);
+        });
+        see(cx, window, |window, cx| {
+            assert_eq!(window.find("count-services").focused(), Some(true));
+            window.press("enter", cx);
+        });
+        assert_eq!(opened.get(), 101);
+    }
+
+    #[gpui_kit::test]
+    fn a_state_line_kept_to_one_line_is_cut_where_it_does_not_fit_and_still_said_whole(
+        cx: &mut TestAppContext,
+    ) {
+        let long = "arn:aws:eks:eu-central-1:000000000000:cluster/a-very-long-cluster-name · eks · v1.36.1";
+        let window = alone(cx, move || {
+            div()
+                .child(StateLine::new("wrapped", long))
+                .child(StateLine::new("cut", long).one_line())
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let (wrapped, cut) = (window.find("wrapped"), window.find("cut"));
+            // Left alone it goes on to more lines; kept to one, it does not.
+            assert!(
+                wrapped.bounds().size.height >= px(40.),
+                "{:?}",
+                wrapped.bounds()
+            );
+            assert_eq!(cut.bounds().size.height, px(20.));
+            assert!(cut.bounds().size.width <= px(300.), "{:?}", cut.bounds());
+            assert_eq!(cut.label(), Some(long));
         });
     }
 
