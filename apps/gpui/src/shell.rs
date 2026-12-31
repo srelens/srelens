@@ -44,7 +44,6 @@ use crate::components::{
 };
 use crate::kinds;
 use crate::nav::{self, Screen};
-use crate::pods::PodsScreen;
 use crate::resources::ResourceList;
 use crate::settings::{self, Mark, Mode};
 use crate::theme;
@@ -72,14 +71,9 @@ pub struct Shell {
     current: Option<String>,
     /// The screen in the page; none is home.
     screen: Option<&'static Screen>,
-    /// The Pods screen while it is the page, with what the cluster it reads
-    /// is asked by and its name. Another cluster gets a screen of its own, so
-    /// an answer that arrives late has nowhere to show but the screen that
-    /// asked.
-    pods: Option<((String, String), Entity<PodsScreen>)>,
-    /// The list of a kind while it is the page, with the kind's screen and
-    /// the same two facts about the cluster. Another kind, like another
-    /// cluster, gets a list of its own.
+    /// The list of a kind while it is the page, with what it was opened
+    /// for. Another kind, or another cluster, gets a list of its own, so an
+    /// answer that arrives late has nowhere to show but the list that asked.
     list: Option<(Listed, Entity<ResourceList>)>,
     /// The groups of the navigation that show their heading alone, by label.
     closed: HashSet<&'static str>,
@@ -106,7 +100,6 @@ impl Shell {
             unread: None,
             current: None,
             screen: None,
-            pods: None,
             list: None,
             closed: nav::GROUPS
                 .iter()
@@ -216,9 +209,8 @@ impl Shell {
         }
     }
 
-    /// Open, keep or close the screen of the page, so that it is the page
-    /// exactly while its entry is chosen for a cluster, and reads that
-    /// cluster: Pods, or the list of a kind.
+    /// Open, keep or close the list of the page, so that it is the page
+    /// exactly while a kind is chosen for a cluster, and reads that cluster.
     fn keep_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = match (self.screen, self.current()) {
             (Some(screen), Some(cluster)) => {
@@ -231,22 +223,6 @@ impl Shell {
             }
             _ => None,
         };
-
-        let pods = wanted
-            .clone()
-            .filter(|(screen, ..)| *screen == "pods")
-            .map(|(_, asks, name)| (asks, name));
-        if self.pods.as_ref().map(|(cluster, _)| cluster) != pods.as_ref() {
-            self.pods = pods.map(|cluster| {
-                let (asks, name) = cluster.clone();
-                let screen = cx.new(|cx| {
-                    let mut screen = PodsScreen::new(name, asks, window, cx);
-                    screen.load(cx);
-                    screen
-                });
-                (cluster, screen)
-            });
-        }
 
         let list = wanted.filter(|(screen, ..)| kinds::of(screen).is_some());
         if self.list.as_ref().map(|(of, _)| of) != list.as_ref() {
@@ -411,13 +387,10 @@ impl Shell {
                     }))
             }
             // A screen is the page's region and sets its own text in.
-            (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() || self.list.is_some() => {
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .children(self.pods.as_ref().map(|(_, screen)| screen.clone()))
-                    .children(self.list.as_ref().map(|(_, list)| list.clone()))
-            }
+            (Read::Done(_), Some(_), Some(_)) if self.list.is_some() => v_flex()
+                .flex_1()
+                .min_h_0()
+                .children(self.list.as_ref().map(|(_, list)| list.clone())),
             (Read::Done(_), Some(_), Some(screen)) => body
                 .child(heading(screen.label.into()))
                 .child(Self::state(format!(
@@ -1537,7 +1510,7 @@ mod tests {
         until(cx, &opened, |window| !pod_rows(window).is_empty());
         see(cx, &opened, |window, _| {
             let page = window.find("page").bounds();
-            let screen = window.find("pods").bounds();
+            let screen = window.find("list").bounds();
             // The one pixel is the page's own outline.
             let edge = px(1.);
             assert_eq!(

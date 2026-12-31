@@ -17,9 +17,6 @@
 //!   not a failure; rows.
 //! - **Keyboard path.** Refresh and Try again are kit buttons, so Tab
 //!   reaches them; the table is the kit's.
-//!
-//! Pods has this screen's shape in a file of its own (`pods.rs`) until it
-//! moves onto the table of kinds (#1175).
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;

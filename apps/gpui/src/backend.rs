@@ -15,7 +15,6 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use srelens_capability::{CapabilityError, Registry};
 use srelens_kube::contexts::{ContextDto, ListContextsOut};
-use srelens_kube::workloads::{ListPodsOut, PodSummary};
 
 use crate::kinds::Kind;
 
@@ -90,25 +89,11 @@ impl Backend {
         }
     }
 
-    /// The pods of `cluster` in `namespace`, or in every namespace when it
-    /// is empty. `cluster` is the pinned ID [`Backend::clusters`] listed it
-    /// with, which names that cluster and no other; the name it is listed
-    /// under also reads, but can come to mean another cluster.
-    pub fn pods(
-        &self,
-        cluster: &str,
-        namespace: &str,
-    ) -> impl Future<Output = Result<Vec<PodSummary>, String>> + Send + 'static {
-        let listed = self.call::<ListPodsOut>(
-            "k8s.listPods",
-            json!({ "context": cluster, "namespace": namespace }),
-        );
-        async { listed.await.map(|out| out.pods) }
-    }
-
     /// The rows of `kind` in `cluster`, each as the capability describes it:
-    /// from every namespace, for a kind that lives in one. `cluster` is what
-    /// [`Backend::pods`] is asked by.
+    /// from every namespace, for a kind that lives in one. `cluster` is the
+    /// pinned ID [`Backend::clusters`] listed it with, which names that
+    /// cluster and no other; the name it is listed under also reads, but can
+    /// come to mean another cluster.
     pub fn list(
         &self,
         kind: &'static Kind,
@@ -186,6 +171,7 @@ mod tests {
 
     use super::Backend;
     use crate::fixtures::{backend_listing_pods, pod, pods};
+    use crate::kinds::{self, Kind};
     use srelens_kube::contexts::ContextDto;
 
     /// Ask the backend and wait for its answer, as startup does.
@@ -318,7 +304,7 @@ users:
     }
 
     #[test]
-    fn pods_asks_by_cluster_name_and_namespace_and_reads_the_rows_back() {
+    fn a_list_asks_by_cluster_in_every_namespace_and_reads_the_rows_back() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let record = asked.clone();
         let backend = backend_listing_pods(vec![], move |input| {
@@ -329,39 +315,55 @@ users:
             ]))
         });
 
-        let rows = read(&backend, |b| b.pods("kind-demo", "payments")).unwrap();
+        let rows = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap();
 
         assert_eq!(
             *asked.lock().unwrap(),
-            [json!({ "context": "kind-demo", "namespace": "payments" })]
+            [json!({ "context": "kind-demo", "namespace": "" })]
         );
         let seen: Vec<_> = rows
             .iter()
-            .map(|p| {
-                (
-                    p.name.as_str(),
-                    p.status.as_str(),
-                    p.ready.as_str(),
-                    p.restarts,
-                )
-            })
+            .map(|p| (&p["name"], &p["status"], &p["ready"], &p["restarts"]))
             .collect();
         assert_eq!(
             seen,
             [
-                ("api-7d9", "Running", "1/1", 0),
-                ("legacy-4wc", "CrashLoopBackOff", "0/1", 7)
+                (
+                    &json!("api-7d9"),
+                    &json!("Running"),
+                    &json!("1/1"),
+                    &json!(0)
+                ),
+                (
+                    &json!("legacy-4wc"),
+                    &json!("CrashLoopBackOff"),
+                    &json!("0/1"),
+                    &json!(7)
+                ),
             ]
         );
     }
 
+    fn pods_kind() -> &'static Kind {
+        kinds::of("pods").unwrap()
+    }
+
     #[test]
-    fn pods_fails_in_the_clusters_own_words() {
+    fn an_answer_without_the_kinds_rows_is_a_failure_not_an_empty_list() {
+        let backend = backend_listing_pods(vec![], |_| Ok(json!({ "items": [] })));
+
+        let error = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap_err();
+
+        assert_eq!(error, "k8s.listPods answered without its pods");
+    }
+
+    #[test]
+    fn a_list_fails_in_the_clusters_own_words() {
         let backend = backend_listing_pods(vec![], |_| {
             Err("pods is forbidden: User \"dev\" cannot list resource \"pods\"".into())
         });
 
-        let error = read(&backend, |b| b.pods("kind-demo", "")).unwrap_err();
+        let error = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap_err();
 
         assert_eq!(
             error,
@@ -393,7 +395,7 @@ users:
             requests
         });
 
-        let rows = read(&backend, |b| b.pods("kind-demo", "")).unwrap();
+        let rows = read(&backend, |b| b.list(pods_kind(), "kind-demo")).unwrap();
 
         let asked: Vec<_> = requests
             .lock()
@@ -403,19 +405,18 @@ users:
             .collect();
         assert_eq!(asked, ["/api/v1/pods"]);
         assert_eq!(rows.len(), 1);
-        let pod = &rows[0];
+        // As the list shows it: the columns of the kind, in order, bar the
+        // age, which moves.
+        let shown: Vec<_> = pods_kind()
+            .columns
+            .iter()
+            .map(|column| column.show(&rows[0]).0)
+            .collect();
         assert_eq!(
-            (
-                pod.namespace.as_str(),
-                pod.name.as_str(),
-                pod.phase.as_str()
-            ),
-            ("payments", "legacy-4wc", "Running")
+            shown[..5],
+            ["legacy-4wc", "payments", "CrashLoopBackOff", "0/1", "1123"]
         );
-        assert_eq!(
-            (pod.status.as_str(), pod.ready.as_str(), pod.restarts),
-            ("CrashLoopBackOff", "0/1", 1123)
-        );
+        assert_eq!(rows[0]["phase"], "Running");
     }
 
     #[test]

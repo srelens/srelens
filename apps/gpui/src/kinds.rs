@@ -10,13 +10,12 @@
 //! field of the row as the capability answers it; a test below asks the real
 //! capabilities and fails on a key they do not send.
 //!
-//! Not here yet: Pods, which has a screen of its own until it moves onto
-//! this table (#1175), and Jobs and CronJobs, which the design draws with
-//! the other workloads on one screen.
+//! Not here yet: Jobs and CronJobs, which the design draws with the other
+//! workloads on one screen.
 
 use serde_json::Value;
 
-use crate::status::{node_status, phase_tone, Tone};
+use crate::status::{node_status, phase_tone, pod_status, Tone};
 
 pub struct Kind {
     /// The screen of the navigation this kind is the page of.
@@ -118,6 +117,16 @@ fn status(word: &str, tone: Tone) -> (String, Option<Tone>) {
 fn node(row: &Value) -> (String, Option<Tone>) {
     let cordoned = row.get("unschedulable") == Some(&Value::Bool(true));
     let (word, tone) = node_status(text(row, "status"), cordoned);
+    (word, Some(tone))
+}
+
+/// kubectl's word for a pod, worked out for a row that brings none.
+fn pod(row: &Value) -> (String, Option<Tone>) {
+    let (word, tone) = pod_status(
+        text(row, "phase"),
+        text(row, "status"),
+        text(row, "waitingReason"),
+    );
     (word, Some(tone))
 }
 
@@ -264,6 +273,23 @@ pub const KINDS: &[Kind] = &[
             NAME,
             worded("phase", "Status", 140., phase),
             worded("labels", "Labels", 320., labels),
+            AGE,
+        ],
+    },
+    Kind {
+        screen: "pods",
+        title: "Pods",
+        one: "pod",
+        many: "pods",
+        capability: "k8s.listPods",
+        answer: "pods",
+        namespaced: true,
+        columns: &[
+            NAME,
+            NAMESPACE,
+            worded("status", "Status", 190., pod),
+            plain("ready", "Ready", 80.),
+            plain("restarts", "Restarts", 90.),
             AGE,
         ],
     },
@@ -548,13 +574,11 @@ mod tests {
     use crate::status::Tone::{self, Danger, Success, Warning};
 
     /// The screens of the navigation that are not the plain list of one kind:
-    /// each is, or will be, a screen of its own. Pods is one until it moves
-    /// onto the table (#1175).
+    /// each is, or will be, a screen of its own.
     const OWN: &[&str] = &[
         "overview",
         "problems",
         "events",
-        "pods",
         "jobs",
         "incidents",
         "topology",
@@ -681,6 +705,38 @@ mod tests {
                         "updated": 1, "service": "" }),
             ),
             ["db", "payments", "1/1", "1", "—", "—"]
+        );
+    }
+
+    #[test]
+    fn a_pod_is_a_row_of_what_kubectl_would_say_about_it() {
+        let pod = |phase: &str, word: &str, waiting: &str| {
+            json!({ "name": "api-7d9", "namespace": "payments", "phase": phase, "status": word,
+                    "waitingReason": waiting, "ready": "0/1", "restarts": 7, "age": "3d" })
+        };
+        assert_eq!(
+            shown(
+                "pods",
+                pod("Running", "CrashLoopBackOff", "CrashLoopBackOff")
+            ),
+            ["api-7d9", "payments", "CrashLoopBackOff", "0/1", "7", "3d"]
+        );
+        let status = |phase: &str, word: &str, waiting: &str| {
+            cell("pods", "status", pod(phase, word, waiting))
+        };
+        assert_eq!(
+            status("Running", "Running", ""),
+            ("Running".into(), Some(Success))
+        );
+        assert_eq!(
+            status("Running", "CrashLoopBackOff", "CrashLoopBackOff"),
+            ("CrashLoopBackOff".into(), Some(Danger))
+        );
+        // A row from a backend that sends no kubectl word: the word is
+        // worked out as the current app does.
+        assert_eq!(
+            status("Pending", "", "ContainerCreating"),
+            ("ContainerCreating".into(), Some(Warning))
         );
     }
 
