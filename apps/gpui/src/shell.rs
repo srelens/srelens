@@ -16,6 +16,14 @@
 //! - **Keyboard path.** The rail's marks and the home button are kit buttons
 //!   and the navigation is the kit's tree, so Tab reaches each and the tree
 //!   takes the arrow keys.
+//! - **A screen of more than one kind.** Jobs and CronJobs are one entry of
+//!   the navigation. The page offers its kinds in a row over the list, kit
+//!   tabs: one stop for Tab, the arrows go along them and Enter opens one.
+//!   A press replaces the list, which is of one kind, with a list of the
+//!   other on the namespaces chosen for the cluster. The row is the frame's
+//!   so that it outlives that: the keyboard stays where it was, and a kind
+//!   the cluster refuses leaves the other a press away. The frame keeps
+//!   which kind a reader left such a screen on, while the app runs.
 //!
 //! What is shown is keyed by a cluster's key, never its name or its place on
 //! the rail: a name can change in the kubeconfig and several clusters will be
@@ -44,7 +52,7 @@ use crate::components::{
 };
 use crate::kinds::{self, Kind};
 use crate::nav::{self, Screen};
-use crate::resources::{ResourceList, Switched};
+use crate::resources::ResourceList;
 use crate::settings::{self, Mark, Mode};
 use crate::theme;
 
@@ -257,13 +265,6 @@ impl Shell {
                     this.scopes.insert(asks.clone(), chosen.0.clone());
                 })
                 .detach();
-                // The list stays the kind it is: the next frame opens the
-                // one it says was asked for.
-                cx.subscribe(&list, |this, _, to: &Switched, cx| {
-                    this.part = Some(to.0);
-                    cx.notify();
-                })
-                .detach();
                 (of, list)
             });
         }
@@ -473,6 +474,30 @@ impl Shell {
         )
     }
 
+    /// The kinds the screen stands for, when it stands for more than one,
+    /// in a row over the list. Here and not in the list, which is replaced
+    /// by the press: the keyboard stays on a switch that stays, and a kind
+    /// that cannot be read does not keep a reader from the other.
+    fn render_switch(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (_, list) = self.list.as_ref()?;
+        let shown = list.read(cx).kind();
+        let beside: Vec<&'static Kind> = kinds::on(shown.screen).collect();
+        if beside.len() < 2 {
+            return None;
+        }
+        let at = beside.iter().position(|kind| std::ptr::eq(*kind, shown))?;
+        let bar = TabBar::new("kind")
+            .segmented()
+            .children(beside.iter().map(|kind| kind.title))
+            .selected_index(at)
+            .on_click(cx.listener(move |this, to: &usize, _, cx| {
+                this.part = Some(beside[*to]);
+                cx.notify();
+            }));
+        let row = h_flex().id("kinds").test_support().flex_none();
+        Some(row.px_5().pt_4().child(bar))
+    }
+
     fn render_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.screen.map_or("Home", |screen| screen.label);
         v_flex()
@@ -493,6 +518,7 @@ impl Shell {
                     .child(Tab::new().label(title)),
             )
             .children(self.render_unread(cx))
+            .children(self.render_switch(cx))
             .child(self.render_body(cx))
     }
 
@@ -1997,14 +2023,14 @@ mod tests {
         let last = || asked.lock().unwrap().last().cloned().unwrap();
         let kinds = |cx: &mut TestAppContext| {
             see(cx, &opened, |window, _| {
-                let tabs = window.within("list").find_all_by_role(Role::Tab);
+                let tabs = window.within("kinds").find_all_by_role(Role::Tab);
                 let shown = tabs.iter().filter(|tab| tab.selected() == Some(true));
                 labels(shown.cloned().collect())
             })
         };
         let press_kind = |cx: &mut TestAppContext, title: &str| {
             see(cx, &opened, |window, cx| {
-                let tabs = window.within("list").find_all_by_role(Role::Tab);
+                let tabs = window.within("kinds").find_all_by_role(Role::Tab);
                 let tab = tabs.iter().find(|tab| tab.label() == Some(title));
                 let at = tab.expect("offered").bounds().center();
                 window.pointer_down(at, MouseButton::Left, cx);
@@ -2020,6 +2046,15 @@ mod tests {
         until(cx, &opened, |window| !pod_rows(window).is_empty());
         assert_eq!(last(), ("k8s.listJobs", every));
         assert_eq!(kinds(cx), ["Jobs"]);
+        // Over the list it switches, and the kind that is shown is nothing
+        // to switch to: it is not read again.
+        see(cx, &opened, |window, _| {
+            let (switch, list) = (window.find("kinds").bounds(), window.find("list").bounds());
+            assert!(switch.bottom() <= list.top(), "{switch:?} {list:?}");
+        });
+        press_kind(cx, "Jobs");
+        see(cx, &opened, |_, _| ());
+        assert_eq!(asked.lock().unwrap().len(), 1);
         choose(cx, &opened, "a-namespace");
         until(cx, &opened, |_| last() == ("k8s.listJobs", chose.clone()));
 
@@ -2039,6 +2074,10 @@ mod tests {
         let read = asked.lock().unwrap().len();
         see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
         until(cx, &opened, |_| last().0 == "k8s.listPods");
+        // A screen of one kind has nothing to switch between.
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("kinds").is_none())
+        });
         see(cx, &opened, |window, cx| {
             open_screen(window, "Jobs and CronJobs", cx)
         });
@@ -2048,6 +2087,93 @@ mod tests {
         press_kind(cx, "Jobs");
         until(cx, &opened, |_| last() == ("k8s.listJobs", chose.clone()));
         assert_eq!(kinds(cx), ["Jobs"]);
+    }
+
+    /// The frame remembers the kind a reader left the screen on, so one
+    /// that cannot be read must not be where they are left: the other is a
+    /// press away, over the failure too.
+    #[gpui_kit::test]
+    fn a_kind_the_cluster_refuses_leaves_the_other_of_its_screen_a_press_away(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(|kind, _| match kind.capability {
+                "k8s.listCronJobs" => Err("cronjobs.batch is forbidden".to_string()),
+                _ => Ok(one_of(kind)),
+            }))
+        });
+        cx.executor().allow_parking();
+        let press_kind = |cx: &mut TestAppContext, title: &str| {
+            see(cx, &opened, |window, cx| {
+                let tabs = window.within("kinds").find_all_by_role(Role::Tab);
+                let tab = tabs.iter().find(|tab| tab.label() == Some(title));
+                let at = tab.expect("offered").bounds().center();
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            })
+        };
+        let refused = |window: &mut Window| window.within("page").try_find("retry").is_some();
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Jobs and CronJobs", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        press_kind(cx, "CronJobs");
+        until(cx, &opened, refused);
+        // Away and back: the refusal again, and the way out of it.
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Jobs and CronJobs", cx)
+        });
+        until(cx, &opened, refused);
+        press_kind(cx, "Jobs");
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| assert!(!refused(window)));
+    }
+
+    /// Pressed from the keyboard, the switch replaces the list that held
+    /// the key. The keyboard stays in the page, on the kind now shown.
+    #[gpui_kit::test]
+    fn the_keyboard_stays_on_the_switch_when_it_changes_the_kind(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        listing_kinds(cx);
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Jobs and CronJobs", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        let focused = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| {
+                let tabs = window.within("kinds").find_all_by_role(Role::Tab);
+                let focused = tabs.into_iter().find(|tab| tab.focused() == Some(true));
+                focused.and_then(|tab| tab.label().map(str::to_string))
+            })
+        };
+        let press = |cx: &mut TestAppContext, key: &str| {
+            see(cx, &opened, |window, cx| window.press(key, cx));
+        };
+        for _ in 0..60 {
+            press(cx, "tab");
+            if focused(cx).is_some() {
+                break;
+            }
+        }
+        assert_eq!(focused(cx).as_deref(), Some("Jobs"));
+        press(cx, "right");
+        press(cx, "enter");
+        until(cx, &opened, |window| {
+            let headings = window.within("page").find_all_by_role(Role::ColumnHeader);
+            labels(headings).contains(&"Schedule".to_string())
+        });
+        assert_eq!(focused(cx).as_deref(), Some("CronJobs"));
+        // The switch is one stop, and the next is in the list under it,
+        // not at the top of the window.
+        press(cx, "tab");
+        assert_eq!(focused(cx), None);
+        see(cx, &opened, |window, _| {
+            let picker = window.within("list").find_all_by_role(Role::ComboBox);
+            assert_eq!(picker[0].focused(), Some(true));
+        });
     }
 
     /// The switch between kinds is one more row above the table: in the
@@ -2065,7 +2191,7 @@ mod tests {
         });
         until(cx, &opened, |window| !pod_rows(window).is_empty());
         let shown = |window: &mut Window| {
-            let tabs = window.within("list").find_all_by_role(Role::Tab);
+            let tabs = window.within("kinds").find_all_by_role(Role::Tab);
             let shown = tabs.into_iter().filter(|tab| tab.selected() == Some(true));
             labels(shown.collect())
         };
@@ -2074,7 +2200,7 @@ mod tests {
             let mut above = Vec::new();
             for kind in ["CronJobs", "Jobs"] {
                 see(cx, &opened, |window, cx| {
-                    let tabs = window.within("list").find_all_by_role(Role::Tab);
+                    let tabs = window.within("kinds").find_all_by_role(Role::Tab);
                     let tab = tabs.iter().find(|tab| tab.label() == Some(kind));
                     let at = tab.expect("offered").bounds().center();
                     window.pointer_down(at, MouseButton::Left, cx);
@@ -2085,8 +2211,8 @@ mod tests {
                 });
                 above.push(see(cx, &opened, |window, _| {
                     let page = window.find("page").bounds();
+                    let tabs = window.within("kinds").find_all_by_role(Role::Tab);
                     let inside = window.within("list");
-                    let tabs = inside.find_all_by_role(Role::Tab);
                     let mut above = vec![
                         inside.find_all_by_role(Role::ComboBox).remove(0).bounds(),
                         inside.find("refresh").bounds(),
