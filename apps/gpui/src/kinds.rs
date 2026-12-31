@@ -40,6 +40,36 @@ pub struct Kind {
     /// without one, and is never said to be in any.
     pub namespaced: bool,
     pub columns: &'static [Column],
+    /// What a row carries that the table has no room for, said where there
+    /// is room: beside the list, about the one row a reader picked. A
+    /// column's width means nothing here.
+    pub facts: &'static [Column],
+}
+
+impl Kind {
+    /// What kind of thing `row` is and where it lives, such as
+    /// "Pod · payments", or "Node" for one that lives in no namespace.
+    pub fn about(&self, row: &Value) -> String {
+        let mut letters = self.one.chars();
+        let one: String = letters
+            .next()
+            .map(|first| first.to_uppercase().chain(letters).collect())
+            .unwrap_or_default();
+        match text(row, "namespace") {
+            namespace if self.namespaced && !namespace.is_empty() => format!("{one} · {namespace}"),
+            _ => one,
+        }
+    }
+
+    /// Everything this kind says of `row` but its name and its namespace,
+    /// each under its heading: its columns in order, then its other facts.
+    pub fn says(&self, row: &Value) -> Vec<(&'static str, String)> {
+        let shown = self.columns.iter().chain(self.facts);
+        shown
+            .filter(|column| !matches!(column.key, "name" | "namespace"))
+            .map(|column| (column.heading, column.show(row).0))
+            .collect()
+    }
 }
 
 pub struct Column {
@@ -417,6 +447,7 @@ pub const KINDS: &[Kind] = &[
             plain("version", "Version", 140.),
             AGE,
         ],
+        facts: &[plain("taints", "Taints", 0.)],
     },
     Kind {
         screen: "namespaces",
@@ -432,6 +463,7 @@ pub const KINDS: &[Kind] = &[
             worded("labels", "Labels", 320., labels).fixed(),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "pods",
@@ -448,6 +480,11 @@ pub const KINDS: &[Kind] = &[
             plain("ready", "Ready", 80.),
             plain("restarts", "Restarts", 90.),
             AGE,
+        ],
+        facts: &[
+            plain("node", "Node", 0.),
+            plain("podIp", "Pod IP", 0.),
+            plain("image", "Image", 0.),
         ],
     },
     Kind {
@@ -466,6 +503,7 @@ pub const KINDS: &[Kind] = &[
             plain("available", "Available", 100.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "statefulsets",
@@ -483,6 +521,7 @@ pub const KINDS: &[Kind] = &[
             plain("service", "Service", 200.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "daemonsets",
@@ -502,6 +541,7 @@ pub const KINDS: &[Kind] = &[
             plain("available", "Available", 100.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "configmaps",
@@ -512,6 +552,7 @@ pub const KINDS: &[Kind] = &[
         answer: "configmaps",
         namespaced: true,
         columns: &[NAME, NAMESPACE, plain("keys", "Keys", 80.), AGE],
+        facts: &[],
     },
     Kind {
         screen: "secrets",
@@ -528,6 +569,7 @@ pub const KINDS: &[Kind] = &[
             plain("keys", "Keys", 80.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "services",
@@ -546,6 +588,7 @@ pub const KINDS: &[Kind] = &[
             plain("ports", "Ports", 200.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "ingresses",
@@ -564,6 +607,7 @@ pub const KINDS: &[Kind] = &[
             plain("ports", "Ports", 100.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "endpointslices",
@@ -582,6 +626,7 @@ pub const KINDS: &[Kind] = &[
             plain("service", "Service", 200.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "networkpolicies",
@@ -600,6 +645,7 @@ pub const KINDS: &[Kind] = &[
             plain("policyTypes", "Policy Types", 140.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "persistentvolumeclaims",
@@ -622,6 +668,7 @@ pub const KINDS: &[Kind] = &[
             plain("volume", "Volume", 260.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "persistentvolumes",
@@ -644,6 +691,7 @@ pub const KINDS: &[Kind] = &[
             plain("storageClass", "Storage Class", 160.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "storageclasses",
@@ -661,6 +709,7 @@ pub const KINDS: &[Kind] = &[
             worded("default", "Default", 110., default),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "serviceaccounts",
@@ -671,6 +720,7 @@ pub const KINDS: &[Kind] = &[
         answer: "serviceaccounts",
         namespaced: true,
         columns: &[NAME, NAMESPACE, plain("secrets", "Secrets", 80.), AGE],
+        facts: &[],
     },
     Kind {
         screen: "roles",
@@ -681,6 +731,7 @@ pub const KINDS: &[Kind] = &[
         answer: "roles",
         namespaced: true,
         columns: &[NAME, NAMESPACE, plain("rules", "Rules", 80.), AGE],
+        facts: &[],
     },
     Kind {
         screen: "rolebindings",
@@ -697,6 +748,7 @@ pub const KINDS: &[Kind] = &[
             plain("subjects", "Subjects", 90.),
             AGE,
         ],
+        facts: &[],
     },
     Kind {
         screen: "clusterroles",
@@ -707,6 +759,7 @@ pub const KINDS: &[Kind] = &[
         answer: "clusterroles",
         namespaced: false,
         columns: &[NAME, plain("rules", "Rules", 80.), AGE],
+        facts: &[],
     },
     Kind {
         screen: "clusterrolebindings",
@@ -722,6 +775,7 @@ pub const KINDS: &[Kind] = &[
             plain("subjects", "Subjects", 90.),
             AGE,
         ],
+        facts: &[],
     },
 ];
 
@@ -823,7 +877,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", kind.screen))
                 .rows;
             assert_eq!(rows.len(), 1, "{}", kind.screen);
-            for column in kind.columns {
+            for column in kind.columns.iter().chain(kind.facts) {
                 assert!(
                     rows[0].get(column.key).is_some(),
                     "{} has no {}: {}",
@@ -1074,6 +1128,73 @@ mod tests {
                         "updated": 1, "service": "" }),
             ),
             ["db", "payments", "1/1", "1", "—", "—"]
+        );
+    }
+
+    #[test]
+    fn a_kind_says_what_a_row_is_and_where_it_lives() {
+        let about = |screen: &str, row: Value| of(screen).unwrap().about(&row);
+        assert_eq!(
+            about(
+                "pods",
+                crate::fixtures::pod("payments", "api-1", "Running", "Running")
+            ),
+            "Pod · payments"
+        );
+        assert_eq!(
+            about("statefulsets", json!({ "name": "db", "namespace": "data" })),
+            "StatefulSet · data"
+        );
+        // One that lives in no namespace is in none, whatever its row says.
+        assert_eq!(
+            about("nodes", json!({ "name": "node-1", "namespace": "odd" })),
+            "Node"
+        );
+    }
+
+    #[test]
+    fn a_kind_says_of_a_row_what_its_columns_show_and_then_what_the_table_has_no_room_for() {
+        let says = |screen: &str, row: Value| of(screen).unwrap().says(&row);
+        let mut row = crate::fixtures::pod("payments", "api-1", "Pending", "CrashLoopBackOff");
+        row["podIp"] = json!("10.244.1.23");
+        assert_eq!(
+            says("pods", row),
+            [
+                ("Status", "CrashLoopBackOff".to_string()),
+                ("Ready", "0/1".to_string()),
+                ("Restarts", "7".to_string()),
+                ("Age", "3d".to_string()),
+                ("Node", "node-1".to_string()),
+                ("Pod IP", "10.244.1.23".to_string()),
+                ("Image", "acme/app:1".to_string()),
+            ]
+        );
+        let node = json!({
+            "name": "node-1", "status": "Ready", "roles": "worker", "internalIp": "10.0.0.7",
+            "version": "v1.34.1", "age": "41d", "taints": 2,
+        });
+        assert_eq!(
+            says("nodes", node).last(),
+            Some(&("Taints", "2".to_string()))
+        );
+    }
+
+    /// A secret's row says how many keys it has. Whatever else a row might
+    /// one day carry, only what the kind declares is said.
+    #[test]
+    fn a_kind_says_nothing_of_a_row_that_it_does_not_declare() {
+        let secret = json!({
+            "name": "ledger-db", "namespace": "payments", "type": "Opaque", "keys": 2,
+            "age": "9d", "data": { "password": "aHVudGVyMg==" },
+        });
+        let said = of("secrets").unwrap().says(&secret);
+        assert_eq!(
+            said,
+            [
+                ("Type", "Opaque".to_string()),
+                ("Keys", "2".to_string()),
+                ("Age", "9d".to_string()),
+            ]
         );
     }
 
