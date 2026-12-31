@@ -21,6 +21,15 @@
 //!   with a way to try again; nothing of the kind, which is an absence and
 //!   not a failure; rows; rows with the chosen namespaces that could not be
 //!   read named above them.
+//! - **The picked row.** Picking a row opens a pane beside the table about
+//!   that resource: its name, its kind and namespace, and what the kind says
+//!   of its row ([`Kind::says`]), which is every column in full and, for
+//!   some kinds, more than the table has room for. Nothing more is read for
+//!   it, so it says no more than the list knows: of a Secret, its type and
+//!   how many keys. The pane is about the resource and not the row: it stays
+//!   while the list is read again and says the new values after, stays under
+//!   a filter that hides the row, and goes when a read comes back without
+//!   the resource.
 //! - **Order and filter.** A heading orders the list: down, up, and back to
 //!   the cluster's order; a heading pressed with Shift adds to the order.
 //!   The filter keeps the rows that say what was typed in any column. Both
@@ -30,23 +39,32 @@
 //!   a kit input, so Tab reaches them; past the filter it reaches the table
 //!   and then each heading's control, which Enter presses. The namespace
 //!   picker comes before Refresh: Enter opens it, the arrows move in it,
-//!   Enter ticks, and Escape closes it with the keyboard still on it.
+//!   Enter ticks, and Escape closes it with the keyboard still on it. In
+//!   the table the arrows move the pick and the pane follows; Escape lets go
+//!   of the row, which closes the pane. Tab reaches the pane's close button
+//!   after the table, and closing leaves the keyboard on the table.
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
+};
 use gpui_kit::component::SelectionKey;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, AnyElement, App, Context, Entity, EventEmitter, SharedString, Window};
+use gpui_kit::{
+    div, px, AnyElement, App, Context, Entity, EventEmitter, Focusable as _, SharedString, Window,
+};
 use serde_json::Value;
 use std::hash::{Hash as _, Hasher as _};
 
 use crate::backend::{Backend, Listed};
-use crate::components::{Chosen, ErrorNotice, NamespacePicker, ReadFailure, StateLine, StatusMark};
+use crate::components::{
+    Chosen, ErrorNotice, Facts, NamespacePicker, ReadFailure, SidePane, StateLine, StatusMark,
+};
 use crate::kinds::{self, Kind, Order};
 use crate::status::Tone;
 
@@ -70,10 +88,14 @@ struct Row {
     /// Which resource this is, whatever row it is shown in: its namespace
     /// and name, hashed.
     id: u64,
+    /// The resource as the capability described it, for what its kind says
+    /// of it beside the list when a reader picks it.
+    resource: Value,
 }
 
 impl Row {
-    fn of(kind: &Kind, resource: &Value) -> Self {
+    fn of(kind: &Kind, described: Value) -> Self {
+        let resource = &described;
         let cell = |column: &crate::kinds::Column| {
             let (text, tone) = column.show(resource);
             (text.into(), tone)
@@ -89,6 +111,28 @@ impl Row {
             said: said.join("\n"),
             cells,
             order: kind.columns.iter().map(|c| c.order(resource)).collect(),
+            resource: described,
+        }
+    }
+}
+
+/// The row a reader picked, as the pane beside the list is about it: which
+/// resource it is, and what its kind says of it.
+struct Picked {
+    id: u64,
+    name: SharedString,
+    about: SharedString,
+    says: Vec<(&'static str, String)>,
+}
+
+impl Picked {
+    fn of(kind: &Kind, row: &Row) -> Self {
+        let name = row.resource.get("name").and_then(Value::as_str);
+        Self {
+            id: row.id,
+            name: name.unwrap_or_default().to_string().into(),
+            about: kind.about(&row.resource).into(),
+            says: kind.says(&row.resource),
         }
     }
 }
@@ -143,6 +187,11 @@ impl Rows {
 
     fn row(&self, row_ix: usize) -> &Row {
         &self.read[self.shown[row_ix]]
+    }
+
+    /// Where the row of the resource `id` is shown, when it is.
+    fn place(&self, id: u64) -> Option<usize> {
+        (0..self.shown.len()).find(|&row| self.row(row).id == id)
     }
 }
 
@@ -251,6 +300,10 @@ pub struct ResourceList {
     /// The chosen namespaces the rows shown are missing, each with why.
     unread: Vec<(String, String)>,
     table: Entity<TableState<Rows>>,
+    /// The row the reader picked, which the pane beside the list is about.
+    /// It is the screen's and not the table's: the table has no rows while
+    /// they are read, and none for it under a filter that hides it.
+    picked: Option<Picked>,
     filter: Entity<InputState>,
     /// For a kind that lives in a namespace.
     picker: Option<Entity<NamespacePicker>>,
@@ -339,6 +392,19 @@ impl ResourceList {
             }
         })
         .detach();
+        // With more than one column to order by, the kit also lets the
+        // keyboard reach a heading's control.
+        // A press on a heading orders the list. It does not pick the
+        // column, which would also let go of the row the reader picked.
+        let table = cx.new(|cx| {
+            TableState::new(rows, window, cx)
+                .multi_sort(true)
+                .col_selectable(false)
+        });
+        cx.subscribe(&table, |this, _, event: &TableEvent, cx| {
+            this.pick(event, cx)
+        })
+        .detach();
         Self {
             kind,
             cluster,
@@ -349,15 +415,8 @@ impl ResourceList {
             unread: Vec::new(),
             picker,
             read: Read::Reading,
-            // With more than one column to order by, the kit also lets the
-            // keyboard reach a heading's control.
-            // A press on a heading orders the list. It does not pick the
-            // column, which would also let go of the row the reader picked.
-            table: cx.new(|cx| {
-                TableState::new(rows, window, cx)
-                    .multi_sort(true)
-                    .col_selectable(false)
-            }),
+            table,
+            picked: None,
             filter,
         }
     }
@@ -468,7 +527,7 @@ impl ResourceList {
     pub fn loaded(&mut self, result: Result<Listed, String>, cx: &mut Context<Self>) {
         match result {
             Ok(listed) => {
-                let rows = listed.rows.iter().map(|one| Row::of(self.kind, one));
+                let rows = listed.rows.into_iter().map(|one| Row::of(self.kind, one));
                 self.show(Read::Done, rows.collect(), cx);
                 self.unread = listed.unread;
             }
@@ -489,23 +548,65 @@ impl ResourceList {
     /// Change what the rows shown are worked out from, and work them out
     /// again. The row the reader picked is the one picked after, when it is
     /// still shown, and nothing is picked in its place when it is not.
+    ///
+    /// The pane is about that row as the last read has it. It stays while
+    /// the rows are read and under a filter that hides its row, and goes
+    /// when a read comes back without the resource.
     fn rearrange(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Rows)) {
+        let done = matches!(self.read, Read::Done);
+        let picked = &mut self.picked;
         self.table.update(cx, |table, cx| {
-            let rows = table.delegate();
-            let picked = table
-                .selected_row()
-                .filter(|&row| row < rows.shown.len())
-                .map(|row| rows.row(row).id);
             let rows = table.delegate_mut();
             change(rows);
             rows.arrange();
-            let now =
-                picked.and_then(|id| (0..rows.shown.len()).find(|&row| rows.row(row).id == id));
+            if let Some(id) = picked.as_ref().map(|picked| picked.id) {
+                match rows.read.iter().find(|row| row.id == id) {
+                    Some(row) => *picked = Some(Picked::of(rows.kind, row)),
+                    None if done => *picked = None,
+                    None => {}
+                }
+            }
+            let now = picked.as_ref().and_then(|picked| rows.place(picked.id));
             match now {
                 Some(row) => table.set_selected_row(row, cx),
                 None => table.clear_selection(cx),
             }
             cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// The table says a row was picked, or that none is. The first is the
+    /// reader's doing and what the pane is about from now on. The second is
+    /// theirs too (Escape) when the pane's row is there to be let go of;
+    /// when it is not, it was this screen clearing the table's pick for a
+    /// row a filter or a read took away, and the pane keeps it.
+    fn pick(&mut self, event: &TableEvent, cx: &mut Context<Self>) {
+        let table = self.table.read(cx);
+        let rows = table.delegate();
+        match (event, table.selected_row()) {
+            (TableEvent::SelectRow(_), Some(row)) if row < rows.shown.len() => {
+                self.picked = Some(Picked::of(self.kind, rows.row(row)))
+            }
+            (TableEvent::ClearSelection, None) => {
+                let shown = |picked: &Picked| rows.place(picked.id).is_some();
+                if !self.picked.as_ref().is_some_and(shown) {
+                    return;
+                }
+                self.picked = None
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Close the pane: let go of the row, and leave the keyboard on the
+    /// table it was picked in.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picked = None;
+        self.table.update(cx, |table, cx| {
+            table.clear_selection(cx);
+            table.focus_handle(cx).focus(window, cx);
         });
         cx.notify();
     }
@@ -594,18 +695,34 @@ impl Render for ResourceList {
                     ))
                 }))
                 // The table is the page's region, not a card on it: it runs
-                // to the edges, under one hairline.
+                // to the edges, under one hairline, and gives the pane about
+                // a picked row its width.
                 .child(
                     div()
+                        .flex()
                         .flex_1()
                         .min_h_0()
                         .border_t_1()
                         .border_color(cx.theme().border)
                         .child(
-                            DataTable::new(&self.table)
-                                .bordered(false)
-                                .accessibility_label(format!("{} of {cluster}", kind.title)),
-                        ),
+                            // Or a table whose columns ask for more room
+                            // than is left pushes the pane off the screen.
+                            div().flex_1().min_w_0().child(
+                                DataTable::new(&self.table)
+                                    .bordered(false)
+                                    .accessibility_label(format!("{} of {cluster}", kind.title)),
+                            ),
+                        )
+                        .children(self.picked.as_ref().map(|picked| {
+                            let says = picked.says.iter().cloned();
+                            let facts = says
+                                .fold(Facts::new("peek-facts"), |facts, (name, value)| {
+                                    facts.fact(name, value)
+                                });
+                            let close = cx.listener(|this, _, window, cx| this.close(window, cx));
+                            SidePane::new("peek", picked.name.clone(), picked.about.clone(), close)
+                                .child(facts)
+                        })),
                 )
                 .into_any_element(),
         };
@@ -1728,6 +1845,290 @@ mod tests {
         press(cx, "tab");
         see(cx, &opened, |window, _| {
             assert_eq!(window.find("refresh").focused(), Some(true))
+        });
+    }
+
+    /// Press the row of the resource called `name`, as a reader picks one.
+    fn pick(cx: &mut TestAppContext, opened: &Opened, name: &str) {
+        see(cx, opened, |window, cx| {
+            let row = window
+                .find_all_by_role(Role::Row)
+                .iter()
+                .find(|row| {
+                    row.label()
+                        .is_some_and(|label| label.split(", ").next() == Some(name))
+                })
+                .map(|row| row.bounds().center())
+                .unwrap();
+            window.pointer_down(row, MouseButton::Left, cx);
+            window.pointer_up(row, MouseButton::Left, cx);
+        });
+    }
+
+    /// What the pane beside the list says, in order. Nothing when there is
+    /// no pane.
+    fn peek(cx: &mut TestAppContext, opened: &Opened) -> Vec<String> {
+        see(cx, opened, |window, _| {
+            texts(window)
+                .iter()
+                .filter(|text| text.path().contains(&"peek".into()))
+                .map(|text| text.text().to_string())
+                .collect()
+        })
+    }
+
+    /// What the pane is called, which is what it is about.
+    fn about(cx: &mut TestAppContext, opened: &Opened) -> Option<String> {
+        see(cx, opened, |window, _| label(window, "peek"))
+    }
+
+    fn two_pods() -> Vec<Value> {
+        vec![
+            pod("checkout", "cart", "Running", "Running"),
+            pod("payments", "ledger-worker", "Pending", "CrashLoopBackOff"),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn picking_a_row_opens_a_pane_beside_the_list_that_says_what_the_row_carries(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "pods", Ok(two_pods()));
+        assert_eq!(about(cx, &opened), None);
+
+        pick(cx, &opened, "ledger-worker");
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("ledger-worker, Pod · payments")
+        );
+        assert_eq!(
+            peek(cx, &opened),
+            [
+                "ledger-worker",
+                "Pod · payments",
+                "Status",
+                "CrashLoopBackOff",
+                "Ready",
+                "0/1",
+                "Restarts",
+                "7",
+                "Age",
+                "3d",
+                "Node",
+                "node-1",
+                "Pod IP",
+                "—",
+                "Image",
+                "acme/app:1",
+            ]
+        );
+
+        // It is about the row picked, and follows the pick to another.
+        pick(cx, &opened, "cart");
+        assert_eq!(about(cx, &opened).as_deref(), Some("cart, Pod · checkout"));
+        see(cx, &opened, |window, _| {
+            assert_eq!(picked(window), ["cart"])
+        });
+    }
+
+    /// A secret's row says how many keys it has. The pane says what the
+    /// kind declares of a row, never the row.
+    #[gpui_kit::test]
+    fn a_secrets_pane_says_its_type_and_how_many_keys_and_nothing_of_what_they_hold(
+        cx: &mut TestAppContext,
+    ) {
+        let secret = json!({
+            "name": "ledger-db", "namespace": "payments", "type": "Opaque", "keys": 2,
+            "age": "9d", "data": { "password": "aHVudGVyMg==" },
+        });
+        let opened = showing(cx, "secrets", Ok(vec![secret]));
+        pick(cx, &opened, "ledger-db");
+        assert_eq!(
+            peek(cx, &opened),
+            [
+                "ledger-db",
+                "Secret · payments",
+                "Type",
+                "Opaque",
+                "Keys",
+                "2",
+                "Age",
+                "9d"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_pane_closes_by_its_button_or_by_escape_and_lets_go_of_the_row(cx: &mut TestAppContext) {
+        let opened = showing(cx, "pods", Ok(two_pods()));
+        let gone = |cx: &mut TestAppContext| {
+            assert_eq!(about(cx, &opened), None);
+            see(cx, &opened, |window, _| assert!(picked(window).is_empty()));
+        };
+
+        pick(cx, &opened, "ledger-worker");
+        see(cx, &opened, |window, cx| window.click("pane-close", cx));
+        gone(cx);
+
+        pick(cx, &opened, "ledger-worker");
+        assert!(about(cx, &opened).is_some());
+        see(cx, &opened, |window, cx| window.press("escape", cx));
+        gone(cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_pane_stays_while_the_list_is_read_again_and_says_what_the_row_carries_after(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "pods", Ok(two_pods()));
+        pick(cx, &opened, "ledger-worker");
+        let begin = |cx: &mut TestAppContext| {
+            cx.update(|cx| opened.1.update(cx, |list, cx| list.begin(cx)));
+        };
+        let restarts = |cx: &mut TestAppContext| {
+            let says = peek(cx, &opened);
+            let at = says.iter().position(|said| said == "Restarts").unwrap();
+            says[at + 1].clone()
+        };
+
+        // No rows while they are read, and the pane as it was.
+        begin(cx);
+        see(cx, &opened, |window, _| assert!(rows(window).is_empty()));
+        assert_eq!(restarts(cx), "7");
+
+        // The rows come back with the pod restarted once more, and another
+        // pod before it.
+        let mut again = two_pods();
+        again[1]["restarts"] = json!(8);
+        again.insert(0, pod("checkout", "api", "Running", "Running"));
+        show(cx, &opened, Ok(again.clone().into()));
+        assert_eq!(restarts(cx), "8");
+        see(cx, &opened, |window, _| {
+            assert_eq!(picked(window), ["ledger-worker"])
+        });
+
+        // A read that failed has no list to be beside. The pane is back
+        // with the rows.
+        begin(cx);
+        show(cx, &opened, Err("the cluster did not answer"));
+        assert_eq!(about(cx, &opened), None);
+        show(cx, &opened, Ok(again.into()));
+        assert_eq!(restarts(cx), "8");
+    }
+
+    #[gpui_kit::test]
+    fn the_pane_closes_when_the_list_no_longer_has_what_it_is_about(cx: &mut TestAppContext) {
+        let opened = showing(cx, "pods", Ok(two_pods()));
+        pick(cx, &opened, "ledger-worker");
+        assert!(about(cx, &opened).is_some());
+        let cart = vec![pod("checkout", "cart", "Running", "Running")];
+        show(cx, &opened, Ok(cart.into()));
+        assert_eq!(about(cx, &opened), None);
+
+        // A pod of that name made later is not the one the reader picked
+        // up: nothing opens by itself.
+        show(cx, &opened, Ok(two_pods().into()));
+        assert_eq!(about(cx, &opened), None);
+        see(cx, &opened, |window, _| assert!(picked(window).is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_filter_that_hides_the_picked_row_leaves_its_pane_and_the_row_is_picked_when_it_shows_again(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "pods", Ok(two_pods()));
+        pick(cx, &opened, "ledger-worker");
+        filter(cx, &opened, "cart");
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["cart"]);
+            assert!(picked(window).is_empty());
+        });
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("ledger-worker, Pod · payments")
+        );
+
+        // Read again behind the filter, the pane says what the row carries
+        // now, though no row shows it.
+        let mut again = two_pods();
+        again[1]["restarts"] = json!(8);
+        show(cx, &opened, Ok(again.into()));
+        let says = peek(cx, &opened);
+        let restarts = says.iter().position(|said| said == "Restarts").unwrap();
+        assert_eq!(says[restarts + 1], "8");
+
+        see(cx, &opened, |window, cx| window.click("clean", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(picked(window), ["ledger-worker"])
+        });
+        assert!(about(cx, &opened).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_moves_the_pick_and_reaches_the_panes_close_button(cx: &mut TestAppContext) {
+        let opened = showing(cx, "pods", Ok(two_pods()));
+        let press = |cx: &mut TestAppContext, key: &str| {
+            see(cx, &opened, |window, cx| window.press(key, cx));
+        };
+        pick(cx, &opened, "cart");
+        press(cx, "down");
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("ledger-worker, Pod · payments")
+        );
+
+        // Past the table and its headings, Tab comes to the pane.
+        let closes = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| {
+                window.find("pane-close").focused() == Some(true)
+            })
+        };
+        let mut tabs = 0;
+        while !closes(cx) {
+            tabs += 1;
+            assert!(tabs < 12, "Tab never came to the pane's close button");
+            press(cx, "tab");
+        }
+        press(cx, "enter");
+        assert_eq!(about(cx, &opened), None);
+
+        // The keyboard is back on the table: an arrow picks a row again.
+        press(cx, "down");
+        assert_eq!(about(cx, &opened).as_deref(), Some("cart, Pod · checkout"));
+    }
+
+    /// Nodes: the kind whose columns ask for the most room, more than the
+    /// pane leaves the table.
+    #[gpui_kit::test]
+    fn the_pane_takes_its_width_from_the_table_and_moves_nothing_above_them(
+        cx: &mut TestAppContext,
+    ) {
+        let nodes = vec![
+            node("node-a", "Ready", false),
+            node("node-b", "Ready", true),
+        ];
+        let opened = showing(cx, "nodes", Ok(nodes));
+        let above = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| {
+                ["list-count", "refresh", "filter"].map(|id| window.find(id).bounds())
+            })
+        };
+        let before = above(cx);
+        pick(cx, &opened, "node-a");
+        assert_eq!(above(cx), before);
+        see(cx, &opened, |window, _| {
+            let (screen, pane) = (window.find("list").bounds(), window.find("peek").bounds());
+            assert_eq!(pane.right(), screen.right());
+            assert_eq!(pane.bottom(), screen.bottom());
+            let rows = window.find_all_by_role(Role::Row);
+            // The heading row and the rows run from the screen's edge to
+            // the pane, which starts where they do.
+            for row in &rows {
+                let row = row.bounds();
+                assert_eq!((row.left(), row.right()), (screen.left(), pane.left()));
+            }
+            assert!(pane.top() <= rows[0].bounds().top());
+            assert!(pane.top() > window.find("filter").bounds().bottom());
         });
     }
 
