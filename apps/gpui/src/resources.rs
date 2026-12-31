@@ -21,7 +21,7 @@
 //!   with a way to try again; nothing of the kind, which is an absence and
 //!   not a failure; rows; rows with the chosen namespaces that could not be
 //!   read named above them; rows that are not all there are, because a read
-//!   stops at a number of them, which the count beside the heading says.
+//!   stops at a number of them, which a line above them says.
 //! - **The picked row.** Picking a row opens a pane beside the table about
 //!   that resource: its name, its kind and namespace, the sentence the
 //!   table cuts short when its kind has one ([`Kind::note`], an event's
@@ -649,12 +649,7 @@ impl Render for ResourceList {
             true => format!("{read} {noun}"),
             false => format!("{shown} of {read} {noun}"),
         };
-        // Or the newest of these reads as the newest there is, and a filter
-        // that finds nothing as nothing to find.
-        let count = match self.cut {
-            true => format!("{count}, and more that were not read: a read stops at {APP_LIST_CAP}"),
-            false => count,
-        };
+
         let head = h_flex()
             // As tall as the refresh button, so nothing moves when it arrives.
             .h(px(32.))
@@ -722,6 +717,18 @@ impl Render for ResourceList {
                             "Could not list {} in {}: {reason}",
                             kind.many,
                             phrase(&unread)
+                        ),
+                    ))
+                }))
+                // Or the newest of these reads as the newest there is, and a
+                // filter that finds nothing as nothing to find. On a line of
+                // its own: the heading's row has no room for a sentence.
+                .children(self.cut.then(|| {
+                    div().flex_none().px_5().child(StateLine::new(
+                        "list-cut",
+                        format!(
+                            "There are more {} than these: a read stops at {APP_LIST_CAP}",
+                            kind.many
                         ),
                     ))
                 }))
@@ -2289,10 +2296,10 @@ mod tests {
         let opened = showing(cx, "events", Ok(four_events()));
         // The other columns leave it less than it asks for: it keeps that.
         let before = (wide(cx, &opened, "Reason"), wide(cx, &opened, "Message"));
-        assert_eq!(before, (px(170.), px(280.)));
+        assert_eq!(before, (px(160.), px(280.)));
         cx.simulate_window_resize(opened.0.into(), size(px(1400.), px(700.)));
         let after = (wide(cx, &opened, "Reason"), wide(cx, &opened, "Message"));
-        assert_eq!(after, (px(170.), px(520.)));
+        assert_eq!(after, (px(160.), px(560.)));
     }
 
     /// The pane leaves the nodes table less than its columns ask for. The
@@ -2314,20 +2321,29 @@ mod tests {
             cut: true,
             ..Listed::default()
         };
+        let said =
+            |cx: &mut TestAppContext| see(cx, &opened, |window, _| label(window, "list-cut"));
+        assert_eq!(said(cx), None);
         show(cx, &opened, Ok(cut));
-        assert_eq!(
-            count(cx, &opened).as_deref(),
-            Some("4 events, and more that were not read: a read stops at 2000")
-        );
+        let more = "There are more events than these: a read stops at 2000";
+        assert_eq!(said(cx).as_deref(), Some(more));
+        assert_eq!(count(cx, &opened).as_deref(), Some("4 events"));
+        see(cx, &opened, |window, _| {
+            // Above the rows it is about, and not in the heading's row,
+            // which has no room for a sentence in a narrow window.
+            let line = window.find("list-cut");
+            assert_eq!(line.role(), Some(Role::Status));
+            assert!(line.bounds().top() >= window.find("filter").bounds().bottom());
+            let rows = window.find_all_by_role(Role::Row);
+            assert!(line.bounds().bottom() <= rows[0].bounds().top());
+        });
         // What a filter finds, it finds among those that were read.
         filter(cx, &opened, "backoff");
-        assert_eq!(
-            count(cx, &opened).as_deref(),
-            Some("1 of 4 events, and more that were not read: a read stops at 2000")
-        );
+        assert_eq!(count(cx, &opened).as_deref(), Some("1 of 4 events"));
+        assert_eq!(said(cx).as_deref(), Some(more));
         // A read that got them all says no such thing.
         show(cx, &opened, Ok(four_events().into()));
-        assert_eq!(count(cx, &opened).as_deref(), Some("1 of 4 events"));
+        assert_eq!(said(cx), None);
     }
 
     #[gpui_kit::test]

@@ -568,10 +568,12 @@ pub const KINDS: &[Kind] = &[
         answer: "events",
         namespaced: true,
         columns: &[
-            plain("reason", "Reason", 170.),
+            // Narrow enough that all seven are in view in the window the
+            // app opens with, with the message at more than its least.
+            plain("reason", "Reason", 160.),
             worded("type", "Type", 100., event_type),
             plain("object", "Object", 260.),
-            NAMESPACE,
+            plain("namespace", "Namespace", 150.),
             plain("message", "Message", 280.).sentence(),
             plain("count", "Count", 70.),
             Column {

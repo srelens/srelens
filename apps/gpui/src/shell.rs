@@ -576,7 +576,7 @@ mod tests {
     use crate::backend::Clusters;
     use crate::fixtures::{
         backend_listing_kinds, backend_listing_pods, backend_over, backend_with_settings, cluster,
-        pod, pods, TWO_CLUSTERS,
+        event, pod, pods, TWO_CLUSTERS,
     };
     use crate::kinds::Kind;
     use crate::settings::Mode;
@@ -1955,6 +1955,69 @@ mod tests {
             assert!(pane(cx).is_some());
             see(cx, &opened, |window, cx| window.press("escape", cx));
             assert_eq!(pane(cx), None);
+        }
+    }
+
+    /// Events have the most to say above their table and the widest row:
+    /// a read that was cut short, in the frame, at the window the app opens
+    /// with and at the smallest it allows.
+    #[gpui_kit::test]
+    fn events_keep_what_is_above_the_table_in_the_page_and_their_columns_in_view(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(|kind, _| match kind.screen {
+                "events" => Ok(json!({
+                    "events": [event("BackOff", "Warning", "20s", "2026-12-31T09:59:40Z")],
+                    "truncated": true,
+                })),
+                _ => Ok(one_of(kind)),
+            }))
+        });
+        cx.executor().allow_parking();
+        see(cx, &opened, |window, cx| open_screen(window, "Events", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                let picker = inside.find_all_by_role(Role::ComboBox).remove(0).bounds();
+                let above = [
+                    inside.find("list-count").bounds(),
+                    picker,
+                    inside.find("refresh").bounds(),
+                    inside.find("filter").bounds(),
+                    inside.find("list-cut").bounds(),
+                ];
+                for one in above {
+                    assert!(
+                        one.left() >= page.left() && one.right() <= page.right(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+                // The count is not drawn under the picker.
+                assert!(
+                    above[0].right() <= picker.left(),
+                    "{wide}: {:?} {picker:?}",
+                    above[0]
+                );
+                // That the read was cut is said on one line.
+                assert!(above[4].size.height <= px(32.), "{wide}: {:?}", above[4]);
+                if wide > 1000. {
+                    // At the window the app opens with, no column is off to
+                    // the side: when it was last seen is the last of them.
+                    let headings = inside.find_all_by_role(Role::ColumnHeader);
+                    let last = headings.last().unwrap();
+                    assert_eq!(last.label(), Some("Last seen"));
+                    assert!(
+                        last.bounds().right() <= page.right(),
+                        "{:?} {page:?}",
+                        last.bounds()
+                    );
+                }
+            });
         }
     }
 
