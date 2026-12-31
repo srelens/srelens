@@ -68,12 +68,36 @@ fn word_tone(word: &str, phase: &str, waiting_reason: &str) -> Tone {
     match word {
         // On its way somewhere. `Completed` only gets here on a pod that is
         // not finished: a container that exited 0 and is about to restart.
-        "Pending" | "PodInitializing" | "SchedulingGated" | "Terminating" | "ContainerCreating"
-        | "Completed" => Tone::Warning,
-        // The phase table (`phaseKind`), which a Node's readiness shares.
-        "Succeeded" | "Ready" | "Active" => Tone::Success,
+        "PodInitializing" | "SchedulingGated" | "ContainerCreating" | "Completed" => Tone::Warning,
+        // The phase table, which a node's readiness shares.
+        word => phase_tone(word),
+    }
+}
+
+/// The tone of a phase word (`phaseKind` in `k8sHealth.ts`): a namespace's
+/// phase, a node's readiness, a volume's binding.
+pub fn phase_tone(word: &str) -> Tone {
+    match word {
+        "Running" | "Succeeded" | "Ready" | "Active" => Tone::Success,
+        "Pending" | "Terminating" => Tone::Warning,
         "Failed" | "Unknown" | "NotReady" => Tone::Danger,
         _ => Tone::Neutral,
+    }
+}
+
+/// A node's status word and tone (`nodeStatus`), from its readiness as
+/// `k8s.listNodes` derives it and whether it is cordoned. A cordoned node is
+/// said the way kubectl prints it.
+pub fn node_status(readiness: &str, unschedulable: bool) -> (String, Tone) {
+    let word = if readiness.is_empty() {
+        "Unknown"
+    } else {
+        readiness
+    };
+    match (unschedulable, phase_tone(word)) {
+        (false, tone) => (word.to_string(), tone),
+        (true, Tone::Danger) => (format!("{word},SchedulingDisabled"), Tone::Danger),
+        (true, _) => (format!("{word},SchedulingDisabled"), Tone::Warning),
     }
 }
 
@@ -114,7 +138,7 @@ fn is_count(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::Tone::{Danger, Neutral, Success, Warning};
-    use super::{pod_status, Tone};
+    use super::{node_status, phase_tone, pod_status, Tone};
 
     /// A row from before the backend sent kubectl's word.
     fn from_phase(phase: &str, waiting_reason: &str) -> (String, Tone) {
@@ -262,6 +286,39 @@ mod tests {
     #[test]
     fn kubectls_running_is_green() {
         assert_eq!(tone("Running", "Running", ""), Success);
+    }
+
+    #[test]
+    fn a_settled_phase_is_green_one_on_its_way_amber_and_a_failed_one_red() {
+        for word in ["Running", "Succeeded", "Ready", "Active"] {
+            assert_eq!(phase_tone(word), Success, "{word}");
+        }
+        for word in ["Pending", "Terminating"] {
+            assert_eq!(phase_tone(word), Warning, "{word}");
+        }
+        for word in ["Failed", "Unknown", "NotReady"] {
+            assert_eq!(phase_tone(word), Danger, "{word}");
+        }
+        for word in ["CrashLoopBackOff", ""] {
+            assert_eq!(phase_tone(word), Neutral, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_node_reads_by_its_readiness_and_a_cordoned_one_says_so_and_warns() {
+        assert_eq!(node_status("Ready", false), ("Ready".into(), Success));
+        assert_eq!(node_status("NotReady", false), ("NotReady".into(), Danger));
+        assert_eq!(
+            node_status("Ready", true),
+            ("Ready,SchedulingDisabled".into(), Warning)
+        );
+        // Cordoning does not soften a node that is not ready.
+        assert_eq!(
+            node_status("NotReady", true),
+            ("NotReady,SchedulingDisabled".into(), Danger)
+        );
+        // No Ready condition at all.
+        assert_eq!(node_status("", false), ("Unknown".into(), Danger));
     }
 
     #[test]

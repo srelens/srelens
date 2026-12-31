@@ -17,6 +17,8 @@ use srelens_capability::{CapabilityError, Registry};
 use srelens_kube::contexts::{ContextDto, ListContextsOut};
 use srelens_kube::workloads::{ListPodsOut, PodSummary};
 
+use crate::kinds::Kind;
+
 /// The part of `settings.get`'s answer this app reads. The registry keeps its
 /// own type for it private, and the rest of the answer describes the file.
 #[derive(serde::Deserialize)]
@@ -102,6 +104,31 @@ impl Backend {
             json!({ "context": cluster, "namespace": namespace }),
         );
         async { listed.await.map(|out| out.pods) }
+    }
+
+    /// The rows of `kind` in `cluster`, each as the capability describes it:
+    /// from every namespace, for a kind that lives in one. `cluster` is what
+    /// [`Backend::pods`] is asked by.
+    pub fn list(
+        &self,
+        kind: &'static Kind,
+        cluster: &str,
+    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send + 'static {
+        let mut input = json!({ "context": cluster });
+        if kind.namespaced {
+            // Every namespace: choosing some of them comes with the picker.
+            input["namespace"] = json!("");
+        }
+        let answered = self.call::<Value>(kind.capability, input);
+        async move {
+            match answered.await?.get_mut(kind.answer).map(Value::take) {
+                Some(Value::Array(rows)) => Ok(rows),
+                _ => Err(format!(
+                    "{} answered without its {}",
+                    kind.capability, kind.answer
+                )),
+            }
+        }
     }
 
     /// The values of the settings document shared with the Tauri app.

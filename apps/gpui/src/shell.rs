@@ -42,8 +42,10 @@ use crate::components::{
     nav_heading, nav_row, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
     StateLine,
 };
+use crate::kinds;
 use crate::nav::{self, Screen};
 use crate::pods::PodsScreen;
+use crate::resources::ResourceList;
 use crate::settings::{self, Mark, Mode};
 use crate::theme;
 
@@ -75,11 +77,19 @@ pub struct Shell {
     /// an answer that arrives late has nowhere to show but the screen that
     /// asked.
     pods: Option<((String, String), Entity<PodsScreen>)>,
+    /// The list of a kind while it is the page, with the kind's screen and
+    /// the same two facts about the cluster. Another kind, like another
+    /// cluster, gets a list of its own.
+    list: Option<(Listed, Entity<ResourceList>)>,
     /// The groups of the navigation that show their heading alone, by label.
     closed: HashSet<&'static str>,
     /// Where the navigation is scrolled to.
     nav_scroll: ListState,
 }
+
+/// What a list on the page was opened for: the kind's screen, what its
+/// cluster is asked by, and the cluster's name.
+type Listed = (&'static str, String, String);
 
 impl Shell {
     /// The frame, saying the kubeconfigs are being read. Reading them is
@@ -97,6 +107,7 @@ impl Shell {
             current: None,
             screen: None,
             pods: None,
+            list: None,
             closed: nav::GROUPS
                 .iter()
                 .filter(|group| !group.open)
@@ -205,33 +216,51 @@ impl Shell {
         }
     }
 
-    /// Open, keep or close the Pods screen, so that it is the page exactly
-    /// while Pods is chosen for a cluster, and reads that cluster.
+    /// Open, keep or close the screen of the page, so that it is the page
+    /// exactly while its entry is chosen for a cluster, and reads that
+    /// cluster: Pods, or the list of a kind.
     fn keep_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = match (self.screen, self.current()) {
-            (Some(screen), Some(cluster)) if screen.id == "pods" => {
+            (Some(screen), Some(cluster)) => {
                 // By its pinned ID: the name can mean another cluster once
                 // the kubeconfig files change, and the backend refuses a
                 // pinned ID whose cluster is gone. One that has none (a path
                 // that could not be made absolute) is asked by name.
                 let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
-                Some((asks.clone(), cluster.name.clone()))
+                Some((screen.id, asks.clone(), cluster.name.clone()))
             }
             _ => None,
         };
-        let open = self.pods.as_ref().map(|(cluster, _)| cluster);
-        if open == wanted.as_ref() {
-            return;
-        }
-        self.pods = wanted.map(|cluster| {
-            let (asks, name) = cluster.clone();
-            let screen = cx.new(|cx| {
-                let mut screen = PodsScreen::new(name, asks, window, cx);
-                screen.load(cx);
-                screen
+
+        let pods = wanted
+            .clone()
+            .filter(|(screen, ..)| *screen == "pods")
+            .map(|(_, asks, name)| (asks, name));
+        if self.pods.as_ref().map(|(cluster, _)| cluster) != pods.as_ref() {
+            self.pods = pods.map(|cluster| {
+                let (asks, name) = cluster.clone();
+                let screen = cx.new(|cx| {
+                    let mut screen = PodsScreen::new(name, asks, window, cx);
+                    screen.load(cx);
+                    screen
+                });
+                (cluster, screen)
             });
-            (cluster, screen)
-        });
+        }
+
+        let list = wanted.filter(|(screen, ..)| kinds::of(screen).is_some());
+        if self.list.as_ref().map(|(of, _)| of) != list.as_ref() {
+            self.list = list.map(|of| {
+                let (screen, asks, name) = of.clone();
+                let kind = kinds::of(screen).expect("kept only when it is a kind");
+                let list = cx.new(|cx| {
+                    let mut list = ResourceList::new(kind, name, asks, window, cx);
+                    list.load(cx);
+                    list
+                });
+                (of, list)
+            });
+        }
     }
 
     fn current(&self) -> Option<&ContextDto> {
@@ -382,10 +411,13 @@ impl Shell {
                     }))
             }
             // A screen is the page's region and sets its own text in.
-            (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() => v_flex()
-                .flex_1()
-                .min_h_0()
-                .children(self.pods.as_ref().map(|(_, screen)| screen.clone())),
+            (Read::Done(_), Some(_), Some(_)) if self.pods.is_some() || self.list.is_some() => {
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.pods.as_ref().map(|(_, screen)| screen.clone()))
+                    .children(self.list.as_ref().map(|(_, list)| list.clone()))
+            }
             (Read::Done(_), Some(_), Some(screen)) => body
                 .child(heading(screen.label.into()))
                 .child(Self::state(format!(
@@ -556,8 +588,10 @@ mod tests {
     use super::Shell;
     use crate::backend::Clusters;
     use crate::fixtures::{
-        backend_listing_pods, backend_over, backend_with_settings, cluster, pod, pods, TWO_CLUSTERS,
+        backend_listing_kinds, backend_listing_pods, backend_over, backend_with_settings, cluster,
+        pod, pods, TWO_CLUSTERS,
     };
+    use crate::kinds::Kind;
     use crate::settings::Mode;
     use crate::theme;
     use gpui_kit::component::Theme;
@@ -968,7 +1002,7 @@ mod tests {
             );
             assert_eq!(window.find("partial-read-retry").label(), Some("Try again"));
             // It is said on every page, not only the one the frame opens on.
-            open_screen(window, "Nodes", cx);
+            open_screen(window, "Topology", cx);
         });
         see(cx, &opened, |window, _| {
             assert!(window.try_find("partial-read").is_some());
@@ -1409,12 +1443,12 @@ mod tests {
     fn a_screen_that_is_not_built_yet_opens_and_says_so(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, cx| {
-            open_screen(window, "Nodes", cx);
-            assert_eq!(screen(window, "Nodes").selected(), Some(true));
-            assert_eq!(tabs(window), ["Nodes"]);
+            open_screen(window, "Topology", cx);
+            assert_eq!(screen(window, "Topology").selected(), Some(true));
+            assert_eq!(tabs(window), ["Topology"]);
             assert_eq!(
                 window.find("page-state").label(),
-                Some("Nodes is not in this build yet.")
+                Some("Topology is not in this build yet.")
             );
             // The cluster it would show is still named.
             assert_eq!(window.find("cluster-name").label(), Some("beta"));
@@ -1572,10 +1606,10 @@ mod tests {
     fn home_on_the_rail_returns_from_a_screen(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, cx| {
-            open_screen(window, "Nodes", cx);
+            open_screen(window, "Topology", cx);
             window.click("home", cx);
             assert_eq!(tabs(window), ["Home"]);
-            assert_eq!(screen(window, "Nodes").selected(), Some(false));
+            assert_eq!(screen(window, "Topology").selected(), Some(false));
             assert_eq!(window.find("home").label(), Some("Home"));
         });
     }
@@ -1584,9 +1618,9 @@ mod tests {
     fn choosing_another_cluster_keeps_the_screen_that_was_open(cx: &mut TestAppContext) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
         see(cx, &opened, |window, cx| {
-            open_screen(window, "Nodes", cx);
+            open_screen(window, "Topology", cx);
             window.click("rail-0", cx);
-            assert_eq!(tabs(window), ["Nodes"]);
+            assert_eq!(tabs(window), ["Topology"]);
             assert_eq!(window.find("cluster-name").label(), Some("alpha"));
         });
     }
@@ -1757,6 +1791,141 @@ mod tests {
         // No other test sets or reads it, so this one may look at the
         // process's own.
         assert_eq!(srelens_kube::connect::request_timeout_secs(), 42);
+    }
+
+    /// What a stand-in cluster answers for any kind: one of it.
+    fn one_of(kind: &Kind) -> Value {
+        let one =
+            json!({ "name": format!("a-{}", kind.one), "namespace": "payments", "age": "3d" });
+        json!({ kind.answer: [one] })
+    }
+
+    /// A backend that answers every kind with one of it, and what it was
+    /// asked: the kind's screen and the capability's input.
+    fn listing_kinds(cx: &mut TestAppContext) -> Arc<Mutex<Vec<(&'static str, Value)>>> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(move |kind, input| {
+                record.lock().unwrap().push((kind.screen, input.clone()));
+                Ok(one_of(kind))
+            }))
+        });
+        cx.executor().allow_parking();
+        asked
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_kind_lists_it_for_the_cluster_being_shown_asked_by_its_identity(
+        cx: &mut TestAppContext,
+    ) {
+        let mut clusters = two();
+        clusters[1].pinned_id = Some("srelens-context:/k/config#beta".into());
+        let opened = opened_with(cx, Map::new(), Ok(clusters));
+        let asked = listing_kinds(cx);
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Deployments", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| {
+            assert_eq!(pod_rows(window), ["a-deployment, payments, —, —, —, 3d"]);
+            assert_eq!(tabs(window), ["Deployments"]);
+            assert_eq!(screen(window, "Deployments").selected(), Some(true));
+            // The list is the page's region, edge to edge.
+            let (page, list) = (window.find("page").bounds(), window.find("list").bounds());
+            let edge = px(1.);
+            assert_eq!(
+                (list.left(), list.right(), list.bottom()),
+                (
+                    page.left() + edge,
+                    page.right() - edge,
+                    page.bottom() - edge
+                )
+            );
+        });
+        // By the cluster's pinned ID, in every namespace, and once.
+        let beta = (
+            "deployments",
+            json!({ "context": "srelens-context:/k/config#beta", "namespace": "" }),
+        );
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            std::slice::from_ref(&beta)
+        );
+
+        // Another cluster's are another read; one with no pinned ID is asked
+        // by name.
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        until(cx, &opened, |_| asked.lock().unwrap().len() == 2);
+        assert_eq!(
+            asked.lock().unwrap()[1],
+            (
+                "deployments",
+                json!({ "context": "alpha", "namespace": "" })
+            )
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_kind_that_lives_in_no_namespace_is_asked_for_without_one(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = listing_kinds(cx);
+
+        see(cx, &opened, |window, cx| open_screen(window, "Nodes", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+
+        see(cx, &opened, |window, _| {
+            assert_eq!(pod_rows(window), ["a-node, Unknown, —, —, —, 3d"]);
+        });
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [("nodes", json!({ "context": "beta" }))]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn going_to_another_kind_shows_that_kind_and_nothing_of_the_one_before(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = listing_kinds(cx);
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Deployments", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "ConfigMaps", cx);
+            // At once, before any answer: the deployments are gone.
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Reading the ConfigMaps of beta")
+            );
+            assert!(pod_rows(window).is_empty());
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| {
+            assert_eq!(pod_rows(window), ["a-ConfigMap, payments, —, 3d"]);
+            assert_eq!(tabs(window), ["ConfigMaps"]);
+        });
+        let kinds: Vec<_> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(kinds, ["deployments", "configmaps"]);
+
+        // And a screen that is not a list takes the list off the page.
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Topology", cx);
+            assert!(window.try_find("list").is_none());
+            assert_eq!(
+                window.find("page-state").label(),
+                Some("Topology is not in this build yet.")
+            );
+        });
     }
 
     #[gpui_kit::test]

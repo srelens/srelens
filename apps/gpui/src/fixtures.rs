@@ -9,6 +9,7 @@ use srelens_kube::client_cache::ClientCache;
 use srelens_kube::contexts::ContextDto;
 
 use crate::backend::Backend;
+use crate::kinds::{Kind, KINDS};
 
 /// A cluster as `k8s.listContexts` describes one, declared in `file`.
 pub fn cluster(file: &str, name: &str) -> ContextDto {
@@ -114,4 +115,26 @@ pub fn pod(namespace: &str, name: &str, phase: &str, status: &str) -> Value {
 /// What `k8s.listPods` answers with these pods.
 pub fn pods(pods: &[Value]) -> Value {
     json!({ "pods": pods })
+}
+
+/// A backend where `answer` stands in for the clusters, for every kind of
+/// the table: it is given the kind and what its list capability was asked,
+/// and says what comes back. No test connects.
+pub fn backend_listing_kinds(
+    answer: impl Fn(&'static Kind, &Value) -> Result<Value, String> + Send + Sync + 'static,
+) -> Backend {
+    let mut registry = registry_over(vec![]);
+    let answer = std::sync::Arc::new(answer);
+    for kind in KINDS {
+        let answer = answer.clone();
+        registry.register(Capability::read_only(
+            kind.capability,
+            "stands in for a cluster",
+            move |asked| {
+                let answer = answer.clone();
+                async move { answer(kind, &asked).map_err(CapabilityError::Handler) }
+            },
+        ));
+    }
+    Backend::new(registry).unwrap()
 }

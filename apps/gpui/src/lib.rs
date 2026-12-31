@@ -6,9 +6,11 @@ pub mod backend;
 pub mod components;
 #[cfg(test)]
 mod fixtures;
+pub mod kinds;
 pub mod marks;
 pub mod nav;
 pub mod pods;
+pub mod resources;
 pub mod settings;
 pub mod shell;
 pub mod status;
