@@ -28,7 +28,9 @@
 //!   kind's ([`crate::kinds::Column::order`]).
 //! - **Keyboard path.** Refresh and Try again are kit buttons and the filter
 //!   a kit input, so Tab reaches them; past the filter it reaches the table
-//!   and then each heading's control, which Enter presses.
+//!   and then each heading's control, which Enter presses. The namespace
+//!   picker comes before Refresh: Enter opens it, the arrows move in it,
+//!   Enter ticks, and Escape closes it with the keyboard still on it.
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
@@ -307,6 +309,9 @@ impl ResourceList {
         cx: &mut Context<Self>,
     ) -> Self {
         let cluster = cluster.into();
+        // The choice is the cluster's, handed to every list opened there. A
+        // kind that lives in no namespace has no use for it.
+        let chosen = if kind.namespaced { chosen } else { &[] };
         let rows = Rows {
             kind,
             cluster: cluster.clone(),
@@ -1461,6 +1466,30 @@ mod tests {
         );
     }
 
+    /// The choice is kept for the cluster, and the frame hands it to every
+    /// list it opens there: one of a kind that lives in no namespace has no
+    /// use for it.
+    #[gpui_kit::test]
+    fn a_kind_that_lives_in_no_namespace_says_nothing_of_the_namespaces_chosen_for_the_cluster(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open_on(cx, "nodes", &["payments"], "payments");
+        let state = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| label(window, "page-state")).unwrap()
+        };
+        assert_eq!(state(cx), "Reading the nodes of kind-demo");
+
+        show(cx, &opened, Ok(vec![].into()));
+        assert_eq!(state(cx), "No nodes in kind-demo.");
+
+        show(cx, &opened, Err("the cluster did not answer"));
+        assert_eq!(state(cx), "The nodes of kind-demo could not be listed.");
+
+        show(cx, &opened, Ok(vec![node("node-a", "Ready", false)].into()));
+        filter(cx, &opened, "zzz");
+        assert_eq!(state(cx), "No nodes match \"zzz\".");
+    }
+
     #[gpui_kit::test]
     fn a_namespace_that_could_not_be_read_is_named_above_the_rows_of_the_others(
         cx: &mut TestAppContext,
@@ -1653,6 +1682,53 @@ mod tests {
             );
         });
         assert_eq!(*said.borrow(), Vec::<Vec<String>>::new());
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_reaches_the_namespace_picker_and_chooses_in_it(cx: &mut TestAppContext) {
+        let opened = open(cx, "deployments");
+        let said = said(cx, &opened);
+        cluster_of(cx, &["payments", "checkout"]);
+        load(cx, &opened);
+        until(cx, &opened, |window| rows(window).len() == 2);
+        let press = |cx: &mut TestAppContext, key: &str| {
+            see(cx, &opened, |window, cx| window.press(key, cx));
+        };
+        let picker = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| {
+                window.find_all_by_role(Role::ComboBox).remove(0)
+            })
+        };
+
+        // Back from the filter: Refresh, then the picker before it.
+        see(cx, &opened, |window, cx| window.click("filter", cx));
+        press(cx, "shift-tab");
+        press(cx, "shift-tab");
+        assert_eq!(picker(cx).focused(), Some(true));
+
+        press(cx, "enter");
+        until(cx, &opened, |window| offered(window).len() == 2);
+        // Down to a namespace and Enter ticks it; the list stays open for
+        // the next.
+        press(cx, "down");
+        press(cx, "enter");
+        press(cx, "down");
+        press(cx, "enter");
+        until(cx, &opened, |_| said.borrow().len() == 2);
+        assert_eq!(
+            *said.borrow(),
+            [strings(&["payments"]), strings(&["payments", "checkout"])]
+        );
+
+        // Escape closes it and leaves the keyboard where it was.
+        press(cx, "escape");
+        see(cx, &opened, |window, _| assert!(offered(window).is_empty()));
+        assert_eq!(picker(cx).expanded(), Some(false));
+        assert_eq!(picker(cx).focused(), Some(true));
+        press(cx, "tab");
+        see(cx, &opened, |window, _| {
+            assert_eq!(window.find("refresh").focused(), Some(true))
+        });
     }
 
     #[gpui_kit::test]

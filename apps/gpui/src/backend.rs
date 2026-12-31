@@ -27,6 +27,7 @@ pub struct Listed {
     pub unread: Vec<(String, String)>,
 }
 
+#[cfg(test)]
 impl From<Vec<Value>> for Listed {
     /// Rows that were all read.
     fn from(rows: Vec<Value>) -> Self {
