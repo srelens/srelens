@@ -2321,7 +2321,14 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let opened = opened_with(cx, Map::new(), Ok(two()));
-        answering(cx, a_cluster);
+        // A cluster whose every list has one row.
+        answering(cx, |capability, input| {
+            let mut kinds = crate::kinds::KINDS.iter();
+            match kinds.find(|kind| kind.capability == capability) {
+                Some(kind) if kind.screen != "nodes" => Ok(one_of(kind)),
+                _ => a_cluster(capability, input),
+            }
+        });
         see(cx, &opened, |window, cx| {
             open_screen(window, "Overview", cx)
         });
@@ -2344,9 +2351,7 @@ mod tests {
         }
         assert!(on_the_count(cx));
         press(cx, "enter");
-        until(cx, &opened, |window| {
-            window.within("page").try_find("list-count").is_some()
-        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
         see(cx, &opened, |window, _| {
             assert_eq!(tabs(window), ["Deployments"]);
             assert_eq!(screen(window, "Deployments").selected(), Some(true));
@@ -2366,6 +2371,12 @@ mod tests {
                     .map(|element| element.path().to_vec())
                     .collect::<Vec<_>>()
             );
+            assert!(window.within("page").try_find("pane-close").is_none());
+        });
+        // On its table, so an arrow picks a row: the pane about it opens.
+        press(cx, "down");
+        see(cx, &opened, |window, _| {
+            assert!(window.within("page").try_find("pane-close").is_some());
         });
     }
 
@@ -2411,7 +2422,7 @@ mod tests {
                 assert_eq!(of.bounds().size.height, px(20.));
                 // Each part's own reason, none wider than the page.
                 for at in 0..5 {
-                    let id: &'static str = format!("unread-reason-{at}").leak();
+                    let id: &'static str = format!("unread-{at}-reason").leak();
                     let why = inside.find(id).bounds();
                     assert!(
                         why.left() >= page.left() && why.right() <= page.right(),

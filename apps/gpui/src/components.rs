@@ -574,6 +574,136 @@ impl RenderOnce for Stat {
     }
 }
 
+/// Figures side by side between two lines, as the design's row of tiles:
+/// each a fifth of the row, or as much as a figure needs where that is
+/// more, with a line after it.
+#[derive(IntoElement)]
+pub struct Stats {
+    stats: Vec<Stat>,
+}
+
+impl Stats {
+    pub fn new(stats: impl IntoIterator<Item = Stat>) -> Self {
+        Self {
+            stats: stats.into_iter().collect(),
+        }
+    }
+}
+
+impl RenderOnce for Stats {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let line = cx.theme().border;
+        let tile = |stat: Stat| {
+            div()
+                .flex_none()
+                .min_w(relative(0.2))
+                .border_r_1()
+                .border_color(line)
+                .child(stat)
+        };
+        // Not the kit's row, which centres: each tile starts at the top and
+        // its line runs the height of the tallest.
+        div()
+            .flex()
+            .id("stats")
+            .test_support()
+            .flex_none()
+            .border_y_1()
+            .border_color(line)
+            .children(self.stats.into_iter().map(tile))
+    }
+}
+
+/// The band that heads a section of a page, as the design draws it: its
+/// title in semibold over a line, and a note beside it where there is one.
+#[derive(IntoElement)]
+pub struct SectionHead {
+    title: SharedString,
+    note: Option<SharedString>,
+    divided: bool,
+}
+
+impl SectionHead {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            note: None,
+            divided: false,
+        }
+    }
+
+    /// Draw a line over it too: for a head that follows a section's content
+    /// and not a line.
+    pub fn divided(mut self) -> Self {
+        self.divided = true;
+        self
+    }
+
+    /// A few words on what the section covers, such as "In every namespace".
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+impl RenderOnce for SectionHead {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .id(SharedString::from(format!("section-{}", self.title)))
+            .test_support()
+            .role(Role::Heading)
+            .aria_label(self.title.clone())
+            .flex_none()
+            .gap_2()
+            .px_5()
+            .py_2p5()
+            .border_b_1()
+            .when(self.divided, |head| head.border_t_1())
+            .border_color(cx.theme().border)
+            .child(Label::new(self.title).font_semibold().flex_none())
+            .children(self.note.map(|note| Label::new(note).text_color(muted)))
+    }
+}
+
+/// What could not be read and why, in the words of whatever failed, where
+/// the way to read again is elsewhere on the page. A page of several parts,
+/// each read on its own, says one of these for each reason; a page that is
+/// one read says a [`ReadFailure`].
+///
+/// The sentence has the id given and the reason that id with `-reason`
+/// after it.
+#[derive(IntoElement)]
+pub struct Unread {
+    id: SharedString,
+    said: SharedString,
+    reason: SharedString,
+}
+
+impl Unread {
+    pub fn new(
+        id: impl Into<SharedString>,
+        said: impl Into<SharedString>,
+        reason: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            said: said.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl RenderOnce for Unread {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let reason = SharedString::from(format!("{}-reason", self.id));
+        v_flex()
+            .gap_2()
+            .child(StateLine::new(self.id, self.said))
+            .child(ErrorNotice::new(reason, self.reason))
+    }
+}
+
 /// A row that names a thing and says how many of it there are, and opens
 /// what it counts when pressed.
 #[derive(IntoElement)]
@@ -841,7 +971,8 @@ mod tests {
 
     use super::{
         nav_heading, nav_row, Chosen, ClusterMark, CountRow, ErrorNotice, Facts, NamespacePicker,
-        NavList, NavTitle, ReadFailure, SidePane, Stat, StateLine, StatusMark,
+        NavList, NavTitle, ReadFailure, SectionHead, SidePane, Stat, StateLine, Stats, StatusMark,
+        Unread,
     };
     use crate::status::Tone;
     use gpui_kit::assets::IconName;
@@ -1300,6 +1431,97 @@ mod tests {
             for text in [counts, figure, stands] {
                 assert!(tile.bounds().contains(&text.origin), "{text:?}");
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn figures_stand_side_by_side_between_two_lines_each_with_room_for_itself(
+        cx: &mut TestAppContext,
+    ) {
+        let window = alone(cx, || {
+            div()
+                .w(px(300.))
+                .child(Stats::new([
+                    Stat::new("nodes", "Nodes", "3").stands("All ready", Tone::Success),
+                    Stat::new("pods", "Pods", "38"),
+                ]))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let (nodes, pods) = (window.find("nodes").bounds(), window.find("pods").bounds());
+            assert_eq!(nodes.top(), pods.top());
+            // Room for a figure and its line, though a fifth of what holds
+            // them is less; and a line between the two, not a gap.
+            assert!(nodes.size.width > px(60.), "{nodes:?}");
+            let line = texts(window)[2].bounds();
+            assert!(line.right() <= nodes.right(), "{line:?} {nodes:?}");
+            assert_eq!(pods.left() - nodes.right(), px(1.));
+            // The row is as tall as its tallest figure, with a line over
+            // and under it.
+            let row = window.find("stats").bounds();
+            assert_eq!(row.size.height, nodes.size.height + px(2.));
+            assert_eq!(row.size.width, px(300.));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_section_is_headed_by_its_title_with_a_note_beside_it(cx: &mut TestAppContext) {
+        let window = alone(cx, || {
+            div()
+                .w(px(300.))
+                .child(SectionHead::new("Control plane"))
+                .child(SectionHead::new("Objects by kind").note("In every namespace"))
+                .child(SectionHead::new("Node versions").divided())
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(
+                drawn(window),
+                [
+                    "Control plane",
+                    "Objects by kind",
+                    "In every namespace",
+                    "Node versions"
+                ]
+            );
+            let heads = window.find_all_by_role(Role::Heading);
+            let said: Vec<_> = heads.iter().filter_map(|head| head.label()).collect();
+            assert_eq!(said, ["Control plane", "Objects by kind", "Node versions"]);
+            // One that follows a section's content has a line over it too.
+            assert_eq!(
+                heads[2].bounds().size.height,
+                heads[0].bounds().size.height + px(1.)
+            );
+            // A band across what holds it, the same height with a note and
+            // without.
+            let (plain, noted) = (heads[0].bounds(), heads[1].bounds());
+            assert_eq!(plain.size.width, px(300.));
+            assert_eq!(plain.size.height, noted.size.height);
+            assert_eq!(noted.top(), plain.bottom());
+            let rows = texts(window);
+            let (title, note) = (rows[1].bounds(), rows[2].bounds());
+            assert!(title.right() < note.left(), "{title:?} {note:?}");
+            assert!(title.top() < note.bottom() && note.top() < title.bottom());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_was_not_read_is_said_over_its_reason_each_with_an_id_of_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let reason = "nodes is forbidden: User \"dev\" cannot list resource \"nodes\"";
+        let window = alone(cx, move || {
+            Unread::new("unread-0", "The nodes could not be read.", reason).into_any_element()
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(drawn(window), ["The nodes could not be read.", reason]);
+            let (said, why) = (window.find("unread-0"), window.find("unread-0-reason"));
+            assert_eq!(said.role(), Some(Role::Status));
+            assert_eq!(said.label(), Some("The nodes could not be read."));
+            assert_eq!(why.role(), Some(Role::Alert));
+            assert_eq!(why.label(), Some(reason));
+            assert!(said.bounds().bottom() < why.bounds().top());
+            assert!(why.bounds().size.width <= px(300.));
         });
     }
 

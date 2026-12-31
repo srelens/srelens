@@ -16,14 +16,13 @@ use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, relative, Context, EventEmitter, SharedString, Window};
+use gpui_kit::{div, px, Context, EventEmitter, SharedString, Window};
 use serde_json::{json, Value};
 
-use crate::backend::Backend;
-use crate::components::{CountRow, ErrorNotice, Facts, Stat, StateLine};
+use crate::backend::{Backend, Listed};
+use crate::components::{CountRow, Facts, SectionHead, Stat, StateLine, Stats, Unread};
 use crate::kinds;
 use crate::status::{pod_status, Tone};
 
@@ -115,46 +114,71 @@ fn control_plane(answer: &Value) -> ControlPlane {
     }
 }
 
-/// How many nodes, and whether all are ready, from the rows of
-/// `k8s.listNodes`.
-fn nodes(rows: &[Value]) -> (usize, Stands) {
+/// How many nodes, and whether all are ready, from what `k8s.listNodes`
+/// listed. A list cut short has not seen every node: there are more than it
+/// holds, and it cannot say that all are ready.
+fn nodes(listed: &Listed) -> (String, Stands) {
+    let rows = &listed.rows;
     let unready = rows.iter().filter(|row| text(row, "status") != "Ready");
     let unready = unready.count();
     let cordoned = rows.iter().filter(|row| row["unschedulable"] == true);
     let cordoned = cordoned.count();
-    let ready = match unready {
-        0 => "All ready".to_string(),
-        some => format!("{some} not ready"),
+    let mut said = Vec::new();
+    match unready {
+        0 if listed.cut => {}
+        0 => said.push("all ready".to_string()),
+        some => said.push(format!("{some} not ready")),
+    }
+    if cordoned > 0 {
+        said.push(format!("{cordoned} cordoned"));
+    }
+    let tone = match (unready, cordoned) {
+        (0, 0) => Tone::Success,
+        (0, _) => Tone::Warning,
+        _ => Tone::Danger,
     };
-    let stands = match (rows.len(), unready, cordoned) {
-        (0, ..) => None,
-        (_, 0, 0) => Some((ready, Tone::Success)),
-        (_, 0, _) => Some((format!("{ready}, {cordoned} cordoned"), Tone::Warning)),
-        (_, _, 0) => Some((ready, Tone::Danger)),
-        _ => Some((format!("{ready}, {cordoned} cordoned"), Tone::Danger)),
-    };
-    (rows.len(), stands)
+    // Nothing is said of no nodes, nor of a cut list with nothing amiss.
+    let stands = (!rows.is_empty() && !said.is_empty()).then(|| {
+        let said = said.join(", ");
+        match listed.cut {
+            true => (sentence(&format!("at least {said}")), tone),
+            false => (sentence(&said), tone),
+        }
+    });
+    let more = if listed.cut { "+" } else { "" };
+    (format!("{}{more}", rows.len()), stands)
 }
 
-/// How many pods, and how many of them the pods list would flag, from
+/// `said`, with a capital to start it.
+fn sentence(said: &str) -> String {
+    let mut letters = said.chars();
+    let first = letters.next().map(|first| first.to_uppercase().to_string());
+    format!("{}{}", first.unwrap_or_default(), letters.as_str())
+}
+
+/// How many pods, and how many of them are not ready, from
 /// `k8s.podOverview`: every pod of the cluster, with each that is not
-/// simply running described.
+/// simply running described. Not ready are those the pods list marks as
+/// failing or waiting, and those running with fewer containers ready than
+/// they have, which that list shows in its Ready column alone.
 fn pods(answer: &Value) -> Result<(i64, Stands), String> {
     let total = answer["total"].as_i64();
     let total = total.ok_or("k8s.podOverview answered without its total")?;
-    // The pods list's own reading of each, so that one counted here is one
-    // that list marks.
+    // The pods list's own reading of each, so that one it marks is counted
+    // here.
     let tones = answer["unsettled"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|pod| {
-            pod_status(
-                text(pod, "phase"),
-                text(pod, "status"),
-                text(pod, "waitingReason"),
-            )
-            .1
+            let phase = text(pod, "phase");
+            let tone = pod_status(phase, text(pod, "status"), text(pod, "waitingReason")).1;
+            match tone {
+                Tone::Success if phase == "Running" && short_of_ready(text(pod, "ready")) => {
+                    Tone::Warning
+                }
+                tone => tone,
+            }
         });
     let flagged: Vec<Tone> = tones
         .filter(|tone| matches!(tone, Tone::Danger | Tone::Warning))
@@ -171,6 +195,15 @@ fn pods(answer: &Value) -> Result<(i64, Stands), String> {
         (_, some, false) => Some((format!("{some} not ready"), worst)),
     };
     Ok((total, stands))
+}
+
+/// Whether a pod's `ready`, such as "1/2", says fewer are ready than there
+/// are. One that says nothing a number can be read from is not called short.
+fn short_of_ready(ready: &str) -> bool {
+    let Some((ready, of)) = ready.split_once('/') else {
+        return false;
+    };
+    matches!((ready.trim().parse::<u32>(), of.trim().parse::<u32>()), (Ok(ready), Ok(of)) if ready < of)
 }
 
 /// The count of each of [`COUNTED`], or why that one could not be counted,
@@ -191,31 +224,33 @@ fn counts(answer: &Value) -> Result<Vec<Result<i64, String>>, String> {
 
 /// What to say of the parts that could not be read: one sentence for each
 /// reason, naming every part that failed for it, in the order given.
+///
+/// A capability can put words of its own before the reason another gives
+/// bare ("the cluster did not answer: ..."), so a reason that ends with
+/// another is that reason: an unreachable cluster is said once, in the words
+/// met first.
 fn unread(failed: &[(String, String)]) -> Vec<(String, String)> {
-    let mut reasons: Vec<&String> = Vec::new();
-    for (_, reason) in failed {
-        if !reasons.contains(&reason) {
-            reasons.push(reason);
+    let same = |a: &str, b: &str| a.ends_with(b) || b.ends_with(a);
+    // Each part goes with the first reason met that is its own.
+    let mut groups: Vec<(&String, Vec<&str>)> = Vec::new();
+    for (what, why) in failed {
+        match groups.iter_mut().find(|(reason, _)| same(reason, why)) {
+            Some((_, parts)) => parts.push(what),
+            None => groups.push((why, vec![what])),
         }
     }
-    let said = |reason: &String| {
-        let parts = failed.iter().filter(|(_, why)| why == reason);
-        let parts: Vec<&str> = parts.map(|(what, _)| what.as_str()).collect();
+    let said = |(reason, parts): (&String, Vec<&str>)| {
         let list = match parts.split_last() {
             Some((last, [])) => last.to_string(),
             Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
             None => String::new(),
         };
-        let mut letters = list.chars();
-        let first = letters.next().map(|first| first.to_uppercase().to_string());
-        let sentence = format!(
-            "{}{} could not be read.",
-            first.unwrap_or_default(),
-            letters.as_str()
-        );
-        (sentence, reason.clone())
+        (
+            format!("{} could not be read.", sentence(&list)),
+            reason.clone(),
+        )
     };
-    reasons.into_iter().map(said).collect()
+    groups.into_iter().map(said).collect()
 }
 
 /// What `k8s.countResources` is asked of `cluster`: each of [`COUNTED`], in
@@ -253,7 +288,7 @@ impl<T> From<Result<T, String>> for Part<T> {
 enum Arrived {
     Version(Result<String, String>),
     Plane(Result<ControlPlane, String>),
-    Nodes(Result<(usize, Stands), String>),
+    Nodes(Result<(String, Stands), String>),
     Pods(Result<(i64, Stands), String>),
     Counts(Result<Vec<Result<i64, String>>, String>),
 }
@@ -271,7 +306,7 @@ pub struct Overview {
     asked: usize,
     version: Part<String>,
     plane: Part<ControlPlane>,
-    nodes: Part<(usize, Stands)>,
+    nodes: Part<(String, Stands)>,
     pods: Part<(i64, Stands)>,
     counts: Part<Vec<Result<i64, String>>>,
 }
@@ -317,7 +352,7 @@ impl Overview {
             Arrived::Plane(facts.await.map(|answer| control_plane(&answer)))
         });
         self.when(cx, async {
-            Arrived::Nodes(listed.await.map(|listed| nodes(&listed.rows)))
+            Arrived::Nodes(listed.await.map(|listed| nodes(&listed)))
         });
         self.when(cx, async {
             Arrived::Pods(overview.await.and_then(|answer| pods(&answer)))
@@ -488,7 +523,6 @@ impl Counted {
 
 impl Render for Overview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = cx.theme().border;
         let head = h_flex()
             // As the head of a list, so nothing moves between screens.
             .h(px(32.))
@@ -516,42 +550,14 @@ impl Render for Overview {
             );
 
         let unread = unread(&self.failed());
-        let unread = unread.into_iter().enumerate().map(|(at, (said, reason))| {
-            v_flex()
-                .gap_2()
-                .child(StateLine::new(
-                    SharedString::from(format!("unread-{at}")),
-                    said,
-                ))
-                .child(ErrorNotice::new(
-                    SharedString::from(format!("unread-reason-{at}")),
-                    reason,
-                ))
-        });
-        let tile = |stat: Stat| {
-            div()
-                .w(relative(0.2))
-                .min_w(px(180.))
-                .border_r_1()
-                .border_color(line)
-                .child(stat)
-        };
-        let tiles = h_flex()
-            .flex_none()
-            .border_y_1()
-            .border_color(line)
-            .child(tile(Self::figure("stat-nodes", "Nodes", &self.nodes)))
-            .child(tile(Self::figure("stat-pods", "Pods", &self.pods)));
-        let section = |title: &'static str| {
-            h_flex()
-                .flex_none()
-                .gap_2()
-                .px_5()
-                .py_2p5()
-                .border_b_1()
-                .border_color(line)
-                .child(Label::new(title).font_semibold())
-        };
+        let unread = unread
+            .into_iter()
+            .enumerate()
+            .map(|(at, (said, reason))| Unread::new(format!("unread-{at}"), said, reason));
+        let tiles = Stats::new([
+            Self::figure("stat-nodes", "Nodes", &self.nodes),
+            Self::figure("stat-pods", "Pods", &self.pods),
+        ]);
 
         v_flex().size_full().child(head).child(
             // The room under the head is inside what scrolls: a margin
@@ -562,12 +568,14 @@ impl Render for Overview {
                 .pt_4()
                 .child(v_flex().flex_none().mx_5().mb_4().gap_3().children(unread))
                 .child(tiles)
-                .child(section("Control plane"))
+                .child(SectionHead::new("Control plane"))
                 .child(div().flex_none().px_5().py_3().child(self.render_plane()))
+                // The counts are of the whole cluster, whatever namespaces
+                // the lists they open are on.
                 .child(
-                    section("Objects by kind")
-                        .border_t_1()
-                        .child(StateLine::new("counts-of", "In every namespace")),
+                    SectionHead::new("Objects by kind")
+                        .note("In every namespace")
+                        .divided(),
                 )
                 .child(div().flex_none().child(self.render_counts(cx)))
                 .overflow_y_scrollbar(),
@@ -596,7 +604,7 @@ mod tests {
         control_plane, count_input, counts, nodes, pods, unread, version, Arrived, ControlPlane,
         Metrics, Open, Overview,
     };
-    use crate::backend::Backend;
+    use crate::backend::{Backend, Listed};
     use crate::fixtures::{a_cluster, backend_answering};
     use crate::kinds;
     use crate::status::Tone;
@@ -742,7 +750,12 @@ mod tests {
             // Nothing could not be read, so nothing is said of that.
             assert!(window.try_find("unread-0").is_none());
             let drawn: Vec<String> = texts(window).iter().map(|t| t.text().to_string()).collect();
-            for heading in ["Cluster overview", "Control plane", "Objects by kind"] {
+            for heading in [
+                "Cluster overview",
+                "Control plane",
+                "Objects by kind",
+                "In every namespace",
+            ] {
                 assert!(
                     drawn.iter().any(|text| text == heading),
                     "{heading}: {drawn:?}"
@@ -800,7 +813,7 @@ mod tests {
             );
         });
         // The nodes arrive: the other parts are still on their way.
-        let nodes = Arrived::Nodes(Ok((3, Some(("All ready".into(), Tone::Success)))));
+        let nodes = Arrived::Nodes(Ok(("3".into(), Some(("All ready".into(), Tone::Success)))));
         cx.update(|cx| {
             opened
                 .1
@@ -830,7 +843,7 @@ mod tests {
         let opened = open(cx);
         read(cx, &opened);
         // The read before this one answers at last.
-        let late = Arrived::Nodes(Ok((99, None)));
+        let late = Arrived::Nodes(Ok(("99".into(), None)));
         cx.update(|cx| {
             opened
                 .1
@@ -877,12 +890,12 @@ mod tests {
                      could not be read."
                 )
             );
-            assert_eq!(label(window, "unread-reason-0").as_deref(), Some(down));
+            assert_eq!(label(window, "unread-0-reason").as_deref(), Some(down));
             assert_eq!(
                 label(window, "unread-1").as_deref(),
                 Some("The count of Services could not be read.")
             );
-            assert_eq!(label(window, "unread-reason-1").as_deref(), Some(forbidden));
+            assert_eq!(label(window, "unread-1-reason").as_deref(), Some(forbidden));
             assert!(window.try_find("unread-2").is_none());
             assert_eq!(label(window, "overview-of").as_deref(), Some("kind-demo"));
             assert_eq!(
@@ -1121,8 +1134,11 @@ mod tests {
             .wait(backend.list(kinds::of("nodes").unwrap(), "kind-demo", &[]))
             .unwrap();
         assert_eq!(
-            nodes(&listed.rows),
-            (1, Some(("All ready".to_string(), Tone::Success)))
+            nodes(&listed),
+            (
+                "1".to_string(),
+                Some(("All ready".to_string(), Tone::Success))
+            )
         );
         assert_eq!(
             pods(&ask("k8s.podOverview", cluster)),
@@ -1178,27 +1194,61 @@ mod tests {
     fn nodes_are_all_ready_or_say_how_many_are_not_and_how_many_are_cordoned() {
         let node = |status: &str, cordoned: bool| json!({ "name": "n", "status": status, "unschedulable": cordoned });
         let stands = |said: &str, tone| Some((said.to_string(), tone));
-        assert_eq!(nodes(&[]), (0, None));
+        let said = |rows: Vec<Value>, cut: bool| {
+            let mut listed = Listed::from(rows);
+            listed.cut = cut;
+            nodes(&listed)
+        };
+        assert_eq!(said(vec![], false), ("0".to_string(), None));
         assert_eq!(
-            nodes(&[node("Ready", false), node("Ready", false)]),
-            (2, stands("All ready", Tone::Success))
+            said(vec![node("Ready", false), node("Ready", false)], false),
+            ("2".to_string(), stands("All ready", Tone::Success))
         );
         assert_eq!(
-            nodes(&[
-                node("Ready", false),
-                node("NotReady", false),
-                node("", false)
-            ]),
-            (3, stands("2 not ready", Tone::Danger))
+            said(
+                vec![
+                    node("Ready", false),
+                    node("NotReady", false),
+                    node("", false)
+                ],
+                false
+            ),
+            ("3".to_string(), stands("2 not ready", Tone::Danger))
         );
         // A cordoned node is ready, and worth a word.
         assert_eq!(
-            nodes(&[node("Ready", true), node("Ready", false)]),
-            (2, stands("All ready, 1 cordoned", Tone::Warning))
+            said(vec![node("Ready", true), node("Ready", false)], false),
+            (
+                "2".to_string(),
+                stands("All ready, 1 cordoned", Tone::Warning)
+            )
         );
         assert_eq!(
-            nodes(&[node("Ready", true), node("NotReady", true)]),
-            (2, stands("1 not ready, 2 cordoned", Tone::Danger))
+            said(vec![node("Ready", true), node("NotReady", true)], false),
+            (
+                "2".to_string(),
+                stands("1 not ready, 2 cordoned", Tone::Danger)
+            )
+        );
+        // A list cut short has not seen every node: there are more than
+        // these, and it cannot say that all are ready.
+        assert_eq!(
+            said(vec![node("Ready", false), node("Ready", false)], true),
+            ("2+".to_string(), None)
+        );
+        assert_eq!(
+            said(vec![node("Ready", true), node("NotReady", false)], true),
+            (
+                "2+".to_string(),
+                stands("At least 1 not ready, 1 cordoned", Tone::Danger)
+            )
+        );
+        assert_eq!(
+            said(vec![node("Ready", true), node("Ready", false)], true),
+            (
+                "2+".to_string(),
+                stands("At least 1 cordoned", Tone::Warning)
+            )
         );
     }
 
@@ -1221,6 +1271,20 @@ mod tests {
         assert_eq!(
             pods(&overview(38, vec![done.clone(), waiting.clone()], false)),
             Ok((38, stands("1 not ready", Tone::Warning)))
+        );
+        // Running, and short of ready with nothing waiting: a readiness
+        // check that fails. It is not ready, whatever its status word.
+        let unready = json!({ "name": "p", "namespace": "n", "phase": "Running",
+            "status": "Running", "waitingReason": "", "ready": "0/1" });
+        assert_eq!(
+            pods(&overview(38, vec![unready, done.clone()], false)),
+            Ok((38, stands("1 not ready", Tone::Warning)))
+        );
+        let whole = json!({ "name": "p", "namespace": "n", "phase": "Running",
+            "status": "Running", "waitingReason": "", "ready": "2/2" });
+        assert_eq!(
+            pods(&overview(38, vec![whole], false)),
+            Ok((38, stands("All ready", Tone::Success)))
         );
         // The count takes the worse tone of those it counts.
         assert_eq!(
@@ -1277,6 +1341,53 @@ mod tests {
     fn what_could_not_be_read_is_said_once_for_each_reason() {
         let failed = |what: &str, why: &str| (what.to_string(), why.to_string());
         assert_eq!(unread(&[]), []);
+        // One capability's reason inside another's words is one reason: a
+        // cluster that cannot be reached is said once, in the words met
+        // first. (What a real one answers, with the server down.)
+        let down = "ServiceError: client error (Connect)";
+        assert_eq!(
+            unread(&[
+                failed("the nodes", down),
+                failed("the counts", &format!("the cluster did not answer: {down}")),
+                failed("the pods", down),
+            ]),
+            [failed(
+                "The nodes, the counts and the pods could not be read.",
+                down
+            )]
+        );
+        // A part is named once, though its reason is inside two others.
+        assert_eq!(
+            unread(&[
+                failed("the nodes", &format!("list nodes: {down}")),
+                failed("the counts", &format!("the cluster did not answer: {down}")),
+                failed("the pods", down),
+            ]),
+            [
+                failed(
+                    "The nodes and the pods could not be read.",
+                    &format!("list nodes: {down}")
+                ),
+                failed(
+                    "The counts could not be read.",
+                    &format!("the cluster did not answer: {down}")
+                ),
+            ]
+        );
+        assert_eq!(
+            unread(&[
+                failed("the counts", &format!("the cluster did not answer: {down}")),
+                failed("the pods", down),
+                failed("the nodes", "nodes is forbidden"),
+            ]),
+            [
+                failed(
+                    "The counts and the pods could not be read.",
+                    &format!("the cluster did not answer: {down}")
+                ),
+                failed("The nodes could not be read.", "nodes is forbidden"),
+            ]
+        );
         assert_eq!(
             unread(&[failed("the nodes", "connection refused")]),
             [failed("The nodes could not be read.", "connection refused")]
