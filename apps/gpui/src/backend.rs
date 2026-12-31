@@ -27,6 +27,16 @@ pub struct Listed {
     pub unread: Vec<(String, String)>,
 }
 
+impl From<Vec<Value>> for Listed {
+    /// Rows that were all read.
+    fn from(rows: Vec<Value>) -> Self {
+        Self {
+            rows,
+            unread: Vec::new(),
+        }
+    }
+}
+
 /// The part of `settings.get`'s answer this app reads. The registry keeps its
 /// own type for it private, and the rest of the answer describes the file.
 #[derive(serde::Deserialize)]

@@ -35,11 +35,11 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, ListState, Role, SharedString, Window};
 use serde_json::{Map, Value};
 use srelens_kube::contexts::ContextDto;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::backend::{Backend, Clusters};
 use crate::components::{
-    nav_heading, nav_row, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
+    nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
     StateLine,
 };
 use crate::kinds;
@@ -75,6 +75,10 @@ pub struct Shell {
     /// for. Another kind, or another cluster, gets a list of its own, so an
     /// answer that arrives late has nowhere to show but the list that asked.
     list: Option<(Listed, Entity<ResourceList>)>,
+    /// The namespaces the reader chose, by what their cluster is asked by.
+    /// A cluster's lists all open on its own, whatever the kind. For the
+    /// session: this app saves nothing.
+    scopes: HashMap<String, Vec<String>>,
     /// The groups of the navigation that show their heading alone, by label.
     closed: HashSet<&'static str>,
     /// Where the navigation is scrolled to.
@@ -101,6 +105,7 @@ impl Shell {
             current: None,
             screen: None,
             list: None,
+            scopes: HashMap::new(),
             closed: nav::GROUPS
                 .iter()
                 .filter(|group| !group.open)
@@ -226,14 +231,23 @@ impl Shell {
 
         let list = wanted.filter(|(screen, ..)| kinds::of(screen).is_some());
         if self.list.as_ref().map(|(of, _)| of) != list.as_ref() {
+            // What a credential that may not list namespaces is shown.
+            let declared = self.current().map(|cluster| cluster.namespace.clone());
+            let declared = declared.unwrap_or_default();
             self.list = list.map(|of| {
                 let (screen, asks, name) = of.clone();
                 let kind = kinds::of(screen).expect("kept only when it is a kind");
+                let chosen = self.scopes.get(&asks).cloned().unwrap_or_default();
                 let list = cx.new(|cx| {
-                    let mut list = ResourceList::new(kind, name, asks, window, cx);
-                    list.load(cx);
+                    let mut list = ResourceList::new(kind, name, asks.clone(), &chosen, window, cx)
+                        .declaring(&declared);
+                    list.load(window, cx);
                     list
                 });
+                cx.subscribe(&list, move |this, _, chosen: &Chosen, _| {
+                    this.scopes.insert(asks.clone(), chosen.0.clone());
+                })
+                .detach();
                 (of, list)
             });
         }
@@ -1775,7 +1789,7 @@ mod tests {
 
     /// A backend that answers every kind with one of it, and what it was
     /// asked: the kind's screen and the capability's input.
-    fn listing_kinds(cx: &mut TestAppContext) -> Arc<Mutex<Vec<(&'static str, Value)>>> {
+    fn listing_kinds(cx: &mut TestAppContext) -> Asked {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let record = asked.clone();
         cx.update(|cx| {
@@ -1786,6 +1800,148 @@ mod tests {
         });
         cx.executor().allow_parking();
         asked
+    }
+
+    type Asked = Arc<Mutex<Vec<(&'static str, Value)>>>;
+
+    /// What was asked for rows. A list of a kind that lives in a namespace
+    /// also asks which namespaces the cluster has, to offer them: left out.
+    fn rows_asked(asked: &Asked) -> Vec<(&'static str, Value)> {
+        let mut asked = asked.lock().unwrap().clone();
+        asked.retain(|(kind, _)| *kind != "namespaces");
+        asked
+    }
+
+    /// Tick `namespace` in the namespace picker of the list on the page.
+    fn choose(cx: &mut TestAppContext, opened: &Opened, namespace: &str) {
+        let press = |cx: &mut TestAppContext, find: &dyn Fn(&mut Window) -> ElementSnapshot| {
+            see(cx, opened, |window, cx| {
+                let at = find(window).bounds().center();
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            })
+        };
+        let offered = |window: &mut Window| {
+            let rows = window.find_all_by_role(Role::ListItem);
+            rows.into_iter().find(|row| row.label() == Some(namespace))
+        };
+        press(cx, &|window| {
+            window
+                .within("page")
+                .find_all_by_role(Role::ComboBox)
+                .remove(0)
+        });
+        // Offered once the cluster has said which namespaces it has.
+        until(cx, opened, |window| offered(window).is_some());
+        press(cx, &|window| offered(window).unwrap());
+        // It stays open for another tick, and a press elsewhere would only
+        // close it.
+        see(cx, opened, |window, cx| window.press("escape", cx));
+        see(cx, opened, |window, _| {
+            assert!(window.find_all_by_role(Role::ListItem).is_empty())
+        });
+    }
+
+    fn chosen(cx: &mut TestAppContext, opened: &Opened) -> String {
+        see(cx, opened, |window, _| {
+            window.find("namespaces").label().unwrap().to_string()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_namespaces_a_reader_chose_stay_with_the_cluster_from_one_kind_to_the_next(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = listing_kinds(cx);
+        let last = || rows_asked(&asked).pop().unwrap();
+        let of = |kind: &str| -> Vec<Value> {
+            let asked = rows_asked(&asked).into_iter();
+            asked
+                .filter(|(of, _)| *of == kind)
+                .map(|(_, input)| input)
+                .collect()
+        };
+        let chose = json!({ "context": "beta", "namespace": "a-namespace" });
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Deployments", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        choose(cx, &opened, "a-namespace");
+        until(cx, &opened, |_| last() == ("deployments", chose.clone()));
+
+        // Another kind of that cluster opens on what was chosen, and is not
+        // read for every namespace first.
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "ConfigMaps", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        assert_eq!(chosen(cx, &opened), "Namespaces: a-namespace");
+        assert_eq!(of("configmaps"), std::slice::from_ref(&chose));
+
+        // Another cluster has its own choice: none yet.
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        until(cx, &opened, |_| of("configmaps").len() == 2);
+        assert_eq!(chosen(cx, &opened), "Namespaces: all");
+        assert_eq!(
+            of("configmaps")[1],
+            json!({ "context": "alpha", "namespace": "" })
+        );
+
+        // And the first cluster's is as the reader left it.
+        see(cx, &opened, |window, cx| window.click("rail-1", cx));
+        until(cx, &opened, |_| of("configmaps").len() == 3);
+        assert_eq!(chosen(cx, &opened), "Namespaces: a-namespace");
+        assert_eq!(of("configmaps")[2], chose);
+    }
+
+    /// A credential kept to one namespace: the frame tells the list which
+    /// namespace the cluster's kubeconfig entry declares, and carries what
+    /// the list fell back to over to the next kind.
+    #[gpui_kit::test]
+    fn a_cluster_that_will_not_list_namespaces_is_shown_for_the_one_its_kubeconfig_declares(
+        cx: &mut TestAppContext,
+    ) {
+        // `beta` declares `payments`.
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = Asked::default();
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(move |kind, input| {
+                record.lock().unwrap().push((kind.screen, input.clone()));
+                match (kind.screen, input["namespace"].as_str()) {
+                    ("namespaces", _) => Err("namespaces is forbidden".into()),
+                    (_, Some("payments")) => Ok(one_of(kind)),
+                    _ => Err(format!("{} is forbidden at the cluster scope", kind.many)),
+                }
+            }))
+        });
+        cx.executor().allow_parking();
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Deployments", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        assert_eq!(chosen(cx, &opened), "Namespaces: payments");
+
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "ConfigMaps", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        assert_eq!(chosen(cx, &opened), "Namespaces: payments");
+        // Not asked for every namespace again, to be refused again.
+        let configmaps: Vec<_> = rows_asked(&asked)
+            .into_iter()
+            .filter(|(kind, _)| *kind == "configmaps")
+            .collect();
+        assert_eq!(
+            configmaps,
+            [(
+                "configmaps",
+                json!({ "context": "beta", "namespace": "payments" })
+            )]
+        );
     }
 
     #[gpui_kit::test]
@@ -1822,17 +1978,14 @@ mod tests {
             "deployments",
             json!({ "context": "srelens-context:/k/config#beta", "namespace": "" }),
         );
-        assert_eq!(
-            asked.lock().unwrap().as_slice(),
-            std::slice::from_ref(&beta)
-        );
+        assert_eq!(rows_asked(&asked), std::slice::from_ref(&beta));
 
         // Another cluster's are another read; one with no pinned ID is asked
         // by name.
         see(cx, &opened, |window, cx| window.click("rail-0", cx));
-        until(cx, &opened, |_| asked.lock().unwrap().len() == 2);
+        until(cx, &opened, |_| rows_asked(&asked).len() == 2);
         assert_eq!(
-            asked.lock().unwrap()[1],
+            rows_asked(&asked)[1],
             (
                 "deployments",
                 json!({ "context": "alpha", "namespace": "" })
@@ -1882,12 +2035,7 @@ mod tests {
             assert_eq!(pod_rows(window), ["a-ConfigMap, payments, —, 3d"]);
             assert_eq!(tabs(window), ["ConfigMaps"]);
         });
-        let kinds: Vec<_> = asked
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(kind, _)| *kind)
-            .collect();
+        let kinds: Vec<_> = rows_asked(&asked).iter().map(|(kind, _)| *kind).collect();
         assert_eq!(kinds, ["deployments", "configmaps"]);
 
         // And a screen that is not a list takes the list off the page.

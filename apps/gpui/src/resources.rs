@@ -8,13 +8,19 @@
 //!
 //! - **Primary task.** See everything of one kind in the cluster, and for a
 //!   kind that has a status, tell at a glance which are not well.
-//! - **What it knows.** One read of the kind's list capability, over every
-//!   namespace for a kind that lives in one, taken when the screen opens and
-//!   when the reader asks again. Nothing is watched yet, so the rows are as
-//!   old as that read.
+//! - **What it knows.** One read of the kind's list capability, taken when
+//!   the screen opens, when the reader asks again and when they choose
+//!   namespaces. Nothing is watched yet, so the rows are as old as that read.
+//! - **Namespaces.** A kind that lives in a namespace is shown for all of
+//!   them until the reader chooses some in the picker; then it is read once
+//!   for each. The choice is the reader's for the cluster, so the screen says
+//!   it ([`Chosen`]) for whoever opens the next list to carry over. A
+//!   credential that may not list namespaces is given the one its kubeconfig
+//!   entry declares, as in the current app.
 //! - **States.** Reading; a read that failed, in the cluster's own words,
 //!   with a way to try again; nothing of the kind, which is an absence and
-//!   not a failure; rows.
+//!   not a failure; rows; rows with the chosen namespaces that could not be
+//!   read named above them.
 //! - **Order and filter.** A heading orders the list: down, up, and back to
 //!   the cluster's order; a heading pressed with Shift adds to the order.
 //!   The filter keeps the rows that say what was typed in any column. Both
@@ -33,13 +39,13 @@ use gpui_kit::component::SelectionKey;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, AnyElement, App, Context, Entity, SharedString, Window};
+use gpui_kit::{div, px, AnyElement, App, Context, Entity, EventEmitter, SharedString, Window};
 use serde_json::Value;
 use std::hash::{Hash as _, Hasher as _};
 
-use crate::backend::Backend;
-use crate::components::{ReadFailure, StateLine, StatusMark};
-use crate::kinds::{Kind, Order};
+use crate::backend::{Backend, Listed};
+use crate::components::{Chosen, ErrorNotice, NamespacePicker, ReadFailure, StateLine, StatusMark};
+use crate::kinds::{self, Kind, Order};
 use crate::status::Tone;
 
 /// How far a read of the list has got. The rows themselves are the table's.
@@ -99,6 +105,8 @@ pub struct Rows {
     /// What the reader typed to narrow the list, without the space around
     /// it. It outlives a read as the order does.
     filter: String,
+    /// " in" and the chosen namespaces, or nothing when all are shown.
+    within: String,
     reading: bool,
 }
 
@@ -209,11 +217,13 @@ impl TableDelegate for Rows {
         if self.reading {
             return div().into_any_element();
         }
-        let (many, cluster) = (self.kind.many, &self.cluster);
+        let (many, cluster, within) = (self.kind.many, &self.cluster, &self.within);
+        let all = within.is_empty();
         let empty = match (self.read.is_empty(), self.kind.namespaced) {
             // The cluster has some, and the filter keeps none of them.
-            (false, _) => format!("No {many} match \"{}\".", self.filter),
-            (true, true) => format!("No {many} in any namespace of {cluster}."),
+            (false, _) => format!("No {many}{within} match \"{}\".", self.filter),
+            (true, true) if all => format!("No {many} in any namespace of {cluster}."),
+            (true, true) => format!("No {many}{within} of {cluster}."),
             (true, false) => format!("No {many} in {cluster}."),
         };
         div()
@@ -229,19 +239,70 @@ pub struct ResourceList {
     cluster: SharedString,
     /// What the backend is asked by, which is the cluster and no other.
     asks: String,
+    /// The namespaces the reader chose. None is all of them.
+    chosen: Vec<String>,
+    /// The namespace the cluster's kubeconfig entry declares, if it does.
+    declared: String,
+    /// How many reads were asked for: an answer to any but the last is late.
+    asked: usize,
     read: Read,
+    /// The chosen namespaces the rows shown are missing, each with why.
+    unread: Vec<(String, String)>,
     table: Entity<TableState<Rows>>,
     filter: Entity<InputState>,
+    /// For a kind that lives in a namespace.
+    picker: Option<Entity<NamespacePicker>>,
 }
+
+/// How `namespaces` are named in a sentence: the current app's
+/// `namespacePhrase`. A few are all named, and of many the first few.
+fn phrase(namespaces: &[String]) -> String {
+    const NAMED: usize = 3;
+    match namespaces {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] if namespaces.len() <= NAMED => {
+            format!("{} and {last}", first.join(", "))
+        }
+        many => format!(
+            "{} namespaces: {} and {} more",
+            many.len(),
+            many[..NAMED].join(", "),
+            many.len() - NAMED
+        ),
+    }
+}
+
+/// What a sentence about the list adds for the namespaces `chosen`: nothing
+/// when it is all of them.
+fn within(chosen: &[String]) -> String {
+    match chosen {
+        [] => String::new(),
+        chosen => format!(" in {}", phrase(chosen)),
+    }
+}
+
+/// Whether `reason` is the cluster refusing, as the current app's
+/// `isForbidden` tells it: the word, or the status code on its own.
+fn refused(reason: &str) -> bool {
+    let reason = reason.to_lowercase();
+    let mut words = reason.split(|c: char| !c.is_alphanumeric() && c != '_');
+    reason.contains("forbidden") || words.any(|word| word == "403")
+}
+
+/// Said when the reader chooses namespaces: what is chosen now.
+impl EventEmitter<Chosen> for ResourceList {}
 
 impl ResourceList {
     /// The screen for `kind` in `cluster`, saying its rows are being read.
     /// Reading them is [`ResourceList::load`], so a test can show a state
-    /// without a backend. `asks` is what the backend is asked by.
+    /// without a backend. `asks` is what the backend is asked by, and
+    /// `chosen` the namespaces the reader chose for this cluster before.
     pub fn new(
         kind: &'static Kind,
         cluster: impl Into<SharedString>,
         asks: impl Into<String>,
+        chosen: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -253,8 +314,17 @@ impl ResourceList {
             shown: Vec::new(),
             order: Vec::new(),
             filter: String::new(),
+            within: within(chosen),
             reading: true,
         };
+        let picker = kind.namespaced.then(|| {
+            let picker = cx.new(|cx| NamespacePicker::new(chosen, window, cx));
+            cx.subscribe(&picker, |this, _, chosen: &Chosen, cx| {
+                this.scope(chosen.0.clone(), cx)
+            })
+            .detach();
+            picker
+        });
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder(format!("Filter {}", kind.many)));
         cx.subscribe(&filter, |this, filter, event: &InputEvent, cx| {
@@ -268,6 +338,11 @@ impl ResourceList {
             kind,
             cluster,
             asks: asks.into(),
+            chosen: chosen.to_vec(),
+            declared: String::new(),
+            asked: 0,
+            unread: Vec::new(),
+            picker,
             read: Read::Reading,
             // With more than one column to order by, the kit also lets the
             // keyboard reach a heading's control.
@@ -282,26 +357,115 @@ impl ResourceList {
         }
     }
 
-    /// Ask the backend for the cluster's rows and show them when they arrive.
-    pub fn load(&mut self, cx: &mut Context<Self>) {
-        self.show(Read::Reading, Vec::new(), cx);
-        let listed = cx.global::<Backend>().list(self.kind, &self.asks, &[]);
-        cx.spawn(async move |this, cx| {
-            let result = listed.await.map(|listed| listed.rows);
-            // The reader may have left the screen, or chosen another cluster,
-            // while the list was read: then there is nothing to show it on.
-            this.update(cx, |this, cx| this.loaded(result, cx)).ok();
+    /// The namespace the cluster's kubeconfig entry declares, if it does.
+    pub fn declaring(mut self, namespace: &str) -> Self {
+        self.declared = namespace.trim().to_string();
+        self
+    }
+
+    /// Ask the backend for the cluster's rows and show them when they
+    /// arrive; and, for a kind that lives in a namespace, for the namespaces
+    /// the cluster has, to offer them.
+    pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read(cx);
+        if self.picker.is_none() {
+            return;
+        }
+        let namespaces = kinds::of("namespaces").expect("namespaces are a kind");
+        let listed = cx.global::<Backend>().list(namespaces, &self.asks, &[]);
+        cx.spawn_in(window, async move |this, cx| {
+            let has = listed.await.map(|listed| {
+                let name = |one: &Value| one["name"].as_str().map(String::from);
+                listed.rows.iter().filter_map(name).collect()
+            });
+            this.update_in(cx, |this, window, cx| this.offer(has, window, cx))
+                .ok();
         })
         .detach();
     }
 
+    /// The cluster said which namespaces it has, or why it will not.
+    fn offer(
+        &mut self,
+        has: Result<Vec<String>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.picker.clone() else {
+            return;
+        };
+        match has {
+            Ok(has) => picker.update(cx, |picker, cx| picker.offer(&has, window, cx)),
+            // A credential kept to some namespaces usually may not list
+            // namespaces, nor anything across them, so every list of "all"
+            // fails the same way. The current app's fallback: the namespace
+            // the kubeconfig entry declares, unless the reader chose already.
+            Err(reason)
+                if self.chosen.is_empty() && !self.declared.is_empty() && refused(&reason) =>
+            {
+                let only = vec![self.declared.clone()];
+                picker.update(cx, |picker, cx| {
+                    picker.offer(&only, window, cx);
+                    picker.choose(&only, window, cx);
+                });
+                self.scope(only, cx);
+            }
+            // ponytail: the picker then offers only what is chosen and nothing
+            // says why. Say it in the picker when a reader meets this without
+            // the list itself failing for the same reason.
+            Err(_) => {}
+        }
+    }
+
+    /// Show the namespaces `chosen` from here on, and say so.
+    fn scope(&mut self, chosen: Vec<String>, cx: &mut Context<Self>) {
+        let within = within(&chosen);
+        self.table
+            .update(cx, |table, _| table.delegate_mut().within = within);
+        self.chosen = chosen.clone();
+        cx.emit(Chosen(chosen));
+        self.read(cx);
+    }
+
+    /// Ask the backend for the rows of the chosen namespaces.
+    fn read(&mut self, cx: &mut Context<Self>) {
+        let read = self.begin(cx);
+        let listed = cx
+            .global::<Backend>()
+            .list(self.kind, &self.asks, &self.chosen);
+        cx.spawn(async move |this, cx| {
+            let result = listed.await;
+            // The reader may have left the screen, or chosen another cluster,
+            // while the list was read: then there is nothing to show it on.
+            this.update(cx, |this, cx| this.arrived(read, result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// A read is on its way: say so, and give it its number.
+    fn begin(&mut self, cx: &mut Context<Self>) -> usize {
+        self.show(Read::Reading, Vec::new(), cx);
+        self.asked += 1;
+        self.asked
+    }
+
+    /// The answer to the read numbered `read`. One that is not the last
+    /// asked for is late: the reader chose again, or asked again, since.
+    fn arrived(&mut self, read: usize, result: Result<Listed, String>, cx: &mut Context<Self>) {
+        if read == self.asked {
+            self.loaded(result, cx)
+        }
+    }
+
     /// Show what a read came back with: each resource as the capability
     /// describes it.
-    pub fn loaded(&mut self, result: Result<Vec<Value>, String>, cx: &mut Context<Self>) {
+    pub fn loaded(&mut self, result: Result<Listed, String>, cx: &mut Context<Self>) {
         match result {
             Ok(listed) => {
-                let rows = listed.iter().map(|one| Row::of(self.kind, one)).collect();
-                self.show(Read::Done, rows, cx)
+                let rows = listed.rows.iter().map(|one| Row::of(self.kind, one));
+                self.show(Read::Done, rows.collect(), cx);
+                self.unread = listed.unread;
             }
             Err(reason) => self.show(Read::Failed(reason), Vec::new(), cx),
         }
@@ -310,6 +474,7 @@ impl ResourceList {
     fn show(&mut self, read: Read, rows: Vec<Row>, cx: &mut Context<Self>) {
         let reading = matches!(read, Read::Reading);
         self.read = read;
+        self.unread.clear();
         self.rearrange(cx, |shown| {
             shown.read = rows;
             shown.reading = reading;
@@ -344,6 +509,7 @@ impl ResourceList {
 impl Render for ResourceList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (kind, cluster) = (self.kind, &self.cluster);
+        let within = within(&self.chosen);
         let listed = matches!(self.read, Read::Done);
         let rows = self.table.read(cx).delegate();
         let (read, shown) = (rows.read.len(), rows.shown.len());
@@ -362,25 +528,27 @@ impl Render for ResourceList {
             .child(Label::new(kind.title).text_xl().font_semibold())
             .children(listed.then(|| StateLine::new("list-count", count)))
             .child(div().flex_1())
-            // Every namespace, for a kind that lives in one: choosing some of
-            // them comes with the picker.
             .children(
-                kind.namespaced
-                    .then(|| StateLine::new("list-scope", "All namespaces")),
+                self.picker
+                    .clone()
+                    .map(|picker| div().w(px(220.)).child(picker)),
             )
             .children(listed.then(|| {
                 Button::new("refresh")
                     .outline()
                     .label("Refresh")
-                    .on_click(cx.listener(|this, _, _, cx| this.load(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)))
             }));
         let body: AnyElement = match &self.read {
             Read::Failed(reason) => div()
                 .px_5()
                 .child(ReadFailure::new(
-                    format!("The {} of {cluster} could not be listed.", kind.many),
+                    format!(
+                        "The {}{within} of {cluster} could not be listed.",
+                        kind.many
+                    ),
                     reason.clone(),
-                    cx.listener(|this, _, _, cx| this.load(cx)),
+                    cx.listener(|this, _, window, cx| this.load(window, cx)),
                 ))
                 .into_any_element(),
             read => v_flex()
@@ -402,7 +570,22 @@ impl Render for ResourceList {
                 .children(matches!(read, Read::Reading).then(|| {
                     div().px_5().child(StateLine::new(
                         "page-state",
-                        format!("Reading the {} of {cluster}", kind.many),
+                        format!("Reading the {}{within} of {cluster}", kind.many),
+                    ))
+                }))
+                .children(self.unread.first().map(|(_, reason)| {
+                    let unread: Vec<String> =
+                        self.unread.iter().map(|(one, _)| one.clone()).collect();
+                    // ponytail: the first reason stands for all of them. They
+                    // are nearly always the same refusal; give each its own
+                    // when they are not.
+                    div().flex_none().px_5().child(ErrorNotice::new(
+                        "list-unread",
+                        format!(
+                            "Could not list {} in {}: {reason}",
+                            kind.many,
+                            phrase(&unread)
+                        ),
                     ))
                 }))
                 // The table is the page's region, not a card on it: it runs
@@ -439,6 +622,10 @@ mod tests {
 
     use gpui_kit::base::test_support::texts;
     use gpui_kit::base::Root;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
     use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
     use gpui_kit::{
         px, size, App, AppContext, Entity, Modifiers, MouseButton, Role, TestAppContext, Window,
@@ -446,7 +633,9 @@ mod tests {
     };
     use serde_json::{json, Value};
 
-    use super::ResourceList;
+    use super::{phrase, refused, ResourceList};
+    use crate::backend::Listed;
+    use crate::components::Chosen;
     use crate::fixtures::{backend_listing_kinds, pod};
     use crate::kinds;
 
@@ -455,23 +644,125 @@ mod tests {
     /// The list of the kind `screen` opens, alone in a window, for
     /// `kind-demo`, with nothing read yet.
     fn open(cx: &mut TestAppContext, screen: &str) -> Opened {
+        open_on(cx, screen, &[], "")
+    }
+
+    /// The same, for a reader who chose `chosen` on this cluster before, and
+    /// a cluster whose kubeconfig entry declares the namespace `declared`.
+    fn open_on(cx: &mut TestAppContext, screen: &str, chosen: &[&str], declared: &str) -> Opened {
         cx.update(gpui_kit::init);
         let kind = kinds::of(screen).unwrap();
+        let chosen = strings(chosen);
         let mut list = None;
         let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
-            let view = cx.new(|cx| ResourceList::new(kind, "kind-demo", "kind-demo", window, cx));
+            let view = cx.new(|cx| {
+                ResourceList::new(kind, "kind-demo", "kind-demo", &chosen, window, cx)
+                    .declaring(declared)
+            });
             list = Some(view.clone());
             Root::new(view, window, cx)
         });
         (window, list.unwrap())
     }
 
+    fn strings(of: &[&str]) -> Vec<String> {
+        of.iter().map(|one| one.to_string()).collect()
+    }
+
     /// The list after a read came back with `result`.
     fn showing(cx: &mut TestAppContext, screen: &str, result: Result<Vec<Value>, &str>) -> Opened {
         let opened = open(cx, screen);
+        show(cx, &opened, result.map(Listed::from));
+        opened
+    }
+
+    /// A read of `opened` came back with `result`.
+    fn show(cx: &mut TestAppContext, opened: &Opened, result: Result<Listed, &str>) {
         let result = result.map_err(String::from);
         cx.update(|cx| opened.1.update(cx, |list, cx| list.loaded(result, cx)));
-        opened
+    }
+
+    /// What the list says the reader chose, each time it says so.
+    fn said(cx: &mut TestAppContext, opened: &Opened) -> Rc<RefCell<Vec<Vec<String>>>> {
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let heard = said.clone();
+        cx.update(|cx| {
+            cx.subscribe(&opened.1, move |_, chosen: &Chosen, _| {
+                heard.borrow_mut().push(chosen.0.clone())
+            })
+            .detach()
+        });
+        said
+    }
+
+    /// Stand in for a cluster that has `namespaces`, each holding one
+    /// deployment named after it. Gives the namespaces deployments were asked
+    /// for in, in order.
+    fn cluster_of(
+        cx: &mut TestAppContext,
+        namespaces: &'static [&'static str],
+    ) -> Arc<Mutex<Vec<String>>> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(move |kind, input| {
+                if kind.screen == "namespaces" {
+                    let all: Vec<_> = namespaces
+                        .iter()
+                        .map(|one| json!({ "name": one }))
+                        .collect();
+                    return Ok(json!({ kind.answer: all }));
+                }
+                let namespace = input["namespace"].as_str().unwrap();
+                record.lock().unwrap().push(namespace.to_string());
+                let rows: Vec<_> = namespaces
+                    .iter()
+                    .filter(|one| namespace.is_empty() || **one == namespace)
+                    .map(|one| deployment(one, &format!("{one}-api"), "2/2"))
+                    .collect();
+                Ok(json!({ kind.answer: rows }))
+            }))
+        });
+        // The answers come from the backend's own threads.
+        cx.executor().allow_parking();
+        asked
+    }
+
+    fn load(cx: &mut TestAppContext, opened: &Opened) {
+        see(cx, opened, |window, cx| {
+            opened.1.update(cx, |list, cx| list.load(window, cx))
+        });
+    }
+
+    fn press(window: &mut Window, at: gpui_kit::Bounds<gpui_kit::Pixels>, cx: &mut App) {
+        window.pointer_down(at.center(), MouseButton::Left, cx);
+        window.pointer_up(at.center(), MouseButton::Left, cx);
+    }
+
+    /// Open the namespace picker, or close it.
+    fn picker(cx: &mut TestAppContext, opened: &Opened) {
+        see(cx, opened, |window, cx| {
+            let picker = window.find_all_by_role(Role::ComboBox).remove(0);
+            press(window, picker.bounds(), cx)
+        });
+    }
+
+    /// The namespaces the open picker offers.
+    fn offered(window: &mut Window) -> Vec<String> {
+        window
+            .find_all_by_role(Role::ListItem)
+            .iter()
+            .filter_map(|row| row.label().map(str::to_string))
+            .collect()
+    }
+
+    /// Tick, or untick, a namespace in the open picker.
+    fn tick(cx: &mut TestAppContext, opened: &Opened, namespace: &str) {
+        see(cx, opened, |window, cx| {
+            let rows = window.find_all_by_role(Role::ListItem);
+            let row = rows.iter().find(|row| row.label() == Some(namespace));
+            press(window, row.expect("offered").bounds(), cx)
+        });
     }
 
     fn see<R>(
@@ -594,8 +885,8 @@ mod tests {
                 Some("2 deployments")
             );
             assert_eq!(
-                label(window, "list-scope").as_deref(),
-                Some("All namespaces")
+                label(window, "namespaces").as_deref(),
+                Some("Namespaces: all")
             );
             assert!(window.try_find("page-state").is_none());
             assert_eq!(label(window, "refresh").as_deref(), Some("Refresh"));
@@ -717,7 +1008,11 @@ mod tests {
         // New rows, with one before it.
         let mut more = three();
         more.push(deployment("payments", "zebra", "1/1"));
-        cx.update(|cx| opened.1.update(cx, |list, cx| list.loaded(Ok(more), cx)));
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |list, cx| list.loaded(Ok(more.into()), cx))
+        });
         see(cx, &opened, |window, _| {
             assert_eq!(names(window), ["zebra", "web", "cart", "api"]);
             assert_eq!(picked(window), ["api"]);
@@ -735,7 +1030,8 @@ mod tests {
         let listed = showing(cx, "nodes", Ok(vec![node("node-a", "Ready", false)]));
         see(cx, &listed, |window, _| {
             assert_eq!(label(window, "list-count").as_deref(), Some("1 node"));
-            assert!(window.try_find("list-scope").is_none());
+            assert!(window.try_find("namespaces").is_none());
+            assert!(window.find_all_by_role(Role::ComboBox).is_empty());
         });
         let empty = showing(cx, "nodes", Ok(vec![]));
         see(cx, &empty, |window, _| {
@@ -860,7 +1156,11 @@ mod tests {
         });
         let mut more = three();
         more.push(deployment("payments", "ledger", "1/1"));
-        cx.update(|cx| opened.1.update(cx, |list, cx| list.loaded(Ok(more), cx)));
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |list, cx| list.loaded(Ok(more.into()), cx))
+        });
         see(cx, &opened, |window, cx| {
             assert_eq!(names(window), ["web", "ledger", "cart", "api"]);
             // The heading knows where it was: the next press turns it over.
@@ -956,7 +1256,11 @@ mod tests {
         let mut more = three();
         more.push(deployment("checkout", "search", "1/1"));
         more.push(deployment("payments", "ledger", "1/1"));
-        cx.update(|cx| opened.1.update(cx, |list, cx| list.loaded(Ok(more), cx)));
+        cx.update(|cx| {
+            opened
+                .1
+                .update(cx, |list, cx| list.loaded(Ok(more.into()), cx))
+        });
         see(cx, &opened, |window, _| {
             assert_eq!(names(window), ["web", "search", "cart"]);
         });
@@ -979,7 +1283,7 @@ mod tests {
         cx.update(|cx| {
             reading
                 .1
-                .update(cx, |list, cx| list.loaded(Ok(three()), cx))
+                .update(cx, |list, cx| list.loaded(Ok(three().into()), cx))
         });
         see(cx, &reading, |window, _| assert_eq!(names(window), ["api"]));
 
@@ -1009,10 +1313,352 @@ mod tests {
         });
     }
 
+    #[test]
+    fn namespaces_are_named_in_a_sentence_as_the_current_app_names_them() {
+        let said = |of: &[&str]| phrase(&strings(of));
+        assert_eq!(said(&["payments"]), "payments");
+        assert_eq!(said(&["payments", "checkout"]), "payments and checkout");
+        assert_eq!(said(&["a", "b", "c"]), "a, b and c");
+        assert_eq!(
+            said(&["a", "b", "c", "d"]),
+            "4 namespaces: a, b, c and 1 more"
+        );
+        assert_eq!(
+            said(&["a", "b", "c", "d", "e", "f"]),
+            "6 namespaces: a, b, c and 3 more"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_told_by_the_word_or_by_the_status_code_on_its_own() {
+        assert!(refused(
+            "namespaces is forbidden: User \"dev\" cannot list resource \"namespaces\""
+        ));
+        assert!(refused("Forbidden"));
+        assert!(refused("the server answered 403"));
+        assert!(refused("ApiError: 403: no"));
+        // A number that only holds the code is not the code.
+        assert!(!refused("read 14031 bytes and timed out"));
+        assert!(!refused("list namespaces timed out"));
+    }
+
+    #[gpui_kit::test]
+    fn a_list_shows_every_namespace_and_offers_the_clusters_own_to_choose_from(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open(cx, "deployments");
+        let asked = cluster_of(cx, &["payments", "checkout", "batch"]);
+
+        load(cx, &opened);
+        until(cx, &opened, |window| rows(window).len() == 3);
+
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "namespaces").as_deref(),
+                Some("Namespaces: all")
+            );
+        });
+        picker(cx, &opened);
+        until(cx, &opened, |window| offered(window).len() == 3);
+        see(cx, &opened, |window, _| {
+            assert_eq!(offered(window), ["payments", "checkout", "batch"])
+        });
+        assert_eq!(*asked.lock().unwrap(), [""]);
+    }
+
+    #[gpui_kit::test]
+    fn choosing_namespaces_reads_the_list_again_for_those_alone_and_says_what_is_chosen(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open(cx, "deployments");
+        let said = said(cx, &opened);
+        let asked = cluster_of(cx, &["payments", "checkout", "batch"]);
+        load(cx, &opened);
+        picker(cx, &opened);
+        until(cx, &opened, |window| offered(window).len() == 3);
+
+        tick(cx, &opened, "checkout");
+        until(cx, &opened, |window| names(window) == ["checkout-api"]);
+        tick(cx, &opened, "batch");
+        until(cx, &opened, |window| {
+            names(window) == ["checkout-api", "batch-api"]
+        });
+
+        assert_eq!(
+            *said.borrow(),
+            [strings(&["checkout"]), strings(&["checkout", "batch"])]
+        );
+        let mut asked = asked.lock().unwrap().clone();
+        // One read for each chosen namespace, in whichever order they ran.
+        asked[2..].sort();
+        assert_eq!(asked, ["", "checkout", "batch", "checkout"]);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "namespaces").as_deref(),
+                Some("Namespaces: checkout, batch")
+            );
+            assert_eq!(
+                label(window, "list-count").as_deref(),
+                Some("2 deployments")
+            );
+        });
+
+        // The clear button is the way back to all of them.
+        see(cx, &opened, |window, cx| window.click("clean", cx));
+        until(cx, &opened, |window| rows(window).len() == 3);
+        assert_eq!(said.borrow().last(), Some(&strings(&[])));
+    }
+
+    #[gpui_kit::test]
+    fn a_list_opens_on_the_namespaces_the_reader_chose_before(cx: &mut TestAppContext) {
+        let opened = open_on(cx, "deployments", &["checkout"], "");
+        let said = said(cx, &opened);
+        let asked = cluster_of(cx, &["payments", "checkout"]);
+
+        load(cx, &opened);
+        until(cx, &opened, |window| !rows(window).is_empty());
+
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["checkout-api"]);
+            assert_eq!(
+                label(window, "namespaces").as_deref(),
+                Some("Namespaces: checkout")
+            );
+        });
+        assert_eq!(*asked.lock().unwrap(), ["checkout"]);
+        // It was chosen before: nothing new to say.
+        assert_eq!(*said.borrow(), Vec::<Vec<String>>::new());
+    }
+
+    #[gpui_kit::test]
+    fn what_a_list_says_of_its_state_names_the_chosen_namespaces(cx: &mut TestAppContext) {
+        let opened = open_on(cx, "deployments", &["payments", "checkout"], "");
+        let state = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| label(window, "page-state")).unwrap()
+        };
+        assert_eq!(
+            state(cx),
+            "Reading the deployments in payments and checkout of kind-demo"
+        );
+
+        show(cx, &opened, Ok(vec![].into()));
+        assert_eq!(
+            state(cx),
+            "No deployments in payments and checkout of kind-demo."
+        );
+
+        show(cx, &opened, Err("the cluster did not answer"));
+        assert_eq!(
+            state(cx),
+            "The deployments in payments and checkout of kind-demo could not be listed."
+        );
+
+        show(cx, &opened, Ok(three().into()));
+        filter(cx, &opened, "zzz");
+        assert_eq!(
+            state(cx),
+            "No deployments in payments and checkout match \"zzz\"."
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_namespace_that_could_not_be_read_is_named_above_the_rows_of_the_others(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open_on(cx, "deployments", &["payments", "checkout", "batch"], "");
+        let refused = |namespace: &str| {
+            (
+                namespace.to_string(),
+                format!("deployments is forbidden in {namespace}"),
+            )
+        };
+
+        let partly = Listed {
+            rows: vec![deployment("payments", "api", "2/2")],
+            unread: vec![refused("checkout"), refused("batch")],
+        };
+        show(cx, &opened, Ok(partly));
+
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "list-unread").as_deref(),
+                Some("Could not list deployments in checkout and batch: deployments is forbidden in checkout")
+            );
+            assert_eq!(window.find("list-unread").role(), Some(Role::Alert));
+            assert_eq!(names(window), ["api"]);
+            assert_eq!(label(window, "list-count").as_deref(), Some("1 deployment"));
+        });
+
+        // It is about the rows it stands over: gone as soon as they are, when
+        // the list is read again.
+        cx.update(|cx| opened.1.update(cx, |list, cx| list.begin(cx)));
+        see(cx, &opened, |window, _| {
+            assert!(rows(window).is_empty());
+            assert!(window.try_find("list-unread").is_none());
+        });
+        show(cx, &opened, Ok(three().into()));
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("list-unread").is_none())
+        });
+    }
+
+    /// The reader ticks a second namespace while the first is still read, or
+    /// presses Refresh twice: whichever answer comes last, the list shows the
+    /// answer to what was asked last.
+    #[gpui_kit::test]
+    fn an_answer_that_comes_late_does_not_land_over_a_newer_one(cx: &mut TestAppContext) {
+        let opened = open(cx, "deployments");
+        let begin = |cx: &mut TestAppContext| {
+            cx.update(|cx| opened.1.update(cx, |list, cx| list.begin(cx)))
+        };
+        let arrive = |cx: &mut TestAppContext, read: usize, result: Result<Listed, String>| {
+            cx.update(|cx| {
+                opened
+                    .1
+                    .update(cx, |list, cx| list.arrived(read, result, cx))
+            })
+        };
+        let (older, newer) = (begin(cx), begin(cx));
+
+        arrive(
+            cx,
+            newer,
+            Ok(vec![deployment("checkout", "cart", "1/2")].into()),
+        );
+        arrive(cx, older, Ok(three().into()));
+        see(cx, &opened, |window, _| assert_eq!(names(window), ["cart"]));
+
+        // Nor does an old failure take the rows away.
+        let (older, newer) = (begin(cx), begin(cx));
+        arrive(
+            cx,
+            newer,
+            Ok(vec![deployment("checkout", "cart", "1/2")].into()),
+        );
+        arrive(cx, older, Err("the cluster did not answer".into()));
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["cart"]);
+            assert!(window.try_find("retry").is_none());
+        });
+
+        // While the newest is still on its way the list is being read,
+        // whatever came back for an older one.
+        let (older, _newest) = (begin(cx), begin(cx));
+        arrive(cx, older, Ok(three().into()));
+        see(cx, &opened, |window, _| {
+            assert!(rows(window).is_empty());
+            assert_eq!(
+                label(window, "page-state").as_deref(),
+                Some("Reading the deployments of kind-demo")
+            );
+        });
+    }
+
+    /// A stand-in for a cluster whose credential may read the namespace
+    /// `team-a` and nothing across namespaces, and fails to list namespaces
+    /// with `reason`.
+    fn team_a_only(cx: &mut TestAppContext, reason: &'static str) {
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(move |kind, input| {
+                match (kind.screen, input["namespace"].as_str()) {
+                    ("namespaces", _) => Err(reason.into()),
+                    (_, Some("team-a")) => {
+                        Ok(json!({ kind.answer: [deployment("team-a", "api", "2/2")] }))
+                    }
+                    _ => Err("deployments is forbidden at the cluster scope".into()),
+                }
+            }))
+        });
+        cx.executor().allow_parking();
+    }
+
+    const REFUSED: &str =
+        "namespaces is forbidden: User \"dev\" cannot list resource \"namespaces\"";
+
+    /// The current app's fallback: a credential kept to some namespaces
+    /// usually may not list namespaces either, and every list of all of them
+    /// would fail the same way.
+    #[gpui_kit::test]
+    fn a_credential_that_may_not_list_namespaces_gets_the_one_its_kubeconfig_declares(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open_on(cx, "deployments", &[], "team-a");
+        let said = said(cx, &opened);
+        team_a_only(cx, REFUSED);
+
+        load(cx, &opened);
+        until(cx, &opened, |window| !rows(window).is_empty());
+
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["api"]);
+            assert_eq!(
+                label(window, "namespaces").as_deref(),
+                Some("Namespaces: team-a")
+            );
+        });
+        // So the next list of this cluster starts there.
+        assert_eq!(*said.borrow(), [strings(&["team-a"])]);
+        picker(cx, &opened);
+        see(cx, &opened, |window, _| {
+            assert_eq!(offered(window), ["team-a"])
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_failure_to_list_namespaces_narrows_nothing_unless_it_is_a_refusal_with_one_declared(
+        cx: &mut TestAppContext,
+    ) {
+        for (reason, declared, chosen) in [
+            // Not a refusal: the cluster may answer a moment later.
+            ("list namespaces timed out", "team-a", &[][..]),
+            // Nothing to fall back to.
+            (REFUSED, "", &[][..]),
+        ] {
+            let opened = open_on(cx, "deployments", chosen, declared);
+            let said = said(cx, &opened);
+            team_a_only(cx, reason);
+
+            load(cx, &opened);
+            until(cx, &opened, |window| window.try_find("retry").is_some());
+
+            see(cx, &opened, |window, _| {
+                assert_eq!(
+                    label(window, "namespaces").as_deref(),
+                    Some("Namespaces: all"),
+                    "{reason}"
+                );
+                assert_eq!(
+                    label(window, "load-error").as_deref(),
+                    Some("deployments is forbidden at the cluster scope")
+                );
+            });
+            assert_eq!(*said.borrow(), Vec::<Vec<String>>::new(), "{reason}");
+        }
+    }
+
+    /// The reader's own choice is not overruled by the fallback.
+    #[gpui_kit::test]
+    fn a_refusal_to_list_namespaces_leaves_what_the_reader_chose(cx: &mut TestAppContext) {
+        let opened = open_on(cx, "deployments", &["team-b"], "team-a");
+        let said = said(cx, &opened);
+        team_a_only(cx, REFUSED);
+
+        load(cx, &opened);
+        until(cx, &opened, |window| window.try_find("retry").is_some());
+
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "namespaces").as_deref(),
+                Some("Namespaces: team-b")
+            );
+        });
+        assert_eq!(*said.borrow(), Vec::<Vec<String>>::new());
+    }
+
     #[gpui_kit::test]
     fn the_heading_stays_where_it_is_when_the_rows_arrive(cx: &mut TestAppContext) {
         let scope = |cx: &mut TestAppContext, opened: &Opened| {
-            see(cx, opened, |window, _| window.find("list-scope").bounds())
+            see(cx, opened, |window, _| window.find("namespaces").bounds())
         };
         let reading = open(cx, "deployments");
         let before = scope(cx, &reading);
@@ -1054,6 +1700,10 @@ mod tests {
         let opened = open(cx, "deployments");
         cx.update(|cx| {
             cx.set_global(backend_listing_kinds(move |kind, asked| {
+                // The cluster's namespaces are asked for beside the rows.
+                if kind.screen == "namespaces" {
+                    return Ok(json!({ kind.answer: [] }));
+                }
                 assert_eq!(kind.screen, "deployments");
                 assert_eq!(*asked, json!({ "context": "kind-demo", "namespace": "" }));
                 match counted.fetch_add(1, Ordering::SeqCst) {
@@ -1069,7 +1719,7 @@ mod tests {
         // The answers come from the backend's own threads.
         cx.executor().allow_parking();
 
-        cx.update(|cx| opened.1.update(cx, |list, cx| list.load(cx)));
+        load(cx, &opened);
         until(cx, &opened, |window| window.try_find("retry").is_some());
         see(cx, &opened, |window, cx| {
             window.click("retry", cx);
