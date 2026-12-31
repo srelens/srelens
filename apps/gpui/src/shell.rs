@@ -2309,6 +2309,88 @@ mod tests {
         }
     }
 
+    /// Helm releases in the frame, at the window the app opens with and at
+    /// the smallest it allows: every column in view at the first, and a
+    /// read the cluster refuses, which names Secrets and not releases
+    /// because that is where Helm keeps them, said whole inside the page.
+    #[gpui_kit::test]
+    fn helm_releases_keep_their_columns_in_view_and_a_refusal_inside_the_page(
+        cx: &mut TestAppContext,
+    ) {
+        const REFUSAL: &str = "secrets is forbidden: User \"system:serviceaccount:payments:release-viewer\" cannot list resource \"secrets\" in API group \"\" at the cluster scope";
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refusing = refuse.clone();
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(move |kind, _| {
+                match (
+                    kind.screen,
+                    refusing.load(std::sync::atomic::Ordering::SeqCst),
+                ) {
+                    ("helm", true) => Err(REFUSAL.to_string()),
+                    ("helm", false) => Ok(json!({ "releases": [{
+                        "name": "kube-prometheus-stack", "namespace": "observability",
+                        "revision": 14, "status": "pending-rollback",
+                        "chart": "kube-prometheus-stack", "chartVersion": "67.2.0",
+                        "appVersion": "v0.79.2", "updated": "2026-12-01T08:00:00.123456789+02:00",
+                    }] })),
+                    _ => Ok(one_of(kind)),
+                }
+            }))
+        });
+        cx.executor().allow_parking();
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Helm releases", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, _| {
+            let row = pod_rows(window).remove(0);
+            assert!(
+                row.starts_with("kube-prometheus-stack, observability, kube-prometheus-stack-67.2.0, 14, pending-rollback, "),
+                "{row}"
+            );
+            let page = window.find("page").bounds();
+            let headings = window.within("page").find_all_by_role(Role::ColumnHeader);
+            assert_eq!(
+                labels(headings.clone()),
+                ["Release", "Namespace", "Chart", "Rev", "Status", "Updated"]
+            );
+            let last = headings.last().unwrap().bounds();
+            assert!(last.right() <= page.right(), "{last:?} {page:?}");
+            assert_eq!(
+                window.within("page").find("list-count").label(),
+                Some("1 Helm release")
+            );
+        });
+
+        refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        see(cx, &opened, |window, cx| window.click("refresh", cx));
+        until(cx, &opened, |window| {
+            window.within("page").try_find("retry").is_some()
+        });
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                assert_eq!(
+                    inside.find("page-state").label(),
+                    Some("The Helm releases of beta could not be listed.")
+                );
+                let why = inside.find("load-error");
+                assert_eq!(why.label(), Some(REFUSAL));
+                for one in [why.bounds(), inside.find("retry").bounds()] {
+                    assert!(
+                        one.left() >= page.left()
+                            && one.right() <= page.right()
+                            && one.bottom() <= page.bottom(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+            });
+        }
+    }
+
     /// A credential kept to one namespace: the frame tells the list which
     /// namespace the cluster's kubeconfig entry declares, and carries what
     /// the list fell back to over to the next kind.

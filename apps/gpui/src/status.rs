@@ -155,10 +155,29 @@ pub fn cronjob_status(suspended: bool) -> (&'static str, Tone) {
     }
 }
 
+/// The tone of a Helm release's status. The word is Helm's own and is shown
+/// as it is.
+///
+/// The current app's table (`helmStatus.ts`). A word that is not in it,
+/// "unknown" and whatever a later Helm writes among them, is neutral: it
+/// may be a failure this table has no name for, and it may be fine.
+pub fn helm_status(word: &str) -> Tone {
+    match word {
+        "deployed" => Tone::Success,
+        "failed" => Tone::Danger,
+        "pending-install" | "pending-upgrade" | "pending-rollback" | "uninstalling" => {
+            Tone::Warning
+        }
+        _ => Tone::Neutral,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Tone::{Danger, Neutral, Success, Warning};
-    use super::{cronjob_status, job_status, node_status, phase_tone, pod_status, Tone};
+    use super::{
+        cronjob_status, helm_status, job_status, node_status, phase_tone, pod_status, Tone,
+    };
 
     #[test]
     fn a_job_has_failed_if_any_pod_did_and_is_else_active_or_complete() {
@@ -171,6 +190,26 @@ mod tests {
     fn a_cronjob_is_suspended_or_active() {
         assert_eq!(cronjob_status(true), ("Suspended", Neutral));
         assert_eq!(cronjob_status(false), ("Active", Success));
+    }
+
+    #[test]
+    fn a_helm_release_is_toned_by_helms_own_word_and_a_word_not_known_is_neither_good_nor_bad() {
+        let toned = [
+            ("deployed", Success),
+            ("failed", Danger),
+            ("pending-install", Warning),
+            ("pending-upgrade", Warning),
+            ("pending-rollback", Warning),
+            ("uninstalling", Warning),
+            ("superseded", Neutral),
+            ("uninstalled", Neutral),
+            ("unknown", Neutral),
+            ("a-word-of-a-later-helm", Neutral),
+            ("", Neutral),
+        ];
+        for (word, tone) in toned {
+            assert_eq!(helm_status(word), tone, "{word}");
+        }
     }
 
     /// A row from before the backend sent kubectl's word.

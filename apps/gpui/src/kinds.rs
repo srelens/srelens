@@ -25,12 +25,22 @@
 //! **A screen can stand for more than one kind** ([`on`]): Jobs and
 //! CronJobs share the one the navigation calls by both names, and a reader
 //! switches between them above the list.
+//!
+//! **A kind need not be a Kubernetes resource.** Helm releases are a row of
+//! this table like any other, read by their own capability. A release says
+//! when it was last updated and not how old it is, so that column works the
+//! age out from the stamp and orders by the instant.
 
 use std::cmp::Ordering;
 
 use serde_json::Value;
+use srelens_kube::k8s_openapi::jiff::Timestamp;
 
-use crate::status::{cronjob_status, job_status, node_status, phase_tone, pod_status, Tone};
+use srelens_kube::format_age;
+
+use crate::status::{
+    cronjob_status, helm_status, job_status, node_status, phase_tone, pod_status, Tone,
+};
 
 pub struct Kind {
     /// The screen of the navigation this kind is the page of.
@@ -262,6 +272,9 @@ enum Cell {
     Age,
     /// A storage quantity, said in the nearest unit and ordered by its size.
     Size,
+    /// The field is a stamp: how long ago that was, ordered by when. For a
+    /// row that says when and not how old.
+    Since,
     /// The row through a wording of the column's own. With a tone, the cell
     /// is a status: a dot in that tone before the word.
     Worded(fn(&Value) -> (String, Option<Tone>)),
@@ -285,6 +298,12 @@ impl Column {
                 seconds: age_seconds(text(row, "age")),
                 created: text(row, "created").to_string(),
             },
+            Cell::Since => Order::Age {
+                // To the second, so nothing is left for `created` to tell
+                // apart. One that says no time is before every one that does.
+                seconds: since(text(row, self.key), Timestamp::now()).unwrap_or(i64::MIN),
+                created: String::new(),
+            },
             // One that says no size is smaller than any that does.
             Cell::Size => Order::Number(bytes_of(text(row, self.key)).unwrap_or(-1.)),
             Cell::Worded(say) => {
@@ -304,6 +323,12 @@ impl Column {
         match self.cell {
             Cell::Worded(say) => say(row),
             Cell::Size => (storage_size(text(row, self.key)), None),
+            // ponytail: as old as the last time the cell was drawn, where
+            // every other age is as old as the read. Both go with the watch.
+            Cell::Since => {
+                let ago = since(text(row, self.key), Timestamp::now());
+                (ago.map_or(NOTHING.to_string(), format_age), None)
+            }
             Cell::Plain | Cell::Age => {
                 let said = match row.get(self.key) {
                     Some(Value::String(text)) if !text.is_empty() => text.clone(),
@@ -375,6 +400,13 @@ const AGE: Column = Column {
     ..plain("age", "Age", 80.)
 };
 
+/// How many seconds before `now` the stamp `stamp` is, or nothing for a
+/// text that is no stamp.
+fn since(stamp: &str, now: Timestamp) -> Option<i64> {
+    let then: Timestamp = stamp.parse().ok()?;
+    Some(now.duration_since(then).as_secs())
+}
+
 /// A text field of a row; empty when the row has none.
 fn text<'a>(row: &'a Value, key: &str) -> &'a str {
     row.get(key).and_then(Value::as_str).unwrap_or("")
@@ -404,6 +436,23 @@ fn count(row: &Value, key: &str) -> i64 {
 fn job(row: &Value) -> (String, Option<Tone>) {
     let (word, tone) = job_status(count(row, "failed"), count(row, "active"));
     (word.to_string(), Some(tone))
+}
+
+/// Helm's own word for a release, in the current app's tone for it.
+fn release(row: &Value) -> (String, Option<Tone>) {
+    let word = text(row, "status");
+    status(word, helm_status(word))
+}
+
+/// A release's chart with its version, as `helm list` and the current app
+/// say it.
+fn chart(row: &Value) -> (String, Option<Tone>) {
+    let said = match (text(row, "chart"), text(row, "chartVersion")) {
+        ("", _) => NOTHING.to_string(),
+        (name, "") => name.to_string(),
+        (name, version) => format!("{name}-{version}"),
+    };
+    (said, None)
 }
 
 fn cronjob(row: &Value) -> (String, Option<Tone>) {
@@ -964,17 +1013,47 @@ pub const KINDS: &[Kind] = &[
         ],
         facts: &[],
     },
+    // Read from the Secrets Helm keeps its releases in. The capability
+    // answers with this summary and nothing of a release's values or
+    // manifest, which carry credentials: neither belongs in a list or beside
+    // one.
+    Kind {
+        screen: "helm",
+        title: "Helm releases",
+        one: "Helm release",
+        many: "Helm releases",
+        capability: "k8s.listHelmReleases",
+        answer: "releases",
+        namespaced: true,
+        columns: &[
+            Column {
+                heading: "Release",
+                ..NAME
+            },
+            NAMESPACE,
+            worded("chart", "Chart", 240., chart),
+            plain("revision", "Rev", 70.),
+            // Wide enough for "pending-rollback".
+            worded("status", "Status", 160., release),
+            Column {
+                cell: Cell::Since,
+                ..plain("updated", "Updated", 100.)
+            },
+        ],
+        facts: &[plain("appVersion", "App version", 0.)],
+    },
 ];
 
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
     use srelens_kube::client_cache::ClientCache;
-    use srelens_kube::test_support::fake_api;
+    use srelens_kube::k8s_openapi::jiff::Timestamp;
+    use srelens_kube::test_support::{fake_api, Seen};
 
     use std::cmp::Ordering;
 
-    use super::{age_seconds, of, on, storage_size, Order, KINDS};
+    use super::{age_seconds, of, on, since, storage_size, Order, KINDS};
     use crate::backend::Backend;
     use crate::nav;
     use crate::status::Tone::{self, Danger, Success, Warning};
@@ -987,7 +1066,6 @@ mod tests {
         "incidents",
         "topology",
         "access",
-        "helm",
         "forwards",
         "logs",
         "terminals",
@@ -1024,7 +1102,8 @@ mod tests {
 
     /// One resource of any kind, as a stand-in API server lists it: the
     /// fields every kind has, and the ones some kinds cannot be read without.
-    fn listed(path: &str) -> Value {
+    fn listed(asked: &Seen) -> Value {
+        let path = asked.path.as_str();
         let mut item = json!({
             "metadata": {
                 "name": "one", "namespace": "payments",
@@ -1050,6 +1129,12 @@ mod tests {
         if path.ends_with("/cronjobs") {
             item["spec"] = json!({ "schedule": "*/5 * * * *", "jobTemplate": { "spec": run } });
         }
+        // Helm keeps a release in a Secret it labels as its own: the
+        // release as JSON, in base64 twice (the Secret's, and Helm's):
+        // {"name":"one","namespace":"payments","version":3,"info":{"status":"deployed","last_deployed":"2026-12-27T08:00:00Z"},"chart":{"metadata":{"name":"redis","version":"19.1.0","appVersion":"7.2.4"}}}
+        if path.ends_with("/secrets") && asked.query.contains("owner%3Dhelm") {
+            item["data"] = json!({ "release": "ZXlKdVlXMWxJam9pYjI1bElpd2libUZ0WlhOd1lXTmxJam9pY0dGNWJXVnVkSE1pTENKMlpYSnphVzl1SWpvekxDSnBibVp2SWpwN0luTjBZWFIxY3lJNkltUmxjR3h2ZVdWa0lpd2liR0Z6ZEY5a1pYQnNiM2xsWkNJNklqSXdNall0TVRJdE1qZFVNRGc2TURBNk1EQmFJbjBzSW1Ob1lYSjBJanA3SW0xbGRHRmtZWFJoSWpwN0ltNWhiV1VpT2lKeVpXUnBjeUlzSW5abGNuTnBiMjRpT2lJeE9TNHhMakFpTENKaGNIQldaWEp6YVc5dUlqb2lOeTR5TGpRaWZYMTk=" });
+        }
         json!({ "apiVersion": "v1", "kind": "List", "metadata": {}, "items": [item] })
     }
 
@@ -1066,7 +1151,7 @@ mod tests {
         );
         let backend = Backend::new(registry).unwrap();
         let requests = backend.wait(async {
-            let (client, requests) = fake_api(|asked| listed(&asked.path));
+            let (client, requests) = fake_api(listed);
             cache.preload("kind-demo", client).await;
             requests
         });
@@ -1462,6 +1547,106 @@ mod tests {
         alone["owner"] = json!("");
         assert_eq!(shown("jobs", alone)[4..6], ["—", "—"]);
         assert_eq!(of("jobs").unwrap().about(&job(0, 0)), "Job · checkout");
+    }
+
+    /// A stamp `seconds` before now, as Helm writes one.
+    fn ago(seconds: u64) -> String {
+        (Timestamp::now() - std::time::Duration::from_secs(seconds)).to_string()
+    }
+
+    /// A release as `k8s.listHelmReleases` describes one.
+    fn release(status: &str, updated: &str) -> Value {
+        json!({
+            "name": "redis", "namespace": "cache", "revision": 3, "status": status,
+            "chart": "redis", "chartVersion": "19.1.0", "appVersion": "7.2.4",
+            "updated": updated,
+        })
+    }
+
+    #[test]
+    fn how_long_ago_is_told_from_a_stamp_in_either_form_helm_writes() {
+        let now: Timestamp = "2026-12-31T12:00:00Z".parse().unwrap();
+        assert_eq!(since("2026-12-31T09:30:00Z", now), Some(9000));
+        assert_eq!(since("2026-12-31T09:29:59.500000001Z", now), Some(9000));
+        // The same instant, said where the clock is two hours ahead.
+        assert_eq!(
+            since("2026-12-31T11:30:00.000000000+02:00", now),
+            Some(9000)
+        );
+        // A clock that runs ahead of this one.
+        assert_eq!(since("2026-12-31T12:00:05Z", now), Some(-5));
+        assert_eq!(since("", now), None);
+        assert_eq!(since("yesterday", now), None);
+    }
+
+    #[test]
+    fn a_helm_release_is_a_row_of_its_chart_its_revision_helms_word_and_how_long_ago() {
+        // Mid-way between two and three hours, so the word does not turn
+        // while the test runs.
+        assert_eq!(
+            shown("helm", release("deployed", &ago(9000))),
+            ["redis", "cache", "redis-19.1.0", "3", "deployed", "2h"]
+        );
+        let kind = of("helm").unwrap();
+        assert_eq!(kind.columns[0].heading, "Release");
+        let said = |row: &Value| kind.says(row);
+        assert_eq!(
+            said(&release("deployed", "")).last().unwrap(),
+            &("App version", "7.2.4".to_string())
+        );
+
+        let status = |word: &str| cell("helm", "status", release(word, ""));
+        assert_eq!(status("deployed"), ("deployed".to_string(), Some(Success)));
+        assert_eq!(status("failed"), ("failed".to_string(), Some(Danger)));
+        assert_eq!(
+            status("pending-rollback"),
+            ("pending-rollback".to_string(), Some(Warning))
+        );
+        assert_eq!(
+            status("superseded"),
+            ("superseded".to_string(), Some(Tone::Neutral))
+        );
+        assert_eq!(status(""), ("—".to_string(), None));
+
+        // A chart is said with its version, alone without one, and not at
+        // all when the release names none.
+        let chart = |name: &str, version: &str| {
+            let row = json!({ "chart": name, "chartVersion": version });
+            cell("helm", "chart", row).0
+        };
+        assert_eq!(chart("redis", ""), "redis");
+        assert_eq!(chart("", ""), "—");
+
+        // A release that says no time, or one that is no time.
+        let updated = |stamp: &str| cell("helm", "updated", release("deployed", stamp)).0;
+        assert_eq!(updated(""), "—");
+        assert_eq!(updated("yesterday"), "—");
+        assert_eq!(updated(&ago(40)), "40s");
+        assert_eq!(updated(&ago(3 * 86_400 + 3600)), "3d");
+    }
+
+    #[test]
+    fn releases_are_ordered_by_when_they_were_updated_and_not_by_the_words_for_it() {
+        let named = |name: &str, updated: String| json!({ "name": name, "updated": updated });
+        let rows = vec![
+            // "2h" is before "51m" as text and after it as time.
+            named("two-hours", ago(9000)),
+            named("minutes", ago(51 * 60 + 30)),
+            named("unstamped", String::new()),
+            named("days", ago(3 * 86_400 + 3600)),
+            // Said the same as the one above, and updated after it.
+            named("days-and-later", ago(3 * 86_400 + 1800)),
+        ];
+        assert_eq!(
+            ordered("helm", "updated", rows),
+            [
+                "unstamped",
+                "minutes",
+                "two-hours",
+                "days-and-later",
+                "days"
+            ]
+        );
     }
 
     #[test]
