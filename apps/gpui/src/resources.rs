@@ -15,14 +15,21 @@
 //! - **States.** Reading; a read that failed, in the cluster's own words,
 //!   with a way to try again; nothing of the kind, which is an absence and
 //!   not a failure; rows.
-//! - **Keyboard path.** Refresh and Try again are kit buttons, so Tab
-//!   reaches them; the table is the kit's.
+//! - **Order and filter.** A heading orders the list: down, up, and back to
+//!   the cluster's order; a heading pressed with Shift adds to the order.
+//!   The filter keeps the rows that say what was typed in any column. Both
+//!   stay through a read. Which columns order the list, and by what, is the
+//!   kind's ([`crate::kinds::Column::order`]).
+//! - **Keyboard path.** Refresh and Try again are kit buttons and the filter
+//!   a kit input, so Tab reaches them; past the filter it reaches the table
+//!   and then each heading's control, which Enter presses.
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, SharedString, Window};
@@ -30,7 +37,7 @@ use serde_json::Value;
 
 use crate::backend::Backend;
 use crate::components::{ReadFailure, StateLine, StatusMark};
-use crate::kinds::Kind;
+use crate::kinds::{Kind, Order};
 use crate::status::Tone;
 
 /// How far a read of the list has got. The rows themselves are the table's.
@@ -41,21 +48,31 @@ enum Read {
     Done,
 }
 
-/// One resource, as its row shows it: per column, the text that is drawn
-/// and read out, and the tone of a status.
-struct Row(Vec<(SharedString, Option<Tone>)>);
+/// One resource, as its row shows it.
+struct Row {
+    /// Per column, the text that is drawn and read out, and the tone of a
+    /// status.
+    cells: Vec<(SharedString, Option<Tone>)>,
+    /// Per column, what the row is ordered by.
+    order: Vec<Order>,
+    /// Everything the row shows, in small letters: what a filter looks in.
+    said: String,
+}
 
 impl Row {
     fn of(kind: &Kind, resource: &Value) -> Self {
-        Self(
-            kind.columns
-                .iter()
-                .map(|column| {
-                    let (text, tone) = column.show(resource);
-                    (text.into(), tone)
-                })
-                .collect(),
-        )
+        let cell = |column: &crate::kinds::Column| {
+            let (text, tone) = column.show(resource);
+            (text.into(), tone)
+        };
+        let cells: Vec<(SharedString, Option<Tone>)> = kind.columns.iter().map(cell).collect();
+        let said: Vec<String> = cells.iter().map(|(text, _)| text.to_lowercase()).collect();
+        Self {
+            // A line apart, so no filter matches across two cells.
+            said: said.join("\n"),
+            cells,
+            order: kind.columns.iter().map(|c| c.order(resource)).collect(),
+        }
     }
 }
 
@@ -63,8 +80,51 @@ impl Row {
 pub struct Rows {
     kind: &'static Kind,
     cluster: SharedString,
-    rows: Vec<Row>,
+    /// Every row of the last read, in the cluster's order.
+    read: Vec<Row>,
+    /// The rows shown, as places in `read`, in the order they are shown.
+    shown: Vec<usize>,
+    /// The columns the reader ordered the list by, the one that counts most
+    /// first. It outlives a read: the next rows come in the same order.
+    order: Vec<(usize, ColumnSort)>,
+    /// What the reader typed to narrow the list, without the space around
+    /// it. It outlives a read as the order does.
+    filter: String,
     reading: bool,
+}
+
+impl Rows {
+    /// Work out the rows shown from the rows read: those that say the
+    /// filter in any column, whatever its case (the current app's filter, but
+    /// over what a row shows and not the fields behind it), in the reader's
+    /// order. Rows alike in every column they are ordered by stay as the
+    /// cluster sent them.
+    fn arrange(&mut self) {
+        let (read, order) = (&self.read, &self.order);
+        let filter = self.filter.to_lowercase();
+        let mut shown: Vec<usize> = (0..read.len())
+            .filter(|&row| read[row].said.contains(&filter))
+            .collect();
+        shown.sort_by(|&a, &b| {
+            let by = |&(column, sort): &(usize, ColumnSort)| {
+                let by = read[a].order[column].compare(&read[b].order[column]);
+                match sort {
+                    ColumnSort::Descending => by.reverse(),
+                    _ => by,
+                }
+            };
+            order
+                .iter()
+                .map(by)
+                .find(|by| by.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.shown = shown;
+    }
+
+    fn row(&self, row_ix: usize) -> &Row {
+        &self.read[self.shown[row_ix]]
+    }
 }
 
 impl TableDelegate for Rows {
@@ -73,12 +133,30 @@ impl TableDelegate for Rows {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows.len()
+        self.shown.len()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let column = &self.kind.columns[col_ix];
-        Column::new(column.key, column.heading).width(px(column.width))
+        let shown = Column::new(column.key, column.heading).width(px(column.width));
+        match column.sorts() {
+            true => shown.sortable(),
+            false => shown,
+        }
+    }
+
+    fn perform_multi_sort(
+        &mut self,
+        columns: &[(SharedString, ColumnSort)],
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        let place = |key: &SharedString| self.kind.columns.iter().position(|c| *key == c.key);
+        self.order = columns
+            .iter()
+            .filter_map(|(key, sort)| Some((place(key)?, *sort)))
+            .collect();
+        self.arrange();
     }
 
     fn fill_column(&self, col_ix: usize, _: &App) -> bool {
@@ -92,7 +170,7 @@ impl TableDelegate for Rows {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let (text, tone) = self.rows[row_ix].0[col_ix].clone();
+        let (text, tone) = self.row(row_ix).cells[col_ix].clone();
         match tone {
             Some(tone) => StatusMark::new(text, tone).into_any_element(),
             None => div().truncate().child(text).into_any_element(),
@@ -100,7 +178,7 @@ impl TableDelegate for Rows {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
-        Some(self.rows[row_ix].0[col_ix].0.clone())
+        Some(self.row(row_ix).cells[col_ix].0.clone())
     }
 
     fn loading(&self, _: &App) -> bool {
@@ -118,9 +196,11 @@ impl TableDelegate for Rows {
             return div().into_any_element();
         }
         let (many, cluster) = (self.kind.many, &self.cluster);
-        let empty = match self.kind.namespaced {
-            true => format!("No {many} in any namespace of {cluster}."),
-            false => format!("No {many} in {cluster}."),
+        let empty = match (self.read.is_empty(), self.kind.namespaced) {
+            // The cluster has some, and the filter keeps none of them.
+            (false, _) => format!("No {many} match \"{}\".", self.filter),
+            (true, true) => format!("No {many} in any namespace of {cluster}."),
+            (true, false) => format!("No {many} in {cluster}."),
         };
         div()
             .p_5()
@@ -137,6 +217,7 @@ pub struct ResourceList {
     asks: String,
     read: Read,
     table: Entity<TableState<Rows>>,
+    filter: Entity<InputState>,
 }
 
 impl ResourceList {
@@ -154,15 +235,36 @@ impl ResourceList {
         let rows = Rows {
             kind,
             cluster: cluster.clone(),
-            rows: Vec::new(),
+            read: Vec::new(),
+            shown: Vec::new(),
+            order: Vec::new(),
+            filter: String::new(),
             reading: true,
         };
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(format!("Filter {}", kind.many)));
+        cx.subscribe(&filter, |this, filter, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let typed = filter.read(cx).value().trim().to_string();
+                this.table.update(cx, |table, cx| {
+                    let shown = table.delegate_mut();
+                    shown.filter = typed;
+                    shown.arrange();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             kind,
             cluster,
             asks: asks.into(),
             read: Read::Reading,
-            table: cx.new(|cx| TableState::new(rows, window, cx)),
+            // With more than one column to order by, the kit also lets the
+            // keyboard reach a heading's control.
+            table: cx.new(|cx| TableState::new(rows, window, cx).multi_sort(true)),
+            filter,
         }
     }
 
@@ -196,8 +298,9 @@ impl ResourceList {
         self.read = read;
         self.table.update(cx, |table, cx| {
             let shown = table.delegate_mut();
-            shown.rows = rows;
+            shown.read = rows;
             shown.reading = reading;
+            shown.arrange();
             cx.notify();
         });
         cx.notify();
@@ -208,9 +311,12 @@ impl Render for ResourceList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (kind, cluster) = (self.kind, &self.cluster);
         let listed = matches!(self.read, Read::Done);
-        let count = match self.table.read(cx).delegate().rows.len() {
-            1 => format!("1 {}", kind.one),
-            n => format!("{n} {}", kind.many),
+        let rows = self.table.read(cx).delegate();
+        let (read, shown) = (rows.read.len(), rows.shown.len());
+        let noun = if read == 1 { kind.one } else { kind.many };
+        let count = match rows.filter.is_empty() || read == 0 {
+            true => format!("{read} {noun}"),
+            false => format!("{shown} of {read} {noun}"),
         };
         let head = h_flex()
             // As tall as the refresh button, so nothing moves when it arrives.
@@ -247,6 +353,18 @@ impl Render for ResourceList {
                 .flex_1()
                 .min_h_0()
                 .gap_3()
+                // There while the rows are read, so a reader can type ahead.
+                .child(
+                    div().flex_none().px_5().child(
+                        div().max_w(px(420.)).child(
+                            Input::new(&self.filter)
+                                .id("filter")
+                                .aria_label(format!("Filter {}", kind.many))
+                                .prefix(Icon::new(IconName::Search))
+                                .cleanable(true),
+                        ),
+                    ),
+                )
                 .children(matches!(read, Read::Reading).then(|| {
                     div().px_5().child(StateLine::new(
                         "page-state",
@@ -288,7 +406,9 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::base::Root;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
-    use gpui_kit::{px, size, App, AppContext, Entity, Role, TestAppContext, Window, WindowHandle};
+    use gpui_kit::{
+        px, size, App, AppContext, Entity, Modifiers, Role, TestAppContext, Window, WindowHandle,
+    };
     use serde_json::{json, Value};
 
     use super::ResourceList;
@@ -524,6 +644,233 @@ mod tests {
             assert!(window.try_find("list-count").is_none());
             // One way to read again, not two.
             assert!(window.try_find("refresh").is_none());
+        });
+    }
+
+    /// The first cell of each row: its name.
+    fn names(window: &mut Window) -> Vec<String> {
+        let name = |row: String| row.split(", ").next().unwrap_or_default().to_string();
+        rows(window).into_iter().map(name).collect()
+    }
+
+    /// Three deployments, in an order that is no order of any column.
+    fn three() -> Vec<Value> {
+        vec![
+            deployment("checkout", "cart", "1/2"),
+            deployment("payments", "api", "2/2"),
+            deployment("checkout", "web", "0/2"),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_orders_the_list_down_then_up_then_as_the_cluster_sent_it(cx: &mut TestAppContext) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        see(cx, &opened, |window, cx| {
+            assert_eq!(names(window), ["cart", "api", "web"]);
+            let by_name = window.find(("icon-sort", 0usize));
+            assert_eq!(by_name.role(), Some(Role::Button));
+            assert_eq!(by_name.label(), Some("Sort by Name"));
+
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["web", "cart", "api"]);
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["api", "cart", "web"]);
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["cart", "api", "web"]);
+            // The whole row moves, not its name.
+            window.click(("icon-sort", 2usize), cx);
+            assert_eq!(
+                rows(window),
+                [
+                    "api, payments, 2/2, 2, 2, 3d",
+                    "cart, checkout, 1/2, 2, 2, 3d",
+                    "web, checkout, 0/2, 2, 2, 3d",
+                ]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn another_heading_takes_the_order_over_and_one_held_with_shift_adds_to_it(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        see(cx, &opened, |window, cx| {
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["web", "cart", "api"]);
+            // By namespace alone: the two of checkout as the cluster sent them.
+            window.click(("icon-sort", 1usize), cx);
+            assert_eq!(names(window), ["api", "cart", "web"]);
+            // And by name within a namespace.
+            window.click_with_modifiers(("icon-sort", 0usize), Modifiers::shift(), cx);
+            assert_eq!(names(window), ["api", "web", "cart"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_column_the_current_app_does_not_order_by_offers_no_way_to(cx: &mut TestAppContext) {
+        let opened = showing(cx, "nodes", Ok(vec![node("node-a", "Ready", false)]));
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find(("icon-sort", 0usize)).is_some());
+            // Internal IP.
+            assert!(window.try_find(("icon-sort", 3usize)).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_order_stays_when_the_list_is_read_again(cx: &mut TestAppContext) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        see(cx, &opened, |window, cx| {
+            window.click(("icon-sort", 0usize), cx)
+        });
+        let mut more = three();
+        more.push(deployment("payments", "ledger", "1/1"));
+        cx.update(|cx| opened.1.update(cx, |list, cx| list.loaded(Ok(more), cx)));
+        see(cx, &opened, |window, cx| {
+            assert_eq!(names(window), ["web", "ledger", "cart", "api"]);
+            // The heading knows where it was: the next press turns it over.
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["api", "cart", "ledger", "web"]);
+        });
+    }
+
+    /// Type `text` into the filter, as a reader would: a press on it first.
+    /// What was typed reaches the rows once the press and the keys are over,
+    /// so the next look is a look of its own.
+    fn filter(cx: &mut TestAppContext, opened: &Opened, text: &str) {
+        see(cx, opened, |window, cx| {
+            window.click("filter", cx);
+            window.input(text, cx);
+        });
+    }
+
+    fn count(cx: &mut TestAppContext, opened: &Opened) -> Option<String> {
+        see(cx, opened, |window, _| label(window, "list-count"))
+    }
+
+    #[gpui_kit::test]
+    fn a_filter_keeps_the_rows_that_say_it_in_any_column_whatever_its_case(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "filter").as_deref(),
+                Some("Filter deployments")
+            );
+        });
+        // A namespace, in capitals.
+        filter(cx, &opened, "CHECK");
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["cart", "web"]);
+            assert!(window.try_find("page-state").is_none());
+        });
+        assert_eq!(count(cx, &opened).as_deref(), Some("2 of 3 deployments"));
+        // No filter reaches from one cell into the next.
+        see(cx, &opened, |window, cx| window.input("out, 1", cx));
+        see(cx, &opened, |window, cx| {
+            assert!(names(window).is_empty());
+            window.click("clean", cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["cart", "api", "web"])
+        });
+        assert_eq!(count(cx, &opened).as_deref(), Some("3 deployments"));
+        // What a column shows, not only a name, and without the space around it.
+        filter(cx, &opened, " 2/2 ");
+        see(cx, &opened, |window, _| assert_eq!(names(window), ["api"]));
+        assert_eq!(count(cx, &opened).as_deref(), Some("1 of 3 deployments"));
+    }
+
+    #[gpui_kit::test]
+    fn a_filter_that_keeps_nothing_says_so_and_is_not_an_empty_cluster(cx: &mut TestAppContext) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        filter(cx, &opened, "ledger");
+        see(cx, &opened, |window, _| {
+            assert!(rows(window).is_empty());
+            assert_eq!(
+                label(window, "page-state").as_deref(),
+                Some("No deployments match \"ledger\".")
+            );
+            // The way back is still there.
+            assert!(window.try_find("filter").is_some());
+            assert!(window.try_find("clean").is_some());
+        });
+        assert_eq!(count(cx, &opened).as_deref(), Some("0 of 3 deployments"));
+
+        // A cluster with none says that, whatever the filter.
+        let empty = showing(cx, "deployments", Ok(vec![]));
+        filter(cx, &empty, "ledger");
+        see(cx, &empty, |window, _| {
+            assert_eq!(
+                label(window, "page-state").as_deref(),
+                Some("No deployments in any namespace of kind-demo.")
+            );
+        });
+        assert_eq!(count(cx, &empty).as_deref(), Some("0 deployments"));
+    }
+
+    #[gpui_kit::test]
+    fn a_filter_goes_with_an_order_and_stays_when_the_list_is_read_again(cx: &mut TestAppContext) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        filter(cx, &opened, "checkout");
+        see(cx, &opened, |window, cx| {
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["web", "cart"]);
+        });
+        let mut more = three();
+        more.push(deployment("checkout", "search", "1/1"));
+        more.push(deployment("payments", "ledger", "1/1"));
+        cx.update(|cx| opened.1.update(cx, |list, cx| list.loaded(Ok(more), cx)));
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["web", "search", "cart"]);
+        });
+        assert_eq!(count(cx, &opened).as_deref(), Some("3 of 5 deployments"));
+    }
+
+    #[gpui_kit::test]
+    fn the_filter_is_there_to_type_in_while_the_list_is_read_but_not_over_a_failure(
+        cx: &mut TestAppContext,
+    ) {
+        let reading = open(cx, "deployments");
+        filter(cx, &reading, "api");
+        see(cx, &reading, |window, _| {
+            // Nothing is known to match or not while the rows are read.
+            assert_eq!(
+                label(window, "page-state").as_deref(),
+                Some("Reading the deployments of kind-demo")
+            );
+        });
+        cx.update(|cx| {
+            reading
+                .1
+                .update(cx, |list, cx| list.loaded(Ok(three()), cx))
+        });
+        see(cx, &reading, |window, _| assert_eq!(names(window), ["api"]));
+
+        let failed = showing(cx, "deployments", Err("list deployments timed out"));
+        see(cx, &failed, |window, _| {
+            assert!(window.try_find("filter").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_reaches_the_filter_and_a_headings_order(cx: &mut TestAppContext) {
+        let opened = showing(cx, "deployments", Ok(three()));
+        let press = |cx: &mut TestAppContext, key: &str| {
+            see(cx, &opened, |window, cx| window.press(key, cx));
+        };
+        see(cx, &opened, |window, cx| window.click("filter", cx));
+        // Past the filter, Tab stops at the table and then at its first heading.
+        press(cx, "tab");
+        press(cx, "tab");
+        press(cx, "enter");
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["web", "cart", "api"])
+        });
+        press(cx, "enter");
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), ["api", "cart", "web"])
         });
     }
 

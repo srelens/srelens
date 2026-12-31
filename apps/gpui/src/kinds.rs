@@ -10,8 +10,15 @@
 //! field of the row as the capability answers it; a test below asks the real
 //! capabilities and fails on a key they do not send.
 //!
+//! **So is the order of a column** ([`Column::order`]): the columns the
+//! current app lets a reader order by, compared as it compares them. One
+//! thing is put right on the way: a capacity is ordered by its size, where
+//! the current app orders the text of the quantity.
+//!
 //! Not here yet: Jobs and CronJobs, which the design draws with the other
 //! workloads on one screen.
+
+use std::cmp::Ordering;
 
 use serde_json::Value;
 
@@ -41,11 +48,123 @@ pub struct Column {
     pub heading: &'static str,
     pub width: f32,
     cell: Cell,
+    sorts: bool,
+}
+
+/// What a row is ordered by in one column.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Order {
+    Number(f64),
+    Text(String),
+    /// How old, as the row says it, and when it was made, which tells apart
+    /// two rows that say the same.
+    Age {
+        seconds: i64,
+        created: String,
+    },
+}
+
+impl Order {
+    /// Where this stands against `other` in ascending order: the current
+    /// app's comparison (`Table.tsx` in `packages/ui-kit`).
+    pub fn compare(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (
+                Self::Age { seconds, created },
+                Self::Age {
+                    seconds: other_seconds,
+                    created: made,
+                },
+            ) => seconds
+                .cmp(other_seconds)
+                // Made later is younger.
+                .then_with(|| made.cmp(created)),
+            // A column that is a number in one row and nothing in another.
+            (a, b) => natural(&a.said(), &b.said()),
+        }
+    }
+
+    fn said(&self) -> String {
+        match self {
+            Self::Number(number) => number.to_string(),
+            Self::Text(text) => text.clone(),
+            Self::Age { .. } => String::new(),
+        }
+    }
+}
+
+/// Text as a reader orders it: whatever its case, and a run of digits as the
+/// number it writes, so `api-2` comes before `api-10`.
+// ponytail: letters compare one by one, lowercased. The current app's
+// collator also folds accents; fold them here when a name with one turns up.
+fn natural(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        let by = match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let (x, y) = (digits(&mut a), digits(&mut b));
+                x.len().cmp(&y.len()).then_with(|| x.cmp(&y))
+            }
+            (Some(x), Some(y)) => {
+                a.next();
+                b.next();
+                x.to_lowercase().cmp(y.to_lowercase())
+            }
+        };
+        if by != Ordering::Equal {
+            return by;
+        }
+    }
+}
+
+/// The run of digits `from` stands at, without the zeros it leads with.
+fn digits(from: &mut std::iter::Peekable<std::str::Chars>) -> String {
+    let mut run = String::new();
+    while let Some(digit) = from.next_if(char::is_ascii_digit) {
+        if digit != '0' || !run.is_empty() {
+            run.push(digit);
+        }
+    }
+    run
+}
+
+/// A compact age (`45s`, `3m`, `2h`, `300d`, `1y`) in seconds, and -1 for
+/// anything else, which puts it below every real age (`ageSeconds` in
+/// `packages/core/src/lib/age.ts`).
+pub fn age_seconds(age: &str) -> i64 {
+    let age = age.trim();
+    let Some((unit, count)) = age
+        .char_indices()
+        .next_back()
+        .map(|(at, _)| (&age[at..], &age[..at]))
+    else {
+        return -1;
+    };
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "y" => 86_400 * 365,
+        _ => return -1,
+    };
+    match count.bytes().all(|digit| digit.is_ascii_digit()) {
+        true => count.parse::<i64>().map_or(-1, |count| count * unit),
+        false => -1,
+    }
 }
 
 enum Cell {
     /// The field as it is: a text or a number.
     Plain,
+    /// The field as it is, ordered by how old the row is.
+    Age,
+    /// A storage quantity, said in the nearest unit and ordered by its size.
+    Size,
     /// The row through a wording of the column's own. With a tone, the cell
     /// is a status: a dot in that tone before the word.
     Worded(fn(&Value) -> (String, Option<Tone>)),
@@ -55,11 +174,40 @@ enum Cell {
 const NOTHING: &str = "—";
 
 impl Column {
+    /// Whether a reader can order the list by this column.
+    pub fn sorts(&self) -> bool {
+        self.sorts
+    }
+
+    /// What `row` is ordered by in this column: a number as a number, a
+    /// wording by the word it shows, an age by how old, and nothing as the
+    /// empty text, before everything.
+    pub fn order(&self, row: &Value) -> Order {
+        match self.cell {
+            Cell::Age => Order::Age {
+                seconds: age_seconds(text(row, "age")),
+                created: text(row, "created").to_string(),
+            },
+            // One that says no size is smaller than any that does.
+            Cell::Size => Order::Number(bytes_of(text(row, self.key)).unwrap_or(-1.)),
+            Cell::Worded(say) => {
+                let word = say(row).0;
+                Order::Text(if word == NOTHING { String::new() } else { word })
+            }
+            Cell::Plain => match row.get(self.key) {
+                Some(Value::Number(number)) => Order::Number(number.as_f64().unwrap_or(0.)),
+                Some(Value::String(text)) => Order::Text(text.clone()),
+                _ => Order::Text(String::new()),
+            },
+        }
+    }
+
     /// What `row` shows in this column, and the tone of a status.
     pub fn show(&self, row: &Value) -> (String, Option<Tone>) {
         match self.cell {
             Cell::Worded(say) => say(row),
-            Cell::Plain => {
+            Cell::Size => (storage_size(text(row, self.key)), None),
+            Cell::Plain | Cell::Age => {
                 let said = match row.get(self.key) {
                     Some(Value::String(text)) if !text.is_empty() => text.clone(),
                     Some(Value::Number(number)) => number.to_string(),
@@ -77,6 +225,15 @@ const fn plain(key: &'static str, heading: &'static str, width: f32) -> Column {
         heading,
         width,
         cell: Cell::Plain,
+        sorts: true,
+    }
+}
+
+impl Column {
+    /// A column the current app does not let a reader order by.
+    const fn fixed(mut self) -> Self {
+        self.sorts = false;
+        self
     }
 }
 
@@ -91,6 +248,7 @@ const fn worded(
         heading,
         width,
         cell: Cell::Worded(say),
+        sorts: true,
     }
 }
 
@@ -99,7 +257,10 @@ const NAME: Column = plain("name", "Name", 260.);
 const NAMESPACE: Column = plain("namespace", "Namespace", 180.);
 // ponytail: the age is as old as the read. A live age comes with the watch,
 // from the row's creation time.
-const AGE: Column = plain("age", "Age", 80.);
+const AGE: Column = Column {
+    cell: Cell::Age,
+    ..plain("age", "Age", 80.)
+};
 
 /// A text field of a row; empty when the row has none.
 fn text<'a>(row: &'a Value, key: &str) -> &'a str {
@@ -158,10 +319,6 @@ fn hosts(row: &Value) -> (String, Option<Tone>) {
         "" => ("*".to_string(), None),
         hosts => (hosts.to_string(), None),
     }
-}
-
-fn capacity(row: &Value) -> (String, Option<Tone>) {
-    (storage_size(text(row, "capacity")), None)
 }
 
 /// A claim that is bound is as well as a claim gets.
@@ -256,7 +413,7 @@ pub const KINDS: &[Kind] = &[
             NAME,
             worded("status", "Status", 220., node),
             plain("roles", "Roles", 160.),
-            plain("internalIp", "Internal IP", 140.),
+            plain("internalIp", "Internal IP", 140.).fixed(),
             plain("version", "Version", 140.),
             AGE,
         ],
@@ -272,7 +429,7 @@ pub const KINDS: &[Kind] = &[
         columns: &[
             NAME,
             worded("phase", "Status", 140., phase),
-            worded("labels", "Labels", 320., labels),
+            worded("labels", "Labels", 320., labels).fixed(),
             AGE,
         ],
     },
@@ -456,7 +613,10 @@ pub const KINDS: &[Kind] = &[
             NAME,
             NAMESPACE,
             worded("status", "Status", 120., claim_status),
-            worded("capacity", "Capacity", 100., capacity),
+            Column {
+                cell: Cell::Size,
+                ..plain("capacity", "Capacity", 100.)
+            },
             plain("accessModes", "Access Modes", 120.),
             plain("storageClass", "Storage Class", 160.),
             plain("volume", "Volume", 260.),
@@ -473,7 +633,10 @@ pub const KINDS: &[Kind] = &[
         namespaced: false,
         columns: &[
             NAME,
-            worded("capacity", "Capacity", 100., capacity),
+            Column {
+                cell: Cell::Size,
+                ..plain("capacity", "Capacity", 100.)
+            },
             plain("accessModes", "Access Modes", 120.),
             plain("reclaimPolicy", "Reclaim", 100.),
             worded("status", "Status", 120., volume_status),
@@ -568,7 +731,9 @@ mod tests {
     use srelens_kube::client_cache::ClientCache;
     use srelens_kube::test_support::fake_api;
 
-    use super::{of, storage_size, KINDS};
+    use std::cmp::Ordering;
+
+    use super::{age_seconds, of, storage_size, Order, KINDS};
     use crate::backend::Backend;
     use crate::nav;
     use crate::status::Tone::{self, Danger, Success, Warning};
@@ -651,6 +816,7 @@ mod tests {
             requests
         });
 
+        let mut undated = Vec::new();
         for kind in KINDS {
             let rows = backend
                 .wait(backend.list(kind, "kind-demo"))
@@ -664,8 +830,16 @@ mod tests {
                     column.key,
                     rows[0]
                 );
+                // An age is ordered by when the row was made, where the row
+                // says so: as the cluster wrote it, which orders as text.
+                if column.key == "age" && rows[0]["created"] != "2026-12-27T08:00:00Z" {
+                    assert_eq!(rows[0].get("created"), None, "{}", kind.screen);
+                    undated.push(kind.screen);
+                }
             }
         }
+        // These are ordered by the age they show alone.
+        assert_eq!(undated, ["namespaces"]);
         // Every namespace of the cluster, or the cluster: never one namespace.
         let asked = requests.lock().unwrap();
         assert!(asked.len() >= KINDS.len());
@@ -685,6 +859,200 @@ mod tests {
         let kind = of(screen).unwrap_or_else(|| panic!("no kind for {screen}"));
         let column = kind.columns.iter().find(|c| c.key == key).unwrap();
         column.show(&row)
+    }
+
+    /// The names of `rows` in ascending order of one column. Rows alike in
+    /// it stay in the order given.
+    fn ordered(screen: &str, key: &str, mut rows: Vec<Value>) -> Vec<String> {
+        let kind = of(screen).unwrap_or_else(|| panic!("no kind for {screen}"));
+        let column = kind.columns.iter().find(|c| c.key == key).unwrap();
+        rows.sort_by(|a, b| column.order(a).compare(&column.order(b)));
+        rows.iter()
+            .map(|row| row["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_number_orders_as_a_number_and_a_name_as_a_reader_counts() {
+        let restarted = |name: &str, restarts: u64| json!({ "name": name, "restarts": restarts });
+        assert_eq!(
+            ordered(
+                "pods",
+                "restarts",
+                vec![
+                    restarted("ten", 10),
+                    restarted("two", 2),
+                    restarted("none", 0)
+                ]
+            ),
+            ["none", "two", "ten"]
+        );
+        // A run of digits is the number it writes, and a capital is no
+        // different from a small letter.
+        let named = |name: &str| json!({ "name": name });
+        assert_eq!(
+            ordered(
+                "pods",
+                "name",
+                vec![
+                    named("cart"),
+                    named("api-10"),
+                    named("Api-2"),
+                    named("api-1"),
+                    named("api")
+                ]
+            ),
+            ["api", "api-1", "Api-2", "api-10", "cart"]
+        );
+        let name = |name: &str| Order::Text(name.to_string());
+        assert_eq!(name("API").compare(&name("api")), Ordering::Equal);
+        assert_eq!(name("node-007").compare(&name("node-7")), Ordering::Equal);
+    }
+
+    #[test]
+    fn a_row_with_nothing_in_a_column_orders_before_every_other() {
+        assert_eq!(
+            ordered(
+                "pods",
+                "namespace",
+                vec![
+                    json!({ "name": "placed", "namespace": "payments" }),
+                    json!({ "name": "missing" }),
+                    json!({ "name": "empty", "namespace": "" }),
+                ]
+            ),
+            ["missing", "empty", "placed"]
+        );
+        // The dash a cell shows for nothing is not a word to order by.
+        assert_eq!(
+            ordered(
+                "storageclasses",
+                "default",
+                vec![
+                    json!({ "name": "fast", "default": true }),
+                    json!({ "name": "slow", "default": false }),
+                ]
+            ),
+            ["slow", "fast"]
+        );
+    }
+
+    #[test]
+    fn a_capacity_orders_by_its_size_and_not_by_how_it_is_written() {
+        let sized = |name: &str, capacity: &str| json!({ "name": name, "capacity": capacity });
+        for screen in ["persistentvolumes", "persistentvolumeclaims"] {
+            assert_eq!(
+                ordered(
+                    screen,
+                    "capacity",
+                    vec![
+                        sized("ten-gi", "10Gi"),
+                        sized("half-gi", "500Mi"),
+                        sized("unbound", ""),
+                        sized("two-ti", "2Ti"),
+                        sized("one-g", "1G"),
+                    ]
+                ),
+                ["unbound", "half-gi", "one-g", "ten-gi", "two-ti"],
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_orders_by_the_word_it_shows() {
+        let pod = |name: &str, phase: &str, word: &str, waiting: &str| json!({ "name": name, "phase": phase, "status": word, "waitingReason": waiting });
+        assert_eq!(
+            ordered(
+                "pods",
+                "status",
+                vec![
+                    pod("well", "Running", "Running", ""),
+                    pod(
+                        "crashing",
+                        "Running",
+                        "CrashLoopBackOff",
+                        "CrashLoopBackOff"
+                    ),
+                    // No word of its own: the one worked out for it.
+                    pod("starting", "Pending", "", "ContainerCreating"),
+                ]
+            ),
+            ["starting", "crashing", "well"]
+        );
+    }
+
+    #[test]
+    fn an_age_orders_by_how_old_and_two_alike_by_when_they_were_made() {
+        let aged = |name: &str, age: &str, created: &str| json!({ "name": name, "age": age, "created": created });
+        // Across units: a year is more than 300 days (#236 of the current app).
+        assert_eq!(
+            ordered(
+                "pods",
+                "age",
+                vec![
+                    aged("a-year", "1y", "2025-11-01T08:00:00Z"),
+                    aged("days", "300d", "2026-03-06T08:00:00Z"),
+                    aged("hours", "47h", "2026-12-29T09:00:00Z"),
+                    aged("two-days", "2d", "2026-12-29T08:00:00Z"),
+                    aged("minutes", "10m", "2026-12-31T07:50:00Z"),
+                ]
+            ),
+            ["minutes", "hours", "two-days", "days", "a-year"]
+        );
+        // Both say 3d: the one made earlier is the older.
+        assert_eq!(
+            ordered(
+                "pods",
+                "age",
+                vec![
+                    aged("earlier", "3d", "2026-12-28T08:00:00Z"),
+                    aged("later", "3d", "2026-12-28T09:30:00Z"),
+                ]
+            ),
+            ["later", "earlier"]
+        );
+        // A row that does not say when it was made is ordered by its age
+        // alone, and one with no age is younger than any that has one.
+        assert_eq!(
+            ordered(
+                "pods",
+                "age",
+                vec![
+                    json!({ "name": "old", "age": "2h" }),
+                    json!({ "name": "new", "age": "0s" }),
+                    json!({ "name": "unknown", "age": "-" }),
+                    json!({ "name": "none" }),
+                ]
+            ),
+            ["unknown", "none", "new", "old"]
+        );
+    }
+
+    #[test]
+    fn a_compact_age_is_read_in_seconds() {
+        // The cases of `age.test.ts` in the current app.
+        let read: Vec<_> = ["45s", "3m", "2h", "300d", "1y"]
+            .into_iter()
+            .map(age_seconds)
+            .collect();
+        assert_eq!(read, [45, 180, 7_200, 300 * 86_400, 365 * 86_400]);
+        for unknown in ["-", "", "5x", "y5", "3 m"] {
+            assert_eq!(age_seconds(unknown), -1, "{unknown}");
+        }
+        assert_eq!(age_seconds(" 3m "), 180);
+    }
+
+    #[test]
+    fn every_column_orders_the_list_but_the_two_the_current_app_leaves_out() {
+        let fixed: Vec<_> = KINDS
+            .iter()
+            .flat_map(|kind| {
+                let unsorted = kind.columns.iter().filter(|column| !column.sorts());
+                unsorted.map(move |column| (kind.screen, column.key))
+            })
+            .collect();
+        assert_eq!(fixed, [("nodes", "internalIp"), ("namespaces", "labels")]);
     }
 
     #[test]
