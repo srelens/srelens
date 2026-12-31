@@ -17,17 +17,18 @@
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::sidebar::{SidebarItem as _, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, list, px, rgb, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FontWeight,
-    Hsla, ListAlignment, ListState, Role, SharedString, StyleRefinement, Window,
+    div, list, px, rgb, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FontWeight, Hsla, ListAlignment, ListState, Role, SharedString, StyleRefinement, Window,
 };
 
 use crate::status::Tone;
@@ -484,6 +485,103 @@ impl RenderOnce for Facts {
     }
 }
 
+/// How wide the design draws a pane beside a page.
+const SIDE_PANE_WIDTH: f32 = 372.;
+
+/// A pane beside a page, about one thing picked in it: what the thing is at
+/// the top with a way to close the pane, and under that whatever the page
+/// puts there.
+///
+/// It is as wide as the design draws it whatever it holds, and as tall as
+/// what holds it. A name too long for one line goes on to the next, since
+/// this is where a reader comes to read it whole; what is under the heading
+/// scrolls. A screen reader hears the name and what kind of thing
+/// it is as the pane's own name.
+#[derive(IntoElement)]
+pub struct SidePane {
+    id: ElementId,
+    name: SharedString,
+    about: SharedString,
+    close: OnClick,
+    children: Vec<AnyElement>,
+}
+
+impl SidePane {
+    /// `name` is the thing's own, `about` what kind of thing it is and
+    /// where, such as "Pod · payments".
+    pub fn new(
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        about: impl Into<SharedString>,
+        close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            about: about.into(),
+            close: Box::new(close),
+            children: Vec::new(),
+        }
+    }
+}
+
+impl ParentElement for SidePane {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements)
+    }
+}
+
+impl RenderOnce for SidePane {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let heading = h_flex()
+            .flex_none()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    // Or a long name makes the heading as wide as itself
+                    // and pushes the button out of the pane.
+                    .min_w_0()
+                    .child(Label::new(self.name.clone()).font_semibold())
+                    .child(Label::new(self.about.clone()).text_sm().text_color(muted)),
+            )
+            .child(
+                Button::new("pane-close")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    // Icon-only: a screen reader has nothing else to say.
+                    .accessibility_label("Close")
+                    .on_click(self.close),
+            );
+        v_flex()
+            .id(self.id)
+            .test_support()
+            .role(Role::Complementary)
+            .aria_label(format!("{}, {}", self.name, self.about))
+            .flex_none()
+            .w(px(SIDE_PANE_WIDTH))
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+            .child(heading)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .gap_4()
+                    .children(self.children)
+                    .overflow_y_scrollbar(),
+            )
+    }
+}
+
 /// What a reader chose in a [`NamespacePicker`], in the order they chose
 /// it. No namespace is all of them.
 pub struct Chosen(pub Vec<String>);
@@ -601,7 +699,7 @@ mod tests {
 
     use super::{
         nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, NamespacePicker, NavList,
-        NavTitle, ReadFailure, StateLine, StatusMark,
+        NavTitle, ReadFailure, SidePane, StateLine, StatusMark,
     };
     use crate::status::Tone;
     use gpui_kit::assets::IconName;
@@ -895,6 +993,79 @@ mod tests {
                 "{:?} {bounds:?}",
                 text_bottom(window)
             );
+        });
+    }
+
+    /// A pane about `name` beside a page, in a holder 600 wide and 300 tall.
+    fn beside(name: &'static str, closed: Rc<Cell<usize>>) -> AnyElement {
+        let pane = SidePane::new("pane", name, "Pod · payments", move |_, _, _| {
+            closed.set(closed.get() + 1)
+        })
+        .child(Facts::new("facts").fact("Node", "worker-1"));
+        // A row that does not stretch what it holds.
+        gpui_kit::base::h_flex()
+            .w(px(600.))
+            .h(px(300.))
+            .child(div().id("page").test_support().flex_1())
+            .child(pane)
+            .into_any_element()
+    }
+
+    #[gpui_kit::test]
+    fn a_side_pane_names_the_thing_it_is_about_and_holds_what_a_page_puts_in_it(
+        cx: &mut TestAppContext,
+    ) {
+        let window = alone(cx, || beside("ledger-worker", Rc::default()));
+        see(cx, window, |window, _| {
+            let pane = window.find("pane");
+            assert_eq!(pane.role(), Some(Role::Complementary));
+            assert_eq!(pane.label(), Some("ledger-worker, Pod · payments"));
+            assert_eq!(
+                drawn(window),
+                ["ledger-worker", "Pod · payments", "Node", "worker-1"]
+            );
+            // What the page put in it is inside it, under the heading.
+            let (facts, heading) = (window.find("facts").bounds(), texts(window)[1].bounds());
+            assert!(facts.top() > heading.bottom());
+            assert!(facts.left() > pane.bounds().left() && facts.right() <= pane.bounds().right());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_side_pane_closes_by_a_button_that_says_so(cx: &mut TestAppContext) {
+        let closed = Rc::new(Cell::new(0));
+        let window = alone(cx, {
+            let closed = closed.clone();
+            move || beside("ledger-worker", closed.clone())
+        });
+        see(cx, window, |window, cx| {
+            let close = window.find("pane-close");
+            assert_eq!(close.role(), Some(Role::Button));
+            assert_eq!(close.label(), Some("Close"));
+            window.click("pane-close", cx);
+        });
+        assert_eq!(closed.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_side_pane_is_as_wide_as_the_design_draws_it_whatever_its_name_and_fills_the_height(
+        cx: &mut TestAppContext,
+    ) {
+        let long = "ledger-worker-with-a-name-far-too-long-for-any-pane-7f8847c54d-qvqmz";
+        let window = alone(cx, move || beside(long, Rc::default()));
+        see(cx, window, |window, _| {
+            let (pane, page) = (window.find("pane").bounds(), window.find("page").bounds());
+            assert_eq!(pane.size.width, px(372.));
+            assert_eq!(pane.size.height, px(300.));
+            // Beside the page, which has the rest of the width.
+            assert_eq!(pane.left(), page.right());
+            assert_eq!(page.size.width, px(600. - 372.));
+            // The name is whole, on more lines than one, and not under the
+            // button.
+            let (name, about) = (texts(window)[0].bounds(), texts(window)[1].bounds());
+            assert!(name.left() > pane.left());
+            assert!(name.right() <= window.find("pane-close").bounds().left());
+            assert!(name.size.height > about.size.height * 1.5);
         });
     }
 
