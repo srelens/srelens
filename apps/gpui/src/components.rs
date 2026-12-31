@@ -423,6 +423,7 @@ impl RenderOnce for ReadFailure {
 pub struct StatusMark {
     word: SharedString,
     tone: Tone,
+    wraps: bool,
 }
 
 impl StatusMark {
@@ -430,7 +431,15 @@ impl StatusMark {
         Self {
             word: word.into(),
             tone,
+            wraps: false,
         }
+    }
+
+    /// Let what it says go onto more lines where it is held narrower than
+    /// its words: for a sentence in a tile, not a word in a table's cell.
+    pub fn wraps(mut self) -> Self {
+        self.wraps = true;
+        self
     }
 
     /// The theme's colour for a tone.
@@ -447,18 +456,25 @@ impl StatusMark {
 
 impl RenderOnce for StatusMark {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let word = match self.wraps {
+            true => Label::new(self.word).flex_1().min_w_0(),
+            false => Label::new(self.word).whitespace_nowrap(),
+        };
         h_flex()
             .gap(px(7.))
+            // The dot stays beside the first line of what wraps.
+            .when(self.wraps, |mark| mark.items_start())
             .child(
                 div()
                     .id("status-dot")
                     .test_support()
                     .flex_none()
                     .size(px(7.))
+                    .when(self.wraps, |dot| dot.mt(px(6.5)))
                     .rounded_full()
                     .bg(Self::dot(self.tone, cx)),
             )
-            .child(Label::new(self.word).whitespace_nowrap())
+            .child(word)
     }
 }
 
@@ -569,7 +585,7 @@ impl RenderOnce for Stat {
             )
             .children(
                 self.stands
-                    .map(|(stands, tone)| StatusMark::new(stands, tone)),
+                    .map(|(stands, tone)| StatusMark::new(stands, tone).wraps()),
             )
     }
 }
@@ -579,12 +595,14 @@ impl RenderOnce for Stat {
 /// more, with a line after it.
 #[derive(IntoElement)]
 pub struct Stats {
+    id: SharedString,
     stats: Vec<Stat>,
 }
 
 impl Stats {
-    pub fn new(stats: impl IntoIterator<Item = Stat>) -> Self {
+    pub fn new(id: impl Into<SharedString>, stats: impl IntoIterator<Item = Stat>) -> Self {
         Self {
+            id: id.into(),
             stats: stats.into_iter().collect(),
         }
     }
@@ -594,8 +612,9 @@ impl RenderOnce for Stats {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let line = cx.theme().border;
         let tile = |stat: Stat| {
+            // As wide as what it says where there is room, and no narrower
+            // than a fifth where there is not.
             div()
-                .flex_none()
                 .min_w(relative(0.2))
                 .border_r_1()
                 .border_color(line)
@@ -605,7 +624,7 @@ impl RenderOnce for Stats {
         // its line runs the height of the tallest.
         div()
             .flex()
-            .id("stats")
+            .id(self.id)
             .test_support()
             .flex_none()
             .border_y_1()
@@ -1441,10 +1460,13 @@ mod tests {
         let window = alone(cx, || {
             div()
                 .w(px(300.))
-                .child(Stats::new([
-                    Stat::new("nodes", "Nodes", "3").stands("All ready", Tone::Success),
-                    Stat::new("pods", "Pods", "38"),
-                ]))
+                .child(Stats::new(
+                    "figures",
+                    [
+                        Stat::new("nodes", "Nodes", "3").stands("All ready", Tone::Success),
+                        Stat::new("pods", "Pods", "38"),
+                    ],
+                ))
                 .into_any_element()
         });
         see(cx, window, |window, _| {
@@ -1458,9 +1480,55 @@ mod tests {
             assert_eq!(pods.left() - nodes.right(), px(1.));
             // The row is as tall as its tallest figure, with a line over
             // and under it.
-            let row = window.find("stats").bounds();
+            let row = window.find("figures").bounds();
             assert_eq!(row.size.height, nodes.size.height + px(2.));
             assert_eq!(row.size.width, px(300.));
+        });
+    }
+
+    /// Figures that say more than the row is wide give way: none leaves the
+    /// row, and how one stands goes onto a second line inside its own tile.
+    #[gpui_kit::test]
+    fn figures_that_say_more_than_the_row_is_wide_wrap_inside_it(cx: &mut TestAppContext) {
+        const LONG: &str = "At least 2000 not ready, 2000 cordoned";
+        let window = alone(cx, || {
+            div()
+                .w(px(300.))
+                .child(Stats::new(
+                    "figures",
+                    [
+                        Stat::new("nodes", "Nodes", "2000+").stands(LONG, Tone::Danger),
+                        Stat::new("pods", "Pods", "123456")
+                            .stands("At least 200 not ready", Tone::Danger),
+                    ],
+                ))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let row = window.find("figures").bounds();
+            assert_eq!(row.size.width, px(300.));
+            let (nodes, pods) = (window.find("nodes").bounds(), window.find("pods").bounds());
+            assert!(nodes.right() <= pods.left(), "{nodes:?} {pods:?}");
+            assert!(pods.right() <= row.right(), "{pods:?} outside {row:?}");
+            let said = texts(window);
+            let long = said
+                .iter()
+                .find(|said| said.text() == LONG)
+                .unwrap()
+                .bounds();
+            assert!(
+                long.left() >= nodes.left() && long.right() <= nodes.right(),
+                "{long:?} outside {nodes:?}"
+            );
+            assert!(long.size.height >= px(40.), "{long:?}");
+            // The dot is beside the first of its lines, not between them.
+            let dot = window.within("nodes").find("status-dot").bounds();
+            assert_eq!(dot.top() - long.top(), px(6.5));
+            // The row is as tall as the taller tile, and both run its height.
+            assert_eq!(
+                row.size.height,
+                nodes.size.height.max(pods.size.height) + px(2.)
+            );
         });
     }
 

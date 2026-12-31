@@ -2380,6 +2380,90 @@ mod tests {
         });
     }
 
+    /// The figures in the frame with the most they can say: a node list cut
+    /// at its cap with nearly every node not ready and cordoned, and more
+    /// pods than could be described.
+    #[gpui_kit::test]
+    fn the_overviews_figures_stay_inside_the_page_with_the_most_they_can_say(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        answering(cx, |capability, input| match capability {
+            "k8s.listNodes" => {
+                let node = |at: usize| json!({ "name": format!("node-{at}"), "status": "NotReady", "unschedulable": true });
+                let nodes: Vec<Value> = (0..2000).map(node).collect();
+                Ok(json!({ "nodes": nodes, "truncated": true }))
+            }
+            "k8s.podOverview" => {
+                let pod = |at: usize| {
+                    json!({ "name": format!("pod-{at}"), "namespace": "checkout",
+                    "phase": "Running", "status": "CrashLoopBackOff", "waitingReason": "CrashLoopBackOff", "ready": "0/1" })
+                };
+                let unsettled: Vec<Value> = (0..200).map(pod).collect();
+                Ok(json!({ "total": 123_456, "byNode": [], "truncated": true,
+                    "readyRestarts": [], "unsettled": unsettled }))
+            }
+            _ => a_cluster(capability, input),
+        });
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Overview", cx)
+        });
+        until(cx, &opened, overview_read);
+
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                assert_eq!(
+                    called(window, "stat-nodes").as_deref(),
+                    Some("Nodes: 2000+, At least 2000 not ready, 2000 cordoned")
+                );
+                assert_eq!(
+                    called(window, "stat-pods").as_deref(),
+                    Some("Pods: 123456, At least 200 not ready")
+                );
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                let (nodes, pods) = (
+                    inside.find("stat-nodes").bounds(),
+                    inside.find("stat-pods").bounds(),
+                );
+                for tile in [nodes, pods] {
+                    assert!(
+                        tile.left() >= page.left() && tile.right() <= page.right(),
+                        "{wide}: {tile:?} outside {page:?}"
+                    );
+                }
+                assert!(nodes.right() <= pods.left(), "{wide}: {nodes:?} {pods:?}");
+                // What a figure says is on one line inside its own tile.
+                let figures = gpui_kit::ElementId::from("figures");
+                let said = texts(window);
+                let said: Vec<_> = said
+                    .iter()
+                    .filter(|text| text.path().contains(&figures))
+                    .collect();
+                let held = |tile: Bounds<Pixels>, text: &str| {
+                    let one = said.iter().find(|said| said.text() == text);
+                    let one = one
+                        .unwrap_or_else(|| panic!("{wide}: no {text:?}"))
+                        .bounds();
+                    assert!(
+                        one.left() >= tile.left() && one.right() <= tile.right(),
+                        "{wide}: {text:?} at {one:?} outside {tile:?}"
+                    );
+                    // Where there is room, on one line.
+                    assert!(
+                        wide < 1440. || one.size.height <= px(28.),
+                        "{wide}: {text:?} wraps: {one:?}"
+                    );
+                };
+                held(nodes, "At least 2000 not ready, 2000 cordoned");
+                held(nodes, "2000+");
+                held(pods, "At least 200 not ready");
+                held(pods, "123456");
+            });
+        }
+    }
+
     /// The overview in the frame, at the window the app opens with and at
     /// the smallest it allows, with the longest of what it can say above its
     /// parts: a long cluster name beside the heading, and every part

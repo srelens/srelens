@@ -230,7 +230,9 @@ fn counts(answer: &Value) -> Result<Vec<Result<i64, String>>, String> {
 /// another is that reason: an unreachable cluster is said once, in the words
 /// met first.
 fn unread(failed: &[(String, String)]) -> Vec<(String, String)> {
-    let same = |a: &str, b: &str| a.ends_with(b) || b.ends_with(a);
+    // No reason ends every reason, and is none of them.
+    let same =
+        |a: &str, b: &str| a.is_empty() == b.is_empty() && (a.ends_with(b) || b.ends_with(a));
     // Each part goes with the first reason met that is its own.
     let mut groups: Vec<(&String, Vec<&str>)> = Vec::new();
     for (what, why) in failed {
@@ -554,10 +556,13 @@ impl Render for Overview {
             .into_iter()
             .enumerate()
             .map(|(at, (said, reason))| Unread::new(format!("unread-{at}"), said, reason));
-        let tiles = Stats::new([
-            Self::figure("stat-nodes", "Nodes", &self.nodes),
-            Self::figure("stat-pods", "Pods", &self.pods),
-        ]);
+        let tiles = Stats::new(
+            "figures",
+            [
+                Self::figure("stat-nodes", "Nodes", &self.nodes),
+                Self::figure("stat-pods", "Pods", &self.pods),
+            ],
+        );
 
         v_flex().size_full().child(head).child(
             // The room under the head is inside what scrolls: a margin
@@ -1073,9 +1078,14 @@ mod tests {
                     "versions": [{ "groupVersion": "metrics.k8s.io/v1beta1", "version": "v1beta1" }],
                     "preferredVersion": { "groupVersion": "metrics.k8s.io/v1beta1", "version": "v1beta1" },
                 }] }),
+                // Two ready nodes, one of them cordoned.
                 "/api/v1/nodes" => listed(json!([{
                     "metadata": { "name": "worker", "creationTimestamp": "2026-12-27T08:00:00Z" },
                     "spec": { "providerID": "kind://docker/demo/worker" },
+                    "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+                }, {
+                    "metadata": { "name": "worker2", "creationTimestamp": "2026-12-27T08:00:00Z" },
+                    "spec": { "providerID": "kind://docker/demo/worker2", "unschedulable": true },
                     "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
                 }])),
                 "/api/v1/pods" if asked.accept.contains("as=Table") => json!({
@@ -1087,8 +1097,19 @@ mod tests {
                     "rows": [
                         { "cells": ["ledger-api", "1/1", "Running", "0", "9d", "10.0.0.4", "worker"] },
                         { "cells": ["checkout-api", "0/1", "Pending", "0", "9d", "<none>", "<none>"] },
+                        { "cells": ["cart-api", "0/1", "Running", "0", "9d", "10.0.0.5", "worker"] },
                     ],
                 }),
+                // The pod that runs and fails its readiness check: nothing
+                // waits, so only its Ready column says so. It is read by name.
+                "/api/v1/pods" if asked.query.contains("cart-api") => listed(json!([{
+                    "metadata": { "name": "cart-api", "namespace": "checkout" },
+                    "spec": { "containers": [{ "name": "api" }] },
+                    "status": { "phase": "Running", "containerStatuses": [{
+                        "name": "api", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                        "state": { "running": { "startedAt": "2026-12-27T08:00:00Z" } },
+                    }] },
+                }])),
                 "/api/v1/pods" if asked.query.contains("fieldSelector") => listed(json!([pending])),
                 // A count: one object, and how many more there are.
                 _ => json!({
@@ -1136,13 +1157,19 @@ mod tests {
         assert_eq!(
             nodes(&listed),
             (
-                "1".to_string(),
-                Some(("All ready".to_string(), Tone::Success))
+                "2".to_string(),
+                Some(("All ready, 1 cordoned".to_string(), Tone::Warning))
             )
         );
+        let overview = ask("k8s.podOverview", cluster);
+        let running = overview["unsettled"].as_array().unwrap().iter();
+        let running: Vec<_> = running.filter(|pod| pod["phase"] == "Running").collect();
+        assert_eq!(running.len(), 1, "{overview}");
+        assert_eq!(running[0]["ready"], "0/1");
+        assert_eq!(running[0]["waitingReason"], "");
         assert_eq!(
-            pods(&ask("k8s.podOverview", cluster)),
-            Ok((2, Some(("1 not ready".to_string(), Tone::Warning))))
+            pods(&overview),
+            Ok((3, Some(("2 not ready".to_string(), Tone::Warning))))
         );
         assert_eq!(
             counts(&ask("k8s.countResources", count_input("kind-demo"))),
@@ -1355,6 +1382,18 @@ mod tests {
                 "The nodes, the counts and the pods could not be read.",
                 down
             )]
+        );
+        // A part that gave no reason is not every other reason's.
+        assert_eq!(
+            unread(&[
+                failed("the nodes", ""),
+                failed("the pods", "connection refused"),
+                failed("the counts", ""),
+            ]),
+            [
+                failed("The nodes and the counts could not be read.", ""),
+                failed("The pods could not be read.", "connection refused"),
+            ]
         );
         // A part is named once, though its reason is inside two others.
         assert_eq!(
