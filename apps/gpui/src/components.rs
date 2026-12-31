@@ -17,15 +17,17 @@
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::sidebar::{SidebarItem as _, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, list, px, rgb, App, ClickEvent, ElementId, FontWeight, Hsla, ListAlignment, ListState,
-    Role, SharedString, StyleRefinement, Window,
+    div, list, px, rgb, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FontWeight,
+    Hsla, ListAlignment, ListState, Role, SharedString, StyleRefinement, Window,
 };
 
 use crate::status::Tone;
@@ -482,25 +484,124 @@ impl RenderOnce for Facts {
     }
 }
 
+/// What a reader chose in a [`NamespacePicker`], in the order they chose
+/// it. No namespace is all of them.
+pub struct Chosen(pub Vec<String>);
+
+/// The namespaces a screen shows: any number of a cluster's namespaces, or
+/// all of them.
+///
+/// It is the kit's searchable multi-select, set up one way for every screen
+/// that is scoped to namespaces, and given the name the kit's has none of: a
+/// screen reader hears "Namespaces" and what is chosen.
+///
+/// The choice is the reader's, not the cluster's. A namespace chosen
+/// elsewhere is shown before the cluster has said which it has, and stays
+/// chosen, and offered, when the cluster does not list it.
+pub struct NamespacePicker {
+    list: Entity<ComboboxState<SearchableVec<SharedString>>>,
+    /// The namespaces the cluster has: what the search says it is over.
+    has: Vec<String>,
+}
+
+impl EventEmitter<Chosen> for NamespacePicker {}
+
+impl NamespacePicker {
+    /// A picker with `chosen` chosen. What else the cluster has is
+    /// [`NamespacePicker::offer`], when it is known.
+    pub fn new(chosen: &[String], window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let list = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(Vec::new()), Vec::new(), window, cx)
+                .multiple(true)
+                .searchable(true)
+        });
+        cx.subscribe(&list, |_, _, event, cx| {
+            // Every tick, and the clear button: the screen follows at once.
+            if let ComboboxEvent::Change(chosen) = event {
+                cx.emit(Chosen(chosen.iter().map(ToString::to_string).collect()));
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut picker = Self {
+            list,
+            has: Vec::new(),
+        };
+        picker.choose(chosen, window, cx);
+        picker
+    }
+
+    /// The namespaces the cluster has, in the order to offer them.
+    pub fn offer(&mut self, namespaces: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.has = namespaces.to_vec();
+        self.fill(&self.chosen(cx), window, cx);
+    }
+
+    /// Make `chosen` what is chosen, as the screen's doing and not the
+    /// reader's: nothing is said of it.
+    pub fn choose(&mut self, chosen: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.fill(chosen, window, cx);
+    }
+
+    pub fn chosen(&self, cx: &App) -> Vec<String> {
+        let chosen = self.list.read(cx).selected_values();
+        chosen.iter().map(ToString::to_string).collect()
+    }
+
+    /// Offer what the cluster has, then whatever is chosen that is not among
+    /// it: the kit lets go of a chosen value its rows no longer have.
+    fn fill(&mut self, chosen: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let unlisted = chosen.iter().filter(|one| !self.has.contains(one));
+        let rows: Vec<SharedString> = self.has.iter().chain(unlisted).map(Into::into).collect();
+        let chosen: Vec<SharedString> = chosen.iter().map(Into::into).collect();
+        self.list.update(cx, |list, cx| {
+            list.set_items(SearchableVec::new(rows), window, cx);
+            list.set_selected_values(&chosen, window, cx);
+        });
+        cx.notify();
+    }
+}
+
+impl Render for NamespacePicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.chosen(cx);
+        let says = match chosen.is_empty() {
+            true => "all".to_string(),
+            false => chosen.join(", "),
+        };
+        div()
+            .id("namespaces")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(format!("Namespaces: {says}"))
+            .child(
+                Combobox::new(&self.list)
+                    .placeholder("All namespaces")
+                    .search_placeholder(format!("Filter {} namespaces", self.has.len()))
+                    .cleanable(true),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::base::Root;
     use gpui_kit::prelude::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use gpui_kit::component::ActiveTheme as _;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
     use gpui_kit::TestSupportExt as _;
     use gpui_kit::{
-        div, point, px, size, AnyElement, App, AppContext, Context, Role, ScrollDelta,
-        TestAppContext, Window, WindowHandle,
+        div, point, px, size, AnyElement, App, AppContext, Context, Entity, MouseButton, Role,
+        ScrollDelta, TestAppContext, Window, WindowHandle,
     };
 
     use super::{
-        nav_heading, nav_row, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
-        StateLine, StatusMark,
+        nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, NamespacePicker, NavList,
+        NavTitle, ReadFailure, StateLine, StatusMark,
     };
     use crate::status::Tone;
     use gpui_kit::assets::IconName;
@@ -824,5 +925,220 @@ mod tests {
             assert_eq!(long_name.bounds().top(), long_value.bounds().top());
             assert!(window.find("facts").bounds().size.width <= px(300.));
         });
+    }
+
+    type Said = Rc<RefCell<Vec<Vec<String>>>>;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|one| one.to_string()).collect()
+    }
+
+    /// A namespace picker alone in a window with `chosen` chosen, and what
+    /// it says a reader chose, in order.
+    fn picker(
+        cx: &mut TestAppContext,
+        chosen: &[&str],
+    ) -> (WindowHandle<Root>, Entity<NamespacePicker>, Said) {
+        cx.update(gpui_kit::init);
+        let mut made = None;
+        let window = cx.open_window(size(px(600.), px(400.)), |window, cx| {
+            let picker = cx.new(|cx| NamespacePicker::new(&names(chosen), window, cx));
+            made = Some(picker.clone());
+            Root::new(picker, window, cx)
+        });
+        let picker = made.unwrap();
+        let said = Said::default();
+        cx.update(|cx| {
+            let said = said.clone();
+            cx.subscribe(&picker, move |_, chosen: &Chosen, _| {
+                said.borrow_mut().push(chosen.0.clone())
+            })
+            .detach()
+        });
+        (window, picker, said)
+    }
+
+    fn offer(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        picker: &Entity<NamespacePicker>,
+        namespaces: &[&str],
+    ) {
+        see(cx, window, |window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.offer(&names(namespaces), window, cx)
+            })
+        });
+    }
+
+    /// Press what a screen reader calls `label`, or the picker itself to open
+    /// it.
+    fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, label: Option<&str>) {
+        see(cx, window, |window, cx| {
+            let at = match label {
+                Some(label) => window.find_by_label(label),
+                None => window.find_all_by_role(Role::ComboBox).remove(0),
+            }
+            .bounds()
+            .center();
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+    }
+
+    /// Each namespace the open picker offers. Which of them are ticked is the
+    /// kit's to draw from what is chosen, and it tells a test, and a screen
+    /// reader, nothing of it: what is chosen is read off the picker's name.
+    fn offered(window: &Window) -> Vec<String> {
+        window
+            .find_all_by_role(Role::ListItem)
+            .iter()
+            .map(|row| row.label().unwrap().to_string())
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_namespace_picker_says_all_namespaces_until_one_is_chosen(cx: &mut TestAppContext) {
+        let (window, picker, _) = picker(cx, &[]);
+        offer(cx, window, &picker, &["payments", "checkout"]);
+
+        see(cx, window, |window, _| {
+            let all = window.find("namespaces");
+            assert_eq!(all.label(), Some("Namespaces: all"));
+            assert_eq!(all.role(), Some(Role::Group));
+            // Nothing to go back from.
+            assert!(window.try_find("clean").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_open_namespace_picker_offers_each_namespace_the_cluster_has_to_search_among(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, picker, _) = picker(cx, &["checkout"]);
+        offer(
+            cx,
+            window,
+            &picker,
+            &["payments", "checkout", "kube-system"],
+        );
+
+        press(cx, window, None);
+
+        see(cx, window, |window, _| {
+            assert_eq!(offered(window), ["payments", "checkout", "kube-system"]);
+            assert_eq!(
+                window.find("namespaces").label(),
+                Some("Namespaces: checkout")
+            );
+            // The count is of what the cluster has.
+            assert!(window.try_find_by_label("Filter 3 namespaces").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_tick_in_a_namespace_picker_says_what_is_chosen_now_and_leaves_it_open(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, picker, said) = picker(cx, &[]);
+        offer(
+            cx,
+            window,
+            &picker,
+            &["payments", "checkout", "kube-system"],
+        );
+        press(cx, window, None);
+
+        press(cx, window, Some("checkout"));
+        press(cx, window, Some("payments"));
+        press(cx, window, Some("checkout"));
+
+        assert_eq!(
+            *said.borrow(),
+            [
+                names(&["checkout"]),
+                names(&["checkout", "payments"]),
+                names(&["payments"]),
+            ]
+        );
+        see(cx, window, |window, _| {
+            assert_eq!(
+                window.find("namespaces").label(),
+                Some("Namespaces: payments")
+            );
+            assert_eq!(offered(window).len(), 3, "still open");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clearing_a_namespace_picker_goes_back_to_all_namespaces(cx: &mut TestAppContext) {
+        let (window, picker, said) = picker(cx, &["payments", "checkout"]);
+        offer(cx, window, &picker, &["payments", "checkout"]);
+        see(cx, window, |window, _| {
+            assert_eq!(
+                window.find("namespaces").label(),
+                Some("Namespaces: payments, checkout")
+            );
+        });
+
+        see(cx, window, |window, cx| window.click("clean", cx));
+
+        assert_eq!(*said.borrow(), [names(&[])]);
+        see(cx, window, |window, _| {
+            assert_eq!(window.find("namespaces").label(), Some("Namespaces: all"));
+            assert!(window.try_find("clean").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_screen_can_set_what_is_chosen_and_that_is_not_the_reader_choosing(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, picker, said) = picker(cx, &["payments"]);
+        offer(cx, window, &picker, &["payments", "checkout"]);
+
+        see(cx, window, |window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.choose(&names(&["checkout"]), window, cx)
+            })
+        });
+
+        see(cx, window, |window, cx| {
+            assert_eq!(
+                window.find("namespaces").label(),
+                Some("Namespaces: checkout")
+            );
+            assert_eq!(picker.read(cx).chosen(cx), ["checkout"]);
+        });
+        assert_eq!(*said.borrow(), Vec::<Vec<String>>::new());
+    }
+
+    /// A choice comes from the reader, not from what the cluster lists: one
+    /// carried over from another screen is shown before the cluster has said
+    /// which namespaces it has, and kept when it does not list that one.
+    #[gpui_kit::test]
+    fn a_chosen_namespace_is_shown_whether_or_not_the_cluster_lists_it(cx: &mut TestAppContext) {
+        let (window, picker, said) = picker(cx, &["gone", "payments"]);
+        see(cx, window, |window, _| {
+            assert_eq!(
+                window.find("namespaces").label(),
+                Some("Namespaces: gone, payments")
+            );
+        });
+
+        offer(cx, window, &picker, &["payments", "checkout"]);
+        press(cx, window, None);
+
+        see(cx, window, |window, _| {
+            assert_eq!(
+                window.find("namespaces").label(),
+                Some("Namespaces: gone, payments")
+            );
+            // After the cluster's own, so those keep their places.
+            assert_eq!(offered(window), ["payments", "checkout", "gone"]);
+            assert!(window.try_find_by_label("Filter 2 namespaces").is_some());
+        });
+        // Being told what the cluster has is not the reader choosing.
+        assert_eq!(*said.borrow(), Vec::<Vec<String>>::new());
     }
 }
