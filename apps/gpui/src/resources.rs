@@ -20,18 +20,23 @@
 //! - **States.** Reading; a read that failed, in the cluster's own words,
 //!   with a way to try again; nothing of the kind, which is an absence and
 //!   not a failure; rows; rows with the chosen namespaces that could not be
-//!   read named above them.
+//!   read named above them; rows that are not all there are, because a read
+//!   stops at a number of them, which the count beside the heading says.
 //! - **The picked row.** Picking a row opens a pane beside the table about
-//!   that resource: its name, its kind and namespace, and what the kind says
-//!   of its row ([`Kind::says`]), which is every column in full and, for
-//!   some kinds, more than the table has room for. Nothing more is read for
+//!   that resource: its name, its kind and namespace, the sentence the
+//!   table cuts short when its kind has one ([`Kind::note`], an event's
+//!   message), and what the kind says of its row ([`Kind::says`]), which
+//!   is every column in full and, for some kinds, more than the table has
+//!   room for. Nothing more is read for
 //!   it, so it says no more than the list knows: of a Secret, its type and
 //!   how many keys. The pane is about the resource and not the row: it stays
 //!   while the list is read again and says the new values after, stays under
 //!   a filter that hides the row, and goes when a read comes back without
 //!   the resource.
-//! - **Order and filter.** A heading orders the list: down, up, and back to
-//!   the cluster's order; a heading pressed with Shift adds to the order.
+//! - **Order and filter.** The rows start in the order their kind gives
+//!   them ([`Kind::arrange`]): the cluster's, or newest first for events.
+//!   A heading orders the list: down, up, and back to that order; a
+//!   heading pressed with Shift adds to the order.
 //!   The filter keeps the rows that say what was typed in any column. Both
 //!   stay through a read. Which columns order the list, and by what, is the
 //!   kind's ([`crate::kinds::Column::order`]).
@@ -67,6 +72,7 @@ use crate::components::{
 };
 use crate::kinds::{self, Kind, Order};
 use crate::status::Tone;
+use srelens_kube::list_cap::APP_LIST_CAP;
 
 /// How far a read of the list has got. The rows themselves are the table's.
 enum Read {
@@ -123,6 +129,8 @@ struct Picked {
     namespace: String,
     name: SharedString,
     about: SharedString,
+    /// The sentence its kind says of it, which the table cuts short.
+    note: Option<SharedString>,
     says: Vec<(&'static str, String)>,
 }
 
@@ -132,8 +140,9 @@ impl Picked {
         Self {
             id: row.id,
             namespace: named("namespace").unwrap_or_default().to_string(),
-            name: named("name").unwrap_or_default().to_string().into(),
+            name: kind.name(&row.resource).into(),
             about: kind.about(&row.resource).into(),
+            note: kind.note(&row.resource).map(Into::into),
             says: kind.says(&row.resource),
         }
     }
@@ -143,7 +152,7 @@ impl Picked {
 pub struct Rows {
     kind: &'static Kind,
     cluster: SharedString,
-    /// Every row of the last read, in the cluster's order.
+    /// Every row of the last read, in the order its kind starts from.
     read: Vec<Row>,
     /// The rows shown, as places in `read`, in the order they are shown.
     shown: Vec<usize>,
@@ -209,6 +218,13 @@ impl TableDelegate for Rows {
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let column = &self.kind.columns[col_ix];
         let shown = Column::new(column.key, column.heading).width(px(column.width));
+        // The column that fills takes what the others leave, and that can
+        // be next to nothing. Its own width is the least it is drawn at:
+        // the table scrolls sideways before a name is cut to a letter.
+        let shown = match col_ix == self.kind.filling() {
+            true => shown.min_width(px(column.width)),
+            false => shown,
+        };
         match column.sorts() {
             true => shown.sortable(),
             false => shown,
@@ -230,7 +246,7 @@ impl TableDelegate for Rows {
     }
 
     fn fill_column(&self, col_ix: usize, _: &App) -> bool {
-        col_ix == 0
+        col_ix == self.kind.filling()
     }
 
     fn render_td(
@@ -301,6 +317,8 @@ pub struct ResourceList {
     read: Read,
     /// The chosen namespaces the rows shown are missing, each with why.
     unread: Vec<(String, String)>,
+    /// Whether the read stopped at the most rows it returns, with more left.
+    cut: bool,
     table: Entity<TableState<Rows>>,
     /// The row the reader picked, which the pane beside the list is about.
     /// It is the screen's and not the table's: the table has no rows while
@@ -415,6 +433,7 @@ impl ResourceList {
             declared: String::new(),
             asked: 0,
             unread: Vec::new(),
+            cut: false,
             picker,
             read: Read::Reading,
             table,
@@ -535,10 +554,13 @@ impl ResourceList {
 
     fn show(&mut self, read: Read, listed: Listed, cx: &mut Context<Self>) {
         let reading = matches!(read, Read::Reading);
-        let rows = listed.rows.into_iter().map(|one| Row::of(self.kind, one));
+        let mut rows = listed.rows;
+        self.kind.arrange(&mut rows);
+        let rows = rows.into_iter().map(|one| Row::of(self.kind, one));
         let rows: Vec<Row> = rows.collect();
         self.read = read;
         self.unread = listed.unread;
+        self.cut = listed.cut;
         self.rearrange(cx, |shown| {
             shown.read = rows;
             shown.reading = reading;
@@ -626,6 +648,12 @@ impl Render for ResourceList {
         let count = match rows.filter.is_empty() || read == 0 {
             true => format!("{read} {noun}"),
             false => format!("{shown} of {read} {noun}"),
+        };
+        // Or the newest of these reads as the newest there is, and a filter
+        // that finds nothing as nothing to find.
+        let count = match self.cut {
+            true => format!("{count}, and more that were not read: a read stops at {APP_LIST_CAP}"),
+            false => count,
         };
         let head = h_flex()
             // As tall as the refresh button, so nothing moves when it arrives.
@@ -724,6 +752,8 @@ impl Render for ResourceList {
                                 });
                             let close = cx.listener(|this, _, window, cx| this.close(window, cx));
                             SidePane::new("peek", picked.name.clone(), picked.about.clone(), close)
+                                // Whole, on as many lines as it takes.
+                                .children(picked.note.clone().map(Label::new))
                                 .child(facts)
                         })),
                 )
@@ -761,7 +791,7 @@ mod tests {
     use super::{phrase, refused, ResourceList};
     use crate::backend::Listed;
     use crate::components::Chosen;
-    use crate::fixtures::{backend_listing_kinds, pod};
+    use crate::fixtures::{backend_listing_kinds, event, pod};
     use crate::kinds;
 
     type Opened = (WindowHandle<Root>, Entity<ResourceList>);
@@ -1625,6 +1655,7 @@ mod tests {
         let partly = Listed {
             rows: vec![deployment("payments", "api", "2/2")],
             unread: vec![refused("checkout"), refused("batch")],
+            cut: false,
         };
         show(cx, &opened, Ok(partly));
 
@@ -2077,6 +2108,7 @@ mod tests {
         let partly = |unread: &str| Listed {
             rows: cart(),
             unread: vec![(unread.to_string(), "pods is forbidden".to_string())],
+            cut: false,
         };
 
         show(cx, &opened, Ok(partly("payments")));
@@ -2203,6 +2235,154 @@ mod tests {
             assert!(pane.top() <= rows[0].bounds().top());
             assert!(pane.top() > window.find("filter").bounds().bottom());
         });
+    }
+
+    /// Four events as a cluster sends them: in no order.
+    fn four_events() -> Vec<Value> {
+        vec![
+            event("Pulled", "Normal", "5m", "2026-12-31T09:55:00Z"),
+            event("Scheduled", "Normal", "38m", "2026-12-31T09:22:00Z"),
+            event("BackOff", "Warning", "20s", "2026-12-31T09:59:40Z"),
+            // As old as another by what it shows, and seen later.
+            event("Started", "Normal", "5m", "2026-12-31T09:55:20Z"),
+        ]
+    }
+
+    const NEWEST_FIRST: [&str; 4] = ["BackOff", "Started", "Pulled", "Scheduled"];
+
+    #[gpui_kit::test]
+    fn events_start_newest_first_and_a_headings_third_press_goes_back_to_that(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "events", Ok(four_events()));
+        see(cx, &opened, |window, cx| {
+            assert_eq!(names(window), NEWEST_FIRST);
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["Started", "Scheduled", "Pulled", "BackOff"]);
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), ["BackOff", "Pulled", "Scheduled", "Started"]);
+            window.click(("icon-sort", 0usize), cx);
+            assert_eq!(names(window), NEWEST_FIRST);
+            // A sentence is nothing to order a list by.
+            assert!(window.try_find(("icon-sort", 4usize)).is_none());
+        });
+        // And the next read, which comes in another order.
+        let mut again = four_events();
+        again.reverse();
+        show(cx, &opened, Ok(again.into()));
+        see(cx, &opened, |window, _| {
+            assert_eq!(names(window), NEWEST_FIRST)
+        });
+    }
+
+    /// How wide the column under `heading` is drawn.
+    fn wide(cx: &mut TestAppContext, opened: &Opened, heading: &str) -> gpui_kit::Pixels {
+        see(cx, opened, |window, _| {
+            let headings = window.find_all_by_role(Role::ColumnHeader);
+            let heading = headings.iter().find(|one| one.label() == Some(heading));
+            heading.expect("a column").bounds().size.width
+        })
+    }
+
+    #[gpui_kit::test]
+    fn an_events_message_takes_the_room_its_other_columns_leave(cx: &mut TestAppContext) {
+        let opened = showing(cx, "events", Ok(four_events()));
+        // The other columns leave it less than it asks for: it keeps that.
+        let before = (wide(cx, &opened, "Reason"), wide(cx, &opened, "Message"));
+        assert_eq!(before, (px(170.), px(280.)));
+        cx.simulate_window_resize(opened.0.into(), size(px(1400.), px(700.)));
+        let after = (wide(cx, &opened, "Reason"), wide(cx, &opened, "Message"));
+        assert_eq!(after, (px(170.), px(520.)));
+    }
+
+    /// The pane leaves the nodes table less than its columns ask for. The
+    /// name is what a reader knows a row by: the table scrolls sideways
+    /// before the name is cut to nothing.
+    #[gpui_kit::test]
+    fn the_column_that_fills_is_never_narrower_than_its_kind_asks(cx: &mut TestAppContext) {
+        let opened = showing(cx, "nodes", Ok(vec![node("node-a", "Ready", false)]));
+        assert_eq!(wide(cx, &opened, "Name"), px(360.));
+        pick(cx, &opened, "node-a");
+        assert_eq!(wide(cx, &opened, "Name"), px(260.));
+    }
+
+    #[gpui_kit::test]
+    fn a_list_that_was_cut_short_says_these_are_not_all_of_them(cx: &mut TestAppContext) {
+        let opened = open(cx, "events");
+        let cut = Listed {
+            rows: four_events(),
+            cut: true,
+            ..Listed::default()
+        };
+        show(cx, &opened, Ok(cut));
+        assert_eq!(
+            count(cx, &opened).as_deref(),
+            Some("4 events, and more that were not read: a read stops at 2000")
+        );
+        // What a filter finds, it finds among those that were read.
+        filter(cx, &opened, "backoff");
+        assert_eq!(
+            count(cx, &opened).as_deref(),
+            Some("1 of 4 events, and more that were not read: a read stops at 2000")
+        );
+        // A read that got them all says no such thing.
+        show(cx, &opened, Ok(four_events().into()));
+        assert_eq!(count(cx, &opened).as_deref(), Some("1 of 4 events"));
+    }
+
+    #[gpui_kit::test]
+    fn an_events_pane_is_headed_by_its_reason_and_gives_its_message_whole(cx: &mut TestAppContext) {
+        let long = "Back-off restarting failed container ledger-worker in pod \
+                    ledger-worker-7f8847c54d-qvqmz_payments(0a1b2c3d-4e5f-6789)";
+        let mut events = four_events();
+        events[2]["message"] = json!(long);
+        let opened = showing(cx, "events", Ok(events));
+
+        pick(cx, &opened, "BackOff");
+
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("BackOff, Event · payments")
+        );
+        assert_eq!(
+            peek(cx, &opened),
+            [
+                "BackOff",
+                "Event · payments",
+                long,
+                "Type",
+                "Warning",
+                "Object",
+                "Pod/ledger-worker-7f88",
+                "Count",
+                "14",
+                "Last seen",
+                "20s",
+                "Source",
+                "kubelet",
+                "First seen",
+                "38m",
+            ]
+        );
+        see(cx, &opened, |window, _| {
+            let pane = window.find("peek").bounds();
+            let said = texts(window);
+            let in_pane = |text: &str| {
+                let one = said
+                    .iter()
+                    .find(|one| one.text() == text && one.path().contains(&"peek".into()));
+                one.expect("said in the pane").bounds()
+            };
+            // Whole, on as many lines as it takes, inside the pane.
+            let (message, line) = (in_pane(long), in_pane("Type"));
+            assert!(message.size.height > line.size.height * 1.5);
+            assert!(message.left() > pane.left() && message.right() < pane.right());
+            assert!(message.bottom() < line.top());
+        });
+        // Another kind has no sentence to give.
+        let pods = showing(cx, "pods", Ok(two_pods()));
+        pick(cx, &pods, "cart");
+        assert_eq!(peek(cx, &pods)[..3], ["cart", "Pod · checkout", "Status"]);
     }
 
     #[gpui_kit::test]

@@ -112,6 +112,18 @@ pub fn pod(namespace: &str, name: &str, phase: &str, status: &str) -> Value {
     })
 }
 
+/// One event as `k8s.listEvents` describes it: about a pod of `payments`,
+/// last seen at `last`, which was `age` ago.
+pub fn event(reason: &str, kind: &str, age: &str, last: &str) -> Value {
+    json!({
+        "name": format!("payments/ledger-worker.{reason}.{age}"), "namespace": "payments",
+        "type": kind, "reason": reason, "object": "Pod/ledger-worker-7f88",
+        "objectApiVersion": "v1", "source": "kubelet", "firstAge": "38m",
+        "message": "Back-off restarting failed container ledger-worker",
+        "created": last, "age": age, "createdAt": last, "count": 14,
+    })
+}
+
 /// What `k8s.listPods` answers with these pods.
 pub fn pods(pods: &[Value]) -> Value {
     json!({ "pods": pods })

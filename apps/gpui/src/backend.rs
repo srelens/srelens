@@ -25,6 +25,10 @@ pub struct Listed {
     /// The chosen namespaces that could not be read, each with the cluster's
     /// reason. The rows are those of the others.
     pub unread: Vec<(String, String)>,
+    /// Whether a read stopped at the most rows a capability returns, with
+    /// more left in the cluster: the rows are then some of them, and which
+    /// is not for a reader to guess.
+    pub cut: bool,
 }
 
 #[cfg(test)]
@@ -33,7 +37,7 @@ impl From<Vec<Value>> for Listed {
     fn from(rows: Vec<Value>) -> Self {
         Self {
             rows,
-            unread: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -155,12 +159,10 @@ impl Backend {
             .collect();
         async move {
             let asked = reads.len();
-            let mut listed = Listed {
-                rows: Vec::new(),
-                unread: Vec::new(),
-            };
+            let mut listed = Listed::default();
             for (namespace, read) in reads {
                 let rows = read.await.and_then(|mut answer| {
+                    listed.cut |= answer["truncated"] == true;
                     match answer.get_mut(kind.answer).map(Value::take) {
                         Some(Value::Array(rows)) => Ok(rows),
                         _ => Err(format!(
@@ -467,6 +469,33 @@ users:
         let mut asked = asked.lock().unwrap().clone();
         asked.sort();
         assert_eq!(asked, ["checkout", "payments"]);
+    }
+
+    /// A capability that stops at a number of rows says so (`truncated`).
+    /// One namespace cut is the list cut.
+    #[test]
+    fn a_read_that_was_cut_short_says_so_whichever_namespace_it_was() {
+        let cut_in = |cut: &'static str| {
+            backend_listing_pods(vec![], move |input| {
+                let namespace = input["namespace"].as_str().unwrap();
+                let mut answer = pods(&[pod(namespace, "a-pod", "Running", "Running")]);
+                if namespace == cut {
+                    answer["truncated"] = json!(true);
+                }
+                Ok(answer)
+            })
+        };
+        let both = chosen(&["checkout", "payments"]);
+        let list = |backend: &Backend, namespaces: &[String]| {
+            read(backend, |b| b.list(pods_kind(), "kind-demo", namespaces)).unwrap()
+        };
+
+        assert!(list(&cut_in("payments"), &both).cut);
+        assert!(list(&cut_in("checkout"), &both).cut);
+        assert!(list(&cut_in(""), &[]).cut);
+        let whole = list(&cut_in("no such"), &both);
+        assert!(!whole.cut);
+        assert_eq!(whole.rows.len(), 2);
     }
 
     #[test]

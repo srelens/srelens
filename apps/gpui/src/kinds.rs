@@ -15,6 +15,13 @@
 //! thing is put right on the way: a capacity is ordered by its size, where
 //! the current app orders the text of the quantity.
 //!
+//! **Events are the exception to both.** An event has no name a reader
+//! knows it by, so its reason stands first, where every list has what a row
+//! is called, and when it was last seen stands last, where every list has
+//! an age: the current app and the design each begin with another column.
+//! The cluster sends events in no order, so they start newest first
+//! ([`Kind::arrange`]).
+//!
 //! Not here yet: Jobs and CronJobs, which the design draws with the other
 //! workloads on one screen.
 
@@ -61,12 +68,42 @@ impl Kind {
         }
     }
 
+    /// What a reader calls `row`: what its first column shows, which is a
+    /// resource's name and an event's reason.
+    pub fn name(&self, row: &Value) -> String {
+        self.columns[0].show(row).0
+    }
+
+    /// The column that takes the room the others leave: a sentence, or
+    /// the first.
+    pub fn filling(&self) -> usize {
+        let sentence = self.columns.iter().position(|column| column.sentence);
+        sentence.unwrap_or(0)
+    }
+
+    /// The sentence this kind says of `row`, when it has one to say: what
+    /// its table cuts short, for wherever there is room to read it whole.
+    pub fn note(&self, row: &Value) -> Option<String> {
+        let sentence = self.columns.iter().find(|column| column.sentence)?;
+        Some(sentence.show(row).0).filter(|said| said != NOTHING)
+    }
+
+    /// Put `rows` in the order a reader starts from: as the cluster sent
+    /// them, unless a column leads, and then by that column. An order a
+    /// reader gives the list goes back to this one.
+    pub fn arrange(&self, rows: &mut [Value]) {
+        if let Some(leads) = self.columns.iter().find(|column| column.leads) {
+            // Rows alike in it stay as the cluster sent them.
+            rows.sort_by_cached_key(|row| Leading(leads.order(row)));
+        }
+    }
+
     /// Everything this kind says of `row` but its name and its namespace,
     /// each under its heading: its columns in order, then its other facts.
     pub fn says(&self, row: &Value) -> Vec<(&'static str, String)> {
-        let shown = self.columns.iter().chain(self.facts);
+        let shown = self.columns.iter().skip(1).chain(self.facts);
         shown
-            .filter(|column| !matches!(column.key, "name" | "namespace"))
+            .filter(|column| column.key != "namespace" && !column.sentence)
             .map(|column| (column.heading, column.show(row).0))
             .collect()
     }
@@ -79,6 +116,35 @@ pub struct Column {
     pub width: f32,
     cell: Cell,
     sorts: bool,
+    /// Whether it is a sentence, such as an event's message: it takes the
+    /// room the kind's other columns leave, and is given whole
+    /// ([`Kind::note`]) where there is room to read it.
+    sentence: bool,
+    /// Whether the kind's rows start in this column's order.
+    leads: bool,
+}
+
+/// What a row is ordered by in the column that leads, as a key to sort by.
+struct Leading(Order);
+
+impl PartialEq for Leading {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Leading {}
+
+impl PartialOrd for Leading {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Leading {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.compare(&other.0)
+    }
 }
 
 /// What a row is ordered by in one column.
@@ -256,6 +322,8 @@ const fn plain(key: &'static str, heading: &'static str, width: f32) -> Column {
         width,
         cell: Cell::Plain,
         sorts: true,
+        sentence: false,
+        leads: false,
     }
 }
 
@@ -263,6 +331,18 @@ impl Column {
     /// A column the current app does not let a reader order by.
     const fn fixed(mut self) -> Self {
         self.sorts = false;
+        self
+    }
+
+    /// A sentence. It has no order a reader would look for.
+    const fn sentence(mut self) -> Self {
+        self.sentence = true;
+        self.fixed()
+    }
+
+    /// The column a kind's rows start in the order of.
+    const fn leading(mut self) -> Self {
+        self.leads = true;
         self
     }
 }
@@ -279,6 +359,8 @@ const fn worded(
         width,
         cell: Cell::Worded(say),
         sorts: true,
+        sentence: false,
+        leads: false,
     }
 }
 
@@ -303,6 +385,15 @@ fn status(word: &str, tone: Tone) -> (String, Option<Tone>) {
         "" => (NOTHING.to_string(), None),
         word => (word.to_string(), Some(tone)),
     }
+}
+
+/// An event's type. A warning is toned as one; any other is a word.
+fn event_type(row: &Value) -> (String, Option<Tone>) {
+    let tone = match text(row, "type") {
+        "Warning" => Tone::Warning,
+        _ => Tone::Neutral,
+    };
+    status(text(row, "type"), tone)
 }
 
 fn node(row: &Value) -> (String, Option<Tone>) {
@@ -464,6 +555,36 @@ pub const KINDS: &[Kind] = &[
             AGE,
         ],
         facts: &[],
+    },
+    // An event has no name a reader knows it by: its reason stands first,
+    // as the current app draws it. `age` is how long since it was last
+    // seen, and the cluster sends events in no order, so that column leads.
+    Kind {
+        screen: "events",
+        title: "Events",
+        one: "event",
+        many: "events",
+        capability: "k8s.listEvents",
+        answer: "events",
+        namespaced: true,
+        columns: &[
+            plain("reason", "Reason", 170.),
+            worded("type", "Type", 100., event_type),
+            plain("object", "Object", 260.),
+            NAMESPACE,
+            plain("message", "Message", 280.).sentence(),
+            plain("count", "Count", 70.),
+            Column {
+                heading: "Last seen",
+                width: 100.,
+                ..AGE
+            }
+            .leading(),
+        ],
+        facts: &[
+            plain("source", "Source", 0.),
+            plain("firstAge", "First seen", 0.),
+        ],
     },
     Kind {
         screen: "pods",
@@ -797,7 +918,6 @@ mod tests {
     const OWN: &[&str] = &[
         "overview",
         "problems",
-        "events",
         "jobs",
         "incidents",
         "topology",
@@ -841,6 +961,9 @@ mod tests {
                 "labels": { "team": "payments" },
             },
             "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "view" },
+            "involvedObject": { "kind": "Pod", "name": "one", "apiVersion": "v1" },
+            "reason": "BackOff", "type": "Warning", "message": "Back-off restarting",
+            "source": { "component": "kubelet" },
             "addressType": "IPv4",
             "endpoints": [],
             "provisioner": "example.test/disk",
@@ -1099,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn every_column_orders_the_list_but_the_two_the_current_app_leaves_out() {
+    fn every_column_orders_the_list_but_the_ones_the_current_app_leaves_out() {
         let fixed: Vec<_> = KINDS
             .iter()
             .flat_map(|kind| {
@@ -1107,7 +1230,14 @@ mod tests {
                 unsorted.map(move |column| (kind.screen, column.key))
             })
             .collect();
-        assert_eq!(fixed, [("nodes", "internalIp"), ("namespaces", "labels")]);
+        assert_eq!(
+            fixed,
+            [
+                ("nodes", "internalIp"),
+                ("namespaces", "labels"),
+                ("events", "message"),
+            ]
+        );
     }
 
     #[test]
@@ -1196,6 +1326,108 @@ mod tests {
                 ("Age", "9d".to_string()),
             ]
         );
+    }
+
+    use crate::fixtures::event;
+
+    #[test]
+    fn an_event_is_a_row_of_its_reason_and_what_it_is_about_with_a_warning_toned() {
+        let warning = event("BackOff", "Warning", "20s", "2026-12-31T10:00:00Z");
+        assert_eq!(
+            shown("events", warning.clone()),
+            [
+                "BackOff",
+                "Warning",
+                "Pod/ledger-worker-7f88",
+                "payments",
+                "Back-off restarting failed container ledger-worker",
+                "14",
+                "20s",
+            ]
+        );
+        assert_eq!(
+            cell("events", "type", warning),
+            ("Warning".to_string(), Some(Tone::Warning))
+        );
+        let normal = event("Pulled", "Normal", "5m", "2026-12-31T09:55:00Z");
+        assert_eq!(
+            cell("events", "type", normal),
+            ("Normal".to_string(), Some(Tone::Neutral))
+        );
+        // A cluster that sent no type still gets something to read.
+        let untyped = event("Pulled", "", "5m", "2026-12-31T09:55:00Z");
+        assert_eq!(cell("events", "type", untyped), ("—".to_string(), None));
+    }
+
+    #[test]
+    fn a_row_is_called_by_what_its_first_column_shows() {
+        let backoff = event("BackOff", "Warning", "20s", "2026-12-31T10:00:00Z");
+        let events = of("events").unwrap();
+        assert_eq!(events.name(&backoff), "BackOff");
+        assert_eq!(events.about(&backoff), "Event · payments");
+        // And is not said again under it, nor is its namespace, nor the
+        // sentence a reader is given whole.
+        assert_eq!(
+            events.note(&backoff).as_deref(),
+            Some("Back-off restarting failed container ledger-worker")
+        );
+        let mut silent = backoff.clone();
+        silent["message"] = json!("");
+        assert_eq!(events.note(&silent), None);
+        assert_eq!(
+            events.says(&backoff),
+            [
+                ("Type", "Warning".to_string()),
+                ("Object", "Pod/ledger-worker-7f88".to_string()),
+                ("Count", "14".to_string()),
+                ("Last seen", "20s".to_string()),
+                ("Source", "kubelet".to_string()),
+                ("First seen", "38m".to_string()),
+            ]
+        );
+        let api = crate::fixtures::pod("payments", "api-1", "Running", "Running");
+        assert_eq!(of("pods").unwrap().name(&api), "api-1");
+        assert_eq!(of("pods").unwrap().note(&api), None);
+    }
+
+    #[test]
+    fn an_events_message_takes_the_room_the_others_leave_and_a_name_does_elsewhere() {
+        let events = of("events").unwrap();
+        assert_eq!(events.columns[events.filling()].key, "message");
+        for kind in KINDS.iter().filter(|kind| kind.screen != "events") {
+            assert_eq!(kind.filling(), 0, "{}", kind.screen);
+        }
+    }
+
+    /// The cluster sends events in no order a reader wants.
+    #[test]
+    fn events_start_newest_first_and_every_other_kind_as_the_cluster_sent_it() {
+        let reasons = |rows: &[Value], key: &str| -> Vec<String> {
+            rows.iter()
+                .map(|row| super::text(row, key).to_string())
+                .collect()
+        };
+        let mut events = vec![
+            event("Pulled", "Normal", "5m", "2026-12-31T09:55:00Z"),
+            event("Scheduled", "Normal", "38m", "2026-12-31T09:22:00Z"),
+            event("BackOff", "Warning", "20s", "2026-12-31T09:59:40Z"),
+            // As old as another by what it shows, and seen later.
+            event("Started", "Normal", "5m", "2026-12-31T09:55:20Z"),
+        ];
+        of("events").unwrap().arrange(&mut events);
+        assert_eq!(
+            reasons(&events, "reason"),
+            ["BackOff", "Started", "Pulled", "Scheduled"]
+        );
+
+        let pod = |name: &str, age: &str| {
+            let mut pod = crate::fixtures::pod("payments", name, "Running", "Running");
+            pod["age"] = json!(age);
+            pod
+        };
+        let mut pods = vec![pod("old", "9d"), pod("new", "1m"), pod("middle", "3h")];
+        of("pods").unwrap().arrange(&mut pods);
+        assert_eq!(reasons(&pods, "name"), ["old", "new", "middle"]);
     }
 
     #[test]
