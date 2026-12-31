@@ -120,6 +120,7 @@ impl Row {
 /// resource it is, and what its kind says of it.
 struct Picked {
     id: u64,
+    namespace: String,
     name: SharedString,
     about: SharedString,
     says: Vec<(&'static str, String)>,
@@ -127,10 +128,11 @@ struct Picked {
 
 impl Picked {
     fn of(kind: &Kind, row: &Row) -> Self {
-        let name = row.resource.get("name").and_then(Value::as_str);
+        let named = |key: &str| row.resource.get(key).and_then(Value::as_str);
         Self {
             id: row.id,
-            name: name.unwrap_or_default().to_string().into(),
+            namespace: named("namespace").unwrap_or_default().to_string(),
+            name: named("name").unwrap_or_default().to_string().into(),
             about: kind.about(&row.resource).into(),
             says: kind.says(&row.resource),
         }
@@ -509,7 +511,7 @@ impl ResourceList {
 
     /// A read is on its way: say so, and give it its number.
     fn begin(&mut self, cx: &mut Context<Self>) -> usize {
-        self.show(Read::Reading, Vec::new(), cx);
+        self.show(Read::Reading, Listed::default(), cx);
         self.asked += 1;
         self.asked
     }
@@ -526,19 +528,17 @@ impl ResourceList {
     /// describes it.
     pub fn loaded(&mut self, result: Result<Listed, String>, cx: &mut Context<Self>) {
         match result {
-            Ok(listed) => {
-                let rows = listed.rows.into_iter().map(|one| Row::of(self.kind, one));
-                self.show(Read::Done, rows.collect(), cx);
-                self.unread = listed.unread;
-            }
-            Err(reason) => self.show(Read::Failed(reason), Vec::new(), cx),
+            Ok(listed) => self.show(Read::Done, listed, cx),
+            Err(reason) => self.show(Read::Failed(reason), Listed::default(), cx),
         }
     }
 
-    fn show(&mut self, read: Read, rows: Vec<Row>, cx: &mut Context<Self>) {
+    fn show(&mut self, read: Read, listed: Listed, cx: &mut Context<Self>) {
         let reading = matches!(read, Read::Reading);
+        let rows = listed.rows.into_iter().map(|one| Row::of(self.kind, one));
+        let rows: Vec<Row> = rows.collect();
         self.read = read;
-        self.unread.clear();
+        self.unread = listed.unread;
         self.rearrange(cx, |shown| {
             shown.read = rows;
             shown.reading = reading;
@@ -551,9 +551,12 @@ impl ResourceList {
     ///
     /// The pane is about that row as the last read has it. It stays while
     /// the rows are read and under a filter that hides its row, and goes
-    /// when a read comes back without the resource.
+    /// when a read comes back without the resource. A read that could not
+    /// reach the resource's namespace says nothing of it either way.
     fn rearrange(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Rows)) {
-        let done = matches!(self.read, Read::Done);
+        let reached =
+            |picked: &Picked| !self.unread.iter().any(|(one, _)| *one == picked.namespace);
+        let done = matches!(self.read, Read::Done) && self.picked.as_ref().is_some_and(reached);
         let picked = &mut self.picked;
         self.table.update(cx, |table, cx| {
             let rows = table.delegate_mut();
@@ -2014,6 +2017,76 @@ mod tests {
         assert_eq!(about(cx, &opened), None);
         show(cx, &opened, Ok(again.into()));
         assert_eq!(restarts(cx), "8");
+    }
+
+    /// The resource the table has picked, whether or not its row is drawn:
+    /// a long list draws only the rows in view.
+    fn picked_in_table(cx: &mut TestAppContext, opened: &Opened) -> Option<String> {
+        cx.update(|cx| {
+            let table = opened.1.read(cx).table.read(cx);
+            let row = table.delegate().row(table.selected_row()?);
+            Some(row.resource["name"].as_str().unwrap().to_string())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_row_picked_in_a_long_list_is_still_picked_when_a_read_puts_it_out_of_view(
+        cx: &mut TestAppContext,
+    ) {
+        let pods = |from: usize| -> Vec<Value> {
+            (from..60)
+                .map(|n| pod("payments", &format!("pod-{n:02}"), "Running", "Running"))
+                .collect()
+        };
+        let opened = showing(cx, "pods", Ok(pods(40)));
+        pick(cx, &opened, "pod-41");
+        assert_eq!(picked_in_table(cx, &opened).as_deref(), Some("pod-41"));
+
+        // Read again, there are forty more before it: too many to draw.
+        cx.update(|cx| opened.1.update(cx, |list, cx| list.begin(cx)));
+        assert_eq!(picked_in_table(cx, &opened), None);
+        show(cx, &opened, Ok(pods(0).into()));
+        see(cx, &opened, |window, _| {
+            assert!(rows(window).len() < 60);
+            assert!(picked(window).is_empty());
+        });
+        assert_eq!(picked_in_table(cx, &opened).as_deref(), Some("pod-41"));
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("pod-41, Pod · payments")
+        );
+
+        // And when a filter that hid it is taken away.
+        filter(cx, &opened, "pod-0");
+        assert_eq!(picked_in_table(cx, &opened), None);
+        see(cx, &opened, |window, cx| window.click("clean", cx));
+        cx.run_until_parked();
+        assert_eq!(picked_in_table(cx, &opened).as_deref(), Some("pod-41"));
+    }
+
+    /// A read that could not reach a namespace says nothing of what is in
+    /// it: a resource picked there is not gone.
+    #[gpui_kit::test]
+    fn the_pane_stays_when_the_namespace_of_what_it_is_about_could_not_be_read(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = open_on(cx, "pods", &["payments", "checkout"], "");
+        show(cx, &opened, Ok(two_pods().into()));
+        pick(cx, &opened, "ledger-worker");
+        let cart = || vec![pod("checkout", "cart", "Running", "Running")];
+        let partly = |unread: &str| Listed {
+            rows: cart(),
+            unread: vec![(unread.to_string(), "pods is forbidden".to_string())],
+        };
+
+        show(cx, &opened, Ok(partly("payments")));
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("ledger-worker, Pod · payments")
+        );
+        // Another namespace unread is no reason to keep it.
+        show(cx, &opened, Ok(partly("checkout")));
+        assert_eq!(about(cx, &opened), None);
     }
 
     #[gpui_kit::test]

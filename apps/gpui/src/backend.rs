@@ -19,7 +19,7 @@ use srelens_kube::contexts::{ContextDto, ListContextsOut};
 use crate::kinds::Kind;
 
 /// What a read of a list came back with.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Listed {
     pub rows: Vec<Value>,
     /// The chosen namespaces that could not be read, each with the cluster's

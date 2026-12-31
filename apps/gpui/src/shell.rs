@@ -1896,6 +1896,68 @@ mod tests {
         assert_eq!(of("configmaps")[2], chose);
     }
 
+    /// The pane about a picked row, inside the frame: beside the rail and
+    /// the navigation, at the window the app opens with and at the smallest
+    /// it allows (`window_min_size` in `main.rs`). Nodes has the columns
+    /// that ask for the most room.
+    #[gpui_kit::test]
+    fn a_pane_beside_a_list_fits_the_page_and_leaves_the_table_the_larger_part(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        listing_kinds(cx);
+        see(cx, &opened, |window, cx| open_screen(window, "Nodes", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        let pick = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, cx| {
+                let rows = window.within("page").find_all_by_role(Role::Row);
+                let mut named = rows
+                    .iter()
+                    .filter(|row| row.label().is_some_and(|l| !l.is_empty()));
+                let at = named.next_back().unwrap().bounds().center();
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            })
+        };
+        let pane = |cx: &mut TestAppContext| {
+            see(cx, &opened, |window, _| {
+                window.try_find("peek").map(|pane| pane.bounds())
+            })
+        };
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            pick(cx);
+            let beside = pane(cx).expect("no pane");
+            see(cx, &opened, |window, _| {
+                let page = window.find("page").bounds();
+                assert!(
+                    page.right() <= px(wide) && page.bottom() <= px(tall),
+                    "{page:?}"
+                );
+                assert!(
+                    page.right() - beside.right() < px(2.),
+                    "{page:?} {beside:?}"
+                );
+                assert!(beside.bottom() <= page.bottom(), "{page:?} {beside:?}");
+                for row in window.within("page").find_all_by_role(Role::Row) {
+                    let row = row.bounds();
+                    assert_eq!(row.right(), beside.left());
+                    assert!(
+                        row.size.width > beside.size.width,
+                        "{wide}: {row:?} {beside:?}"
+                    );
+                }
+            });
+            // Its button is in reach, and Escape in the table closes it too.
+            see(cx, &opened, |window, cx| window.click("pane-close", cx));
+            assert_eq!(pane(cx), None);
+            pick(cx);
+            assert!(pane(cx).is_some());
+            see(cx, &opened, |window, cx| window.press("escape", cx));
+            assert_eq!(pane(cx), None);
+        }
+    }
+
     /// A credential kept to one namespace: the frame tells the list which
     /// namespace the cluster's kubeconfig entry declares, and carries what
     /// the list fell back to over to the next kind.

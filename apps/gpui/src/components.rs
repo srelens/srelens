@@ -27,8 +27,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, list, px, rgb, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FontWeight, Hsla, ListAlignment, ListState, Role, SharedString, StyleRefinement, Window,
+    div, list, px, relative, rgb, AnyElement, App, ClickEvent, Context, ElementId, Entity,
+    EventEmitter, FontWeight, Hsla, ListAlignment, ListState, Role, SharedString, StyleRefinement,
+    Window,
 };
 
 use crate::status::Tone;
@@ -487,13 +488,16 @@ impl RenderOnce for Facts {
 
 /// How wide the design draws a pane beside a page.
 const SIDE_PANE_WIDTH: f32 = 372.;
+/// The most of what holds it that a pane takes: the page keeps the larger
+/// part however narrow the window.
+const SIDE_PANE_MOST: f32 = 0.4;
 
 /// A pane beside a page, about one thing picked in it: what the thing is at
 /// the top with a way to close the pane, and under that whatever the page
 /// puts there.
 ///
-/// It is as wide as the design draws it whatever it holds, and as tall as
-/// what holds it. A name too long for one line goes on to the next, since
+/// It is as wide as the design draws it whatever it holds, or two fifths of
+/// what holds it where that is less, and as tall as what holds it. A name too long for one line goes on to the next, since
 /// this is where a reader comes to read it whole; what is under the heading
 /// scrolls. A screen reader hears the name and what kind of thing
 /// it is as the pane's own name.
@@ -566,6 +570,7 @@ impl RenderOnce for SidePane {
             .aria_label(format!("{}, {}", self.name, self.about))
             .flex_none()
             .w(px(SIDE_PANE_WIDTH))
+            .max_w(relative(SIDE_PANE_MOST))
             .h_full()
             .border_l_1()
             .border_color(border)
@@ -996,15 +1001,20 @@ mod tests {
         });
     }
 
-    /// A pane about `name` beside a page, in a holder 600 wide and 300 tall.
+    /// A pane about `name` beside a page, in a holder as wide as the window.
     fn beside(name: &'static str, closed: Rc<Cell<usize>>) -> AnyElement {
+        beside_in(600., name, closed)
+    }
+
+    /// The same, in a holder `wide`.
+    fn beside_in(wide: f32, name: &'static str, closed: Rc<Cell<usize>>) -> AnyElement {
         let pane = SidePane::new("pane", name, "Pod · payments", move |_, _, _| {
             closed.set(closed.get() + 1)
         })
         .child(Facts::new("facts").fact("Node", "worker-1"));
         // A row that does not stretch what it holds.
         gpui_kit::base::h_flex()
-            .w(px(600.))
+            .w(px(wide))
             .h(px(300.))
             .child(div().id("page").test_support().flex_1())
             .child(pane)
@@ -1052,20 +1062,38 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let long = "ledger-worker-with-a-name-far-too-long-for-any-pane-7f8847c54d-qvqmz";
-        let window = alone(cx, move || beside(long, Rc::default()));
+        // Wider than the window it is drawn in: only where it is matters.
+        let window = alone(cx, move || beside_in(1000., long, Rc::default()));
         see(cx, window, |window, _| {
             let (pane, page) = (window.find("pane").bounds(), window.find("page").bounds());
             assert_eq!(pane.size.width, px(372.));
             assert_eq!(pane.size.height, px(300.));
             // Beside the page, which has the rest of the width.
             assert_eq!(pane.left(), page.right());
-            assert_eq!(page.size.width, px(600. - 372.));
+            assert_eq!(page.size.width, px(1000. - 372.));
             // The name is whole, on more lines than one, and not under the
             // button.
             let (name, about) = (texts(window)[0].bounds(), texts(window)[1].bounds());
             assert!(name.left() > pane.left());
             assert!(name.right() <= window.find("pane-close").bounds().left());
             assert!(name.size.height > about.size.height * 1.5);
+        });
+    }
+
+    /// Where there is not the room for the design's width, the page keeps
+    /// the larger part: the pane is never more than two fifths.
+    #[gpui_kit::test]
+    fn a_side_pane_leaves_the_page_the_larger_part_of_a_narrow_holder(cx: &mut TestAppContext) {
+        let window = alone(cx, || beside_in(600., "ledger-worker", Rc::default()));
+        see(cx, window, |window, cx| {
+            let (pane, page) = (window.find("pane").bounds(), window.find("page").bounds());
+            assert_eq!(pane.size.width, px(240.));
+            assert_eq!(page.size.width, px(360.));
+            assert_eq!(pane.left(), page.right());
+            // Its button is still inside it.
+            let close = window.find("pane-close").bounds();
+            assert!(close.right() < pane.right(), "{close:?} {pane:?}");
+            let _ = cx;
         });
     }
 
