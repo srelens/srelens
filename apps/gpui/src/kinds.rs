@@ -298,10 +298,14 @@ impl Column {
                 seconds: age_seconds(text(row, "age")),
                 created: text(row, "created").to_string(),
             },
+            // By the instant itself, later first as a younger age is, and
+            // not by how long ago that is now: an order that moved with the
+            // clock would not be one. One that says no time is before every
+            // one that does.
             Cell::Since => Order::Age {
-                // To the second, so nothing is left for `created` to tell
-                // apart. One that says no time is before every one that does.
-                seconds: since(text(row, self.key), Timestamp::now()).unwrap_or(i64::MIN),
+                seconds: text(row, self.key)
+                    .parse::<Timestamp>()
+                    .map_or(i64::MIN, |at| -at.as_second()),
                 created: String::new(),
             },
             // One that says no size is smaller than any that does.
@@ -1647,6 +1651,16 @@ mod tests {
                 "days"
             ]
         );
+
+        // By the instant and not by the clock: one instant is one place in
+        // the order however it is written and whenever it is asked.
+        let kind = of("helm").unwrap();
+        let column = kind.columns.iter().find(|c| c.key == "updated").unwrap();
+        let order = |stamp: &str| column.order(&json!({ "updated": stamp }));
+        let then = order("2026-12-01T08:00:00.5+02:00");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(then.compare(&order("2026-12-01T06:00:00Z")).is_eq());
+        assert!(then.compare(&order("2026-12-01T06:00:01Z")).is_gt());
     }
 
     #[test]

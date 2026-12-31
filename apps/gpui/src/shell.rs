@@ -2363,6 +2363,34 @@ mod tests {
             );
         });
 
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                // Releases live in namespaces: the picker is there.
+                let picker = inside.find_all_by_role(Role::ComboBox).remove(0).bounds();
+                let count = inside.find("list-count").bounds();
+                let above = [
+                    count,
+                    picker,
+                    inside.find("refresh").bounds(),
+                    inside.find("filter").bounds(),
+                ];
+                for one in above {
+                    assert!(
+                        one.left() >= page.left() && one.right() <= page.right(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+                assert!(
+                    count.right() <= picker.left(),
+                    "{wide}: {count:?} {picker:?}"
+                );
+            });
+        }
+        cx.simulate_window_resize(opened.0.into(), size(px(1440.), px(900.)));
+
         refuse.store(true, std::sync::atomic::Ordering::SeqCst);
         see(cx, &opened, |window, cx| window.click("refresh", cx));
         until(cx, &opened, |window| {
