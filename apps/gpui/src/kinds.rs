@@ -571,7 +571,7 @@ pub fn of(screen: &str) -> Option<&'static Kind> {
 /// The kinds `screen` stands for, in the order a reader switches between
 /// them. Nearly every screen stands for one.
 pub fn on(screen: &str) -> impl Iterator<Item = &'static Kind> + '_ {
-    let all = KINDS.iter().chain(std::iter::once(&PROBLEMS));
+    let all = KINDS.iter().chain([&PROBLEMS, &SUBJECTS]);
     all.filter(move |kind| kind.screen == screen)
 }
 
@@ -624,6 +624,34 @@ fn bytes_of(quantity: &str) -> Option<f64> {
     };
     number.parse::<f64>().ok().map(|number| number * factor)
 }
+
+/// Who there is to ask about in the access explorer: every ServiceAccount,
+/// and the Users and Groups that a binding names (they are not objects in
+/// Kubernetes, so a binding is the only place one is written down).
+///
+/// A list like any other, but not a kind of resource: it has no manifest,
+/// and it is asked of the cluster whatever namespaces a reader chose.
+pub static SUBJECTS: Kind = Kind {
+    screen: "access",
+    title: "Access explorer",
+    one: "subject",
+    many: "subjects",
+    capability: "k8s.rbacSubjects",
+    answer: "subjects",
+    namespaced: false,
+    derived: None,
+    manifest: None,
+    columns: &[
+        NAME,
+        plain("kind", "Kind", 160.),
+        // A ServiceAccount's; a User or a Group is in none.
+        worded("namespace", "Namespace", 180., |row| {
+            let namespace = Some(text(row, "namespace")).filter(|one| !one.is_empty());
+            (namespace.unwrap_or(NOTHING).to_string(), None)
+        }),
+    ],
+    facts: &[],
+};
 
 /// What is wrong in the cluster: no capability's answer, but what the pods,
 /// the nodes and the events add up to ([`crate::problems`]), shown as a list
@@ -1248,7 +1276,6 @@ mod tests {
         "overview",
         "incidents",
         "topology",
-        "access",
         "forwards",
         "logs",
         "terminals",
@@ -1281,6 +1308,84 @@ mod tests {
                 kind.screen
             );
         }
+    }
+
+    /// Who there is to ask about, as the real capability answers: every
+    /// ServiceAccount, and the Users and Groups a binding names. What it
+    /// could not list is part of the answer, and a list that dropped it
+    /// would claim to be everyone.
+    #[test]
+    fn the_subjects_of_a_cluster_are_listed_with_what_could_not_be_read_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ClientCache::new_many(vec![]);
+        let registry = srelens_registry::build_registry_with_paths_and_settings(
+            cache.clone(),
+            vec![],
+            Some(dir.path().join("settings.json")),
+        );
+        let backend = Backend::new(registry).unwrap();
+        let requests = backend.wait(async {
+            let (client, requests) = fake_api(|asked| {
+                let mut list = listed(asked);
+                match asked.path.rsplit('/').next() {
+                    // Not a list: the namespaced bindings cannot be read.
+                    Some("rolebindings") => return json!({
+                        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                        "message": "rolebindings is forbidden", "reason": "Forbidden", "code": 403,
+                    }),
+                    Some("clusterrolebindings") => {
+                        let rbac = "rbac.authorization.k8s.io";
+                        list["items"][0]["subjects"] = json!([
+                            { "kind": "User", "name": "alice", "apiGroup": rbac },
+                            { "kind": "Group", "name": "alice", "apiGroup": rbac },
+                        ]);
+                    }
+                    _ => {}
+                }
+                list
+            });
+            cache.preload("kind-demo", client).await;
+            requests
+        });
+
+        let subjects = of("access").expect("the access explorer lists subjects");
+        // Chosen namespaces are nothing to it: it is asked of the cluster.
+        let listed = backend.wait(backend.list(subjects, "kind-demo", &["payments".into()]));
+        let listed = listed.unwrap();
+        let mut shown: Vec<Vec<String>> = listed
+            .rows
+            .iter()
+            .map(|row| {
+                subjects
+                    .columns
+                    .iter()
+                    .map(|column| column.show(row).0)
+                    .collect()
+            })
+            .collect();
+        shown.sort();
+        assert_eq!(
+            shown,
+            [
+                ["alice", "Group", "—"],
+                ["alice", "User", "—"],
+                ["one", "ServiceAccount", "payments"],
+            ]
+        );
+        assert_eq!(listed.gaps.len(), 1, "{:?}", listed.gaps);
+        assert_eq!(listed.gaps[0].0, "the RoleBindings");
+        assert!(!listed.gaps[0].1.is_empty());
+        // No namespace in any path it read.
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|seen| !seen.path.contains("/namespaces/")),
+            "{requests:?}"
+        );
+        // It is a list of its own, outside the kinds that have manifests.
+        assert!(KINDS.iter().all(|kind| kind.screen != "access"));
+        assert_eq!((subjects.manifest, subjects.namespaced), (None, false));
     }
 
     /// A kind's name for a reader is not what the API calls it, and a kind

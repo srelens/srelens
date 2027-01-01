@@ -201,6 +201,18 @@ impl Backend {
             for (namespace, read) in reads {
                 let rows = read.await.and_then(|mut answer| {
                     listed.cut |= answer["truncated"] == true;
+                    // An answer that says what it could not list (the
+                    // access capabilities do) is not all there is.
+                    for unread in answer["unread"].as_array().into_iter().flatten() {
+                        let said = |key: &str| unread[key].as_str().unwrap_or_default();
+                        let places = unread["namespaces"].as_array().into_iter().flatten();
+                        let places: Vec<&str> = places.filter_map(Value::as_str).collect();
+                        let what = match places[..] {
+                            [] => format!("the {}s", said("kind")),
+                            _ => format!("the {}s in {}", said("kind"), places.join(", ")),
+                        };
+                        listed.gaps.push((what, said("reason").to_string()));
+                    }
                     match answer.get_mut(kind.answer).map(Value::take) {
                         Some(Value::Array(rows)) => Ok(rows),
                         _ => Err(format!(

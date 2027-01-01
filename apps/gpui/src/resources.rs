@@ -113,7 +113,9 @@ impl Row {
         let said: Vec<String> = cells.iter().map(|(text, _)| text.to_lowercase()).collect();
         let named = |key: &str| resource.get(key).and_then(Value::as_str);
         let mut id = std::hash::DefaultHasher::new();
-        (named("namespace"), named("name")).hash(&mut id);
+        // The kind too, where a row says one: a User and a Group can share
+        // a name.
+        (named("kind"), named("namespace"), named("name")).hash(&mut id);
         Self {
             id: id.finish(),
             // A line apart, so no filter matches across two cells.
@@ -702,7 +704,10 @@ impl Render for ResourceList {
                     false => format!("{count} · {shown} shown"),
                 }
             }
+            // No further than was read, here too.
+            None if all && !self.gaps.is_empty() => format!("At least {read} {noun}"),
             None if all => format!("{read} {noun}"),
+            None if !self.gaps.is_empty() => format!("{shown} of at least {read} {noun}"),
             None => format!("{shown} of {read} {noun}"),
         };
 
@@ -2195,6 +2200,62 @@ mod tests {
         // Read whole, and the node is no problem any more.
         show(cx, &opened, Ok(without(vec![])));
         assert_eq!(about(cx, &opened), None);
+    }
+
+    /// A security page must not say "3 subjects" of a cluster whose bindings
+    /// it could not all read, and a User and a Group of one name are two.
+    #[gpui_kit::test]
+    fn subjects_are_counted_as_far_as_was_read_and_two_of_one_name_are_told_apart(
+        cx: &mut TestAppContext,
+    ) {
+        let subjects = || {
+            vec![
+                json!({ "kind": "User", "name": "alice", "namespace": null }),
+                json!({ "kind": "Group", "name": "alice", "namespace": null }),
+                json!({ "kind": "ServiceAccount", "name": "builder", "namespace": "payments" }),
+            ]
+        };
+        let opened = showing(cx, "access", Ok(subjects()));
+        assert_eq!(count(cx, &opened).as_deref(), Some("3 subjects"));
+        see(cx, &opened, |window, cx| {
+            // It is asked of the cluster: there are no namespaces to choose.
+            assert!(window.find_all_by_role(Role::ComboBox).is_empty());
+            let rows = window.find_all_by_role(Role::Row);
+            let group = rows
+                .iter()
+                .find(|row| row.label() == Some("alice, Group, —"));
+            let at = group.expect("a row for the group").bounds().center();
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+        let about = |cx: &mut TestAppContext| {
+            let said = peek(cx, &opened);
+            (
+                said.contains(&"Group".to_string()),
+                said.contains(&"User".to_string()),
+            )
+        };
+        assert_eq!(about(cx), (true, false));
+        // Read again: the pane is still about the group, not its namesake.
+        show(cx, &opened, Ok(Listed::from(subjects())));
+        assert_eq!(about(cx), (true, false));
+
+        let partly = Listed {
+            rows: subjects(),
+            gaps: vec![gap("the RoleBindings", "rolebindings is forbidden")],
+            ..Listed::default()
+        };
+        show(cx, &opened, Ok(partly));
+        assert_eq!(count(cx, &opened).as_deref(), Some("At least 3 subjects"));
+        see(cx, &opened, |window, cx| {
+            assert!(window.try_find("list-gap-0").is_some());
+            window.click("filter", cx);
+            window.input("builder", cx);
+        });
+        assert_eq!(
+            count(cx, &opened).as_deref(),
+            Some("1 of at least 3 subjects")
+        );
     }
 
     /// The pane says a few facts; the manifest says the rest. The list says
