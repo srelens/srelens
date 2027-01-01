@@ -44,11 +44,15 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, AnyElement, App, Context, Entity, ListState, Role, SharedString, Window};
+use gpui_kit::{
+    div, px, AnyElement, AnyView, App, Context, Entity, EventEmitter, ListState, Role,
+    SharedString, Window,
+};
 use serde_json::{Map, Value};
 use srelens_kube::contexts::ContextDto;
 use std::collections::{HashMap, HashSet};
 
+use crate::access::{Access, Subject};
 use crate::backend::{Backend, Clusters};
 use crate::components::{
     nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
@@ -111,9 +115,10 @@ pub struct Shell {
     /// The Logs screen while it is the page, with the cluster it is for and
     /// the pod it reads, if one was chosen there.
     logs: Option<(Reading, Entity<Logs>)>,
-    /// The manifest a reader asked for from a pane, shown in place of the
-    /// list it was asked from until they go back or turn elsewhere.
-    yaml: Option<Entity<Manifest>>,
+    /// What a reader asked for from a pane, shown in place of the list it
+    /// was asked from until they go back or turn elsewhere: a manifest, or
+    /// what a subject is granted.
+    over: Option<AnyView>,
     /// The next list opened takes the keyboard: it was asked for from a
     /// control that is gone by the time it is drawn.
     land: bool,
@@ -149,7 +154,7 @@ impl Shell {
             overview: None,
             reading: HashMap::new(),
             logs: None,
-            yaml: None,
+            over: None,
             land: false,
             closed: nav::GROUPS
                 .iter()
@@ -247,11 +252,29 @@ impl Shell {
         cx.notify();
     }
 
+    /// Show `view` in place of the list until the reader goes back.
+    fn cover<V>(&mut self, view: Entity<V>, window: &mut Window, cx: &mut Context<Self>)
+    where
+        V: Render + EventEmitter<Back>,
+    {
+        cx.subscribe_in(&view, window, |this, _, _: &Back, window, cx| {
+            this.over = None;
+            // The button pressed goes with what it was on.
+            if let Some((_, list)) = &this.list {
+                list.update(cx, |list, cx| list.focus(window, cx));
+            }
+            cx.notify();
+        })
+        .detach();
+        self.over = Some(view.into());
+        cx.notify();
+    }
+
     fn open(&mut self, screen: Option<&'static Screen>, cx: &mut Context<Self>) {
         self.screen = screen;
         // Asked for from the navigation, a screen is its list, not a
         // manifest left open on it.
-        self.yaml = None;
+        self.over = None;
         cx.notify();
     }
 
@@ -285,9 +308,10 @@ impl Shell {
         self.keep_logs(window, cx);
         let list = wanted.map(|(kind, asks, name)| ((kind.capability, asks, name), kind));
         if self.list.as_ref().map(|(of, _)| of) != list.as_ref().map(|(of, _)| of) {
-            // A manifest is of the list it was asked from: under another
-            // cluster's mark it would be read as that cluster's.
-            self.yaml = None;
+            // A manifest, or a subject's answer, is of the list it was
+            // asked from: under another cluster's mark it would be read as
+            // that cluster's.
+            self.over = None;
             // What a credential that may not list namespaces is shown.
             let declared = self.current().map(|cluster| cluster.namespace.clone());
             let declared = declared.unwrap_or_default();
@@ -316,17 +340,19 @@ impl Shell {
                         manifest.focus(window, cx);
                         manifest
                     });
-                    cx.subscribe_in(&manifest, window, |this, _, _: &Back, window, cx| {
-                        this.yaml = None;
-                        // And the button pressed goes with the manifest.
-                        if let Some((_, list)) = &this.list {
-                            list.update(cx, |list, cx| list.focus(window, cx));
-                        }
-                        cx.notify();
-                    })
-                    .detach();
-                    this.yaml = Some(manifest);
-                    cx.notify();
+                    this.cover(manifest, window, cx);
+                })
+                .detach();
+                // Permissions, pressed in the pane about a subject.
+                cx.subscribe_in(&list, window, |this, _, subject: &Subject, window, cx| {
+                    let access = cx.new(|cx| {
+                        let mut access = Access::new(subject.clone(), window, cx);
+                        access.load(cx);
+                        // The button pressed goes with the list.
+                        access.focus(window, cx);
+                        access
+                    });
+                    this.cover(access, window, cx);
                 })
                 .detach();
                 // Logs, pressed in the pane about a pod.
@@ -550,8 +576,8 @@ impl Shell {
             // A screen is the page's region and sets its own text in. A
             // manifest is shown in place of the list it was asked from,
             // which is kept as it was left.
-            (Read::Done(_), Some(_), Some(_)) if self.yaml.is_some() => {
-                v_flex().flex_1().min_h_0().children(self.yaml.clone())
+            (Read::Done(_), Some(_), Some(_)) if self.over.is_some() => {
+                v_flex().flex_1().min_h_0().children(self.over.clone())
             }
             (Read::Done(_), Some(_), Some(_)) if self.list.is_some() => v_flex()
                 .flex_1()
@@ -2981,6 +3007,330 @@ mod tests {
                 assert!(top.left() >= yaml.left() && top.right() <= yaml.right());
             });
         }
+    }
+
+    /// A cluster with two subjects, where what one is granted is what
+    /// `granted` says of its name.
+    fn a_cluster_with_subjects(
+        cx: &mut TestAppContext,
+        long: &'static str,
+        granted: impl Fn(&str) -> Value + Send + Sync + 'static,
+    ) -> Answered {
+        answering(cx, move |capability, input| match capability {
+            "k8s.rbacSubjects" => Ok(json!({ "unread": [], "subjects": [
+                { "kind": "User", "name": long, "namespace": null },
+                { "kind": "ServiceAccount", "name": "builder", "namespace": "payments" },
+            ] })),
+            "k8s.subjectAccess" => Ok(granted(input["name"].as_str().unwrap())),
+            _ => a_cluster(capability, input),
+        })
+    }
+
+    /// One binding that lets its subject do `verb` to pods.
+    fn may(verb: &str) -> Value {
+        json!({
+            "grants": [{
+                "kind": "ClusterRoleBinding", "name": "view-all", "namespace": null,
+                "roleKind": "ClusterRole", "roleName": "view", "roleState": "found", "matched": [],
+            }],
+            "permissions": [{
+                "namespace": null, "group": "", "resource": "pods", "resourceNames": [],
+                "url": null, "verbs": [{ "verb": verb, "grants": [0] }],
+            }],
+            "unread": [],
+        })
+    }
+
+    /// The navigation keeps the access screens in a group that starts shut.
+    fn open_the_access_explorer(cx: &mut TestAppContext, opened: &Opened) {
+        see(cx, opened, |window, cx| {
+            open_screen(window, "Access control, 5 kinds, closed", cx)
+        });
+        see(cx, opened, |window, cx| {
+            open_screen(window, "Access explorer", cx)
+        });
+        until(cx, opened, |window| pod_rows(window).len() == 2);
+    }
+
+    #[gpui_kit::test]
+    fn permissions_in_a_subjects_pane_shows_what_it_is_granted_in_place_of_the_list_and_back_returns(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = a_cluster_with_subjects(cx, "alice", |_| may("get"));
+        open_the_access_explorer(cx, &opened);
+        // The account is the last row.
+        press_in_its_pane(cx, &opened, "pane-access");
+        until(cx, &opened, |window| {
+            pod_rows(window) == ["pods, core, Whole cluster, get, —"]
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(called(window, "access-name").as_deref(), Some("builder"));
+            assert_eq!(
+                called(window, "access-of").as_deref(),
+                Some("ServiceAccount · payments · beta")
+            );
+            // In place of the list, on the screen it was opened from, with
+            // the keyboard: the button pressed went with the list.
+            assert_eq!(screen(window, "Access explorer").selected(), Some(true));
+            let focused = window.elements().into_iter();
+            let mut focused = focused.filter(|element| element.try_focused() == Ok(Some(true)));
+            let list = gpui_kit::ElementId::from("list");
+            assert!(
+                focused.any(|element| element.path().contains(&list)),
+                "the keyboard is nowhere in the permissions"
+            );
+        });
+        {
+            let asked = asked.lock().unwrap();
+            let of = |capability: &str| {
+                let mut asked = asked.iter().filter(|(one, _)| *one == capability);
+                asked.next().map(|(_, input)| input.clone()).unwrap()
+            };
+            // Of the cluster the subjects were read from, by what that was
+            // asked.
+            let (listed, access) = (of("k8s.rbacSubjects"), of("k8s.subjectAccess"));
+            assert_eq!(
+                access,
+                json!({
+                    "context": listed["context"], "kind": "ServiceAccount",
+                    "namespace": "payments", "name": "builder",
+                })
+            );
+        }
+
+        // Back: the subjects as they were left, not read again.
+        see(cx, &opened, |window, cx| window.click("access-back", cx));
+        see(cx, &opened, |window, _| {
+            assert!(window.within("page").try_find("access-name").is_none());
+            assert_eq!(pod_rows(window).len(), 2);
+            assert!(window.try_find("peek").is_some());
+        });
+        assert_eq!(how_often(&asked, "k8s.rbacSubjects"), 1);
+        assert_eq!(how_often(&asked, "k8s.subjectAccess"), 1);
+
+        // And it goes with the cluster it is of, as a manifest does.
+        see(cx, &opened, |window, cx| window.click("pane-access", cx));
+        until(cx, &opened, |window| {
+            called(window, "access-name").is_some()
+        });
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        until(cx, &opened, |window| pod_rows(window).len() == 2);
+        see(cx, &opened, |window, _| {
+            assert!(called(window, "access-name").is_none())
+        });
+    }
+
+    /// What one subject may do, under another's name, is the worst this
+    /// page could say. An answer still on its way when the reader turns to
+    /// somebody else has nowhere to land.
+    #[gpui_kit::test]
+    fn an_answer_about_one_subject_is_never_shown_under_another(cx: &mut TestAppContext) {
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let held = gate.clone();
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = a_cluster_with_subjects(cx, "alice", move |name| {
+            if name == "builder" {
+                // Held back until the reader has moved on.
+                let (open, turned) = &*held;
+                let wait = Duration::from_secs(20);
+                let open = open.lock().unwrap();
+                drop(
+                    turned
+                        .wait_timeout_while(open, wait, |open| !*open)
+                        .unwrap(),
+                );
+                return may("delete");
+            }
+            may("get")
+        });
+        open_the_access_explorer(cx, &opened);
+        press_in_its_pane(cx, &opened, "pane-access");
+        until(cx, &opened, |window| {
+            called(window, "access-name").is_some()
+        });
+        until(cx, &opened, |_| how_often(&asked, "k8s.subjectAccess") == 1);
+        // Back, and to alice, while the account's answer is on its way.
+        see(cx, &opened, |window, cx| window.click("access-back", cx));
+        see(cx, &opened, |window, cx| {
+            let rows = window.within("page").find_all_by_role(Role::Row);
+            let alice = rows
+                .iter()
+                .find(|row| row.label() == Some("alice, User, —"));
+            let at = alice.expect("listed").bounds().center();
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+        see(cx, &opened, |window, cx| window.click("pane-access", cx));
+        let hers = ["pods, core, Whole cluster, get, —"];
+        until(cx, &opened, |window| pod_rows(window) == hers);
+        // The account's answer arrives now.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        for _ in 0..30 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        see(cx, &opened, |window, _| {
+            assert_eq!(called(window, "access-name").as_deref(), Some("alice"));
+            assert_eq!(pod_rows(window), hers);
+        });
+    }
+
+    /// A subject's answer in the frame with the worst it can hold: a name
+    /// as long as a ServiceAccount's user name, the note a user is given,
+    /// several things unread, and hundreds of permissions with long groups,
+    /// many verbs and named objects.
+    #[gpui_kit::test]
+    fn what_a_subject_is_granted_stays_inside_the_page_whatever_it_holds(cx: &mut TestAppContext) {
+        const LONG: &str = "system:serviceaccount:ledger-reconciliation-and-reporting:ledger-reconciliation-worker-for-the-reporting-replica";
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        a_cluster_with_subjects(cx, LONG, |_| {
+            let verbs = [
+                "get",
+                "list",
+                "watch",
+                "create",
+                "update",
+                "patch",
+                "delete",
+                "deletecollection",
+                "impersonate",
+            ];
+            let verbs: Vec<Value> = verbs
+                .iter()
+                .map(|verb| json!({ "verb": verb, "grants": [0] }))
+                .collect();
+            let permission = |at: usize| {
+                json!({
+                    "namespace": "ledger-reconciliation-and-reporting",
+                    "group": "reconciliation.ledger.reporting.example.internal",
+                    "resource": format!("ledgerreconciliationreportingschedules-{at}/status"),
+                    "resourceNames": ["the-first-of-the-named-objects", "the-second-of-the-named-objects"],
+                    "url": null, "verbs": verbs,
+                })
+            };
+            let mut answer = may("get");
+            answer["permissions"] = (0..300).map(permission).collect();
+            answer["unread"] = json!([
+                { "kind": "Role", "reason": "roles.rbac.authorization.k8s.io is forbidden: User \"dev\" cannot list resource \"roles\" in API group \"rbac.authorization.k8s.io\" at the cluster scope", "namespaces": ["payments", "batch", "checkout"] },
+                { "kind": "ClusterRoleBinding", "reason": "the cluster did not answer in time", "namespaces": [] },
+                { "kind": "RoleBinding", "reason": "rolebindings is forbidden", "namespaces": [] },
+            ]);
+            answer
+        });
+        open_the_access_explorer(cx, &opened);
+        see(cx, &opened, |window, cx| {
+            window.click("filter", cx);
+            window.input("system:", cx);
+        });
+        until(cx, &opened, |window| pod_rows(window).len() == 1);
+        press_in_its_pane(cx, &opened, "pane-access");
+        until(cx, &opened, |window| called(window, "list-count").is_some());
+
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                let (back, name, of, shows, note) = (
+                    inside.find("access-back").bounds(),
+                    inside.find("access-name").bounds(),
+                    inside.find("access-of").bounds(),
+                    inside.find("access-shows").bounds(),
+                    inside.find("access-note").bounds(),
+                );
+                let gaps =
+                    ["list-gap-0", "list-gap-1", "list-gap-2"].map(|id| inside.find(id).bounds());
+                let (count, refresh, list, unread) = (
+                    inside.find("list-count").bounds(),
+                    inside.find("refresh").bounds(),
+                    inside.find("list").bounds(),
+                    inside.find("list-gaps").bounds(),
+                );
+                for one in [back, name, of, shows, note, count, refresh, list, unread] {
+                    assert!(
+                        one.left() >= page.left() && one.right() <= page.right(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                    assert!(
+                        one.top() >= page.top() && one.bottom() <= page.bottom(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+                // One row: back, who, and which list, none over another.
+                assert!(back.right() <= name.left(), "{wide}: {back:?} {name:?}");
+                assert!(name.right() <= of.left(), "{wide}: {name:?} {of:?}");
+                assert!(of.right() <= shows.left(), "{wide}: {of:?} {shows:?}");
+                assert!(name.size.width > px(100.), "{wide}: {name:?}");
+                assert!(name.size.height <= px(32.) && of.size.height <= px(32.));
+                // Then what the answer covers, the list's own head, what
+                // was not read, and the rows: each below the one before.
+                assert!(note.top() >= back.bottom(), "{wide}: {note:?} {back:?}");
+                assert!(count.top() >= note.bottom(), "{wide}: {count:?} {note:?}");
+                assert!(
+                    unread.top() >= count.bottom(),
+                    "{wide}: {unread:?} {count:?}"
+                );
+                assert_eq!(gaps[0].top(), unread.top(), "{wide}: the first is in view");
+                assert!(gaps[1].top() >= gaps[0].bottom() && gaps[2].top() >= gaps[1].bottom());
+                // With room, every notice is whole. Without, the notices
+                // give way and scroll, so that the rows keep some.
+                if tall > 800. {
+                    assert!(gaps[2].bottom() <= unread.bottom(), "{gaps:?} {unread:?}");
+                }
+                let rows = inside.find_all_by_role(Role::Row);
+                let rows = rows
+                    .iter()
+                    .filter(|row| row.label().is_some_and(|l| !l.is_empty()));
+                let rows: Vec<_> = rows.map(|row| row.bounds()).collect();
+                let (first, last) = (rows[0], rows[rows.len() - 1]);
+                assert!(
+                    first.top() >= unread.bottom(),
+                    "{wide}: {first:?} {unread:?}"
+                );
+                // The last row drawn is the one the page's foot cuts.
+                assert!(last.top() < page.bottom(), "{wide}: {last:?} {page:?}");
+                assert!(first.left() >= page.left(), "{wide}: {first:?} {page:?}");
+                assert_eq!(
+                    called(window, "list-count").as_deref(),
+                    Some("At least 300 permissions")
+                );
+                // The rows have room, and few of the hundreds are drawn.
+                let room = page.bottom() - first.top();
+                assert!(room > px(120.), "{wide}: {room:?} for the rows");
+                let drawn = pod_rows(window).len();
+                assert!((1..60).contains(&drawn), "{wide}: {drawn} rows drawn");
+            });
+        }
+        // At the smaller size the last notice is out of view, and the wheel
+        // brings it in: nothing unread goes unsaid.
+        see(cx, &opened, |window, cx| {
+            let last =
+                |window: &mut Window| window.within("page").find("list-gap-2-reason").bounds();
+            let unread = window.within("page").find("list-gaps").bounds();
+            assert!(
+                last(window).bottom() > unread.bottom(),
+                "{:?} {unread:?}",
+                last(window)
+            );
+            window.scroll(
+                "list-gap-0",
+                ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(
+                last(window).bottom() <= unread.bottom(),
+                "{:?} {unread:?}",
+                last(window)
+            );
+            assert!(
+                last(window).top() >= unread.top(),
+                "{:?} {unread:?}",
+                last(window)
+            );
+        });
     }
 
     /// A cluster with one pod, crash-looping, whose containers are an init

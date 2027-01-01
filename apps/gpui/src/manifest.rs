@@ -66,7 +66,8 @@ enum Read {
     Failed(String),
 }
 
-/// The reader asked to go back to the list the manifest was opened from.
+/// The reader asked to go back to the list that what is shown in its place
+/// was opened from: a manifest, or what a subject is granted.
 pub struct Back;
 
 /// One resource's manifest, in place of the list it was opened from.

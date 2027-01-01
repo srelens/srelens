@@ -2,6 +2,7 @@
 //! directly, built beside the Tauri app until every screen on the epic's list
 //! works here.
 
+pub mod access;
 pub mod backend;
 pub mod components;
 #[cfg(test)]

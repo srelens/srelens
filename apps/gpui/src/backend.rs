@@ -18,6 +18,24 @@ use srelens_kube::contexts::{ContextDto, ListContextsOut};
 
 use crate::kinds::{self, Kind};
 
+/// What `answer` says it could not list, each as a reader names it with
+/// why: the access capabilities answer with what they could read, and an
+/// `unread` of the kinds they could not. Such an answer is not all there is.
+pub fn gaps(answer: &Value) -> Vec<(String, String)> {
+    let unread = answer["unread"].as_array().into_iter().flatten();
+    let gap = |unread: &Value| {
+        let said = |key: &str| unread[key].as_str().unwrap_or_default();
+        let places = unread["namespaces"].as_array().into_iter().flatten();
+        let places: Vec<&str> = places.filter_map(Value::as_str).collect();
+        let what = match places[..] {
+            [] => format!("the {}s", said("kind")),
+            _ => format!("the {}s in {}", said("kind"), places.join(", ")),
+        };
+        (what, said("reason").to_string())
+    };
+    unread.map(gap).collect()
+}
+
 /// What a read of a list came back with.
 #[derive(Debug, Default, PartialEq)]
 pub struct Listed {
@@ -201,18 +219,7 @@ impl Backend {
             for (namespace, read) in reads {
                 let rows = read.await.and_then(|mut answer| {
                     listed.cut |= answer["truncated"] == true;
-                    // An answer that says what it could not list (the
-                    // access capabilities do) is not all there is.
-                    for unread in answer["unread"].as_array().into_iter().flatten() {
-                        let said = |key: &str| unread[key].as_str().unwrap_or_default();
-                        let places = unread["namespaces"].as_array().into_iter().flatten();
-                        let places: Vec<&str> = places.filter_map(Value::as_str).collect();
-                        let what = match places[..] {
-                            [] => format!("the {}s", said("kind")),
-                            _ => format!("the {}s in {}", said("kind"), places.join(", ")),
-                        };
-                        listed.gaps.push((what, said("reason").to_string()));
-                    }
+                    listed.gaps.extend(gaps(&answer));
                     match answer.get_mut(kind.answer).map(Value::take) {
                         Some(Value::Array(rows)) => Ok(rows),
                         _ => Err(format!(

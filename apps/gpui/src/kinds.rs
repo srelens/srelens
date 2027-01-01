@@ -653,6 +653,67 @@ pub static SUBJECTS: Kind = Kind {
     facts: &[],
 };
 
+/// What a subject may do, as the access explorer shows it once one is
+/// picked: a row for each resource in each place ([`crate::access::permissions`]).
+/// No capability lists it: whoever shows the list gives it its rows.
+pub static PERMISSIONS: Kind = Kind {
+    screen: "",
+    title: "Permissions",
+    one: "permission",
+    many: "permissions",
+    capability: "",
+    answer: "",
+    namespaced: false,
+    derived: None,
+    manifest: None,
+    columns: &[
+        plain("name", "Resource", 220.),
+        plain("group", "API group", 160.),
+        plain("scope", "Scope", 160.),
+        plain("verbs", "Verbs", 260.),
+        plain("names", "Only named", 180.),
+    ],
+    facts: &[plain("via", "Granted by", 0.)],
+};
+
+/// The bindings that name a subject, or a group it is in
+/// ([`crate::access::bindings`]).
+pub static BINDINGS: Kind = Kind {
+    title: "Bindings",
+    one: "binding",
+    many: "bindings",
+    screen: "",
+    capability: "",
+    answer: "",
+    namespaced: false,
+    derived: None,
+    manifest: None,
+    columns: &[
+        plain("name", "Binding", 220.),
+        plain("kind", "Kind", 170.),
+        plain("scope", "Scope", 160.),
+        plain("role", "Role", 220.),
+        // A binding to a role that is not there grants nothing, and one to
+        // a role that could not be read grants nobody knows what.
+        worded("roleState", "Role's rules", 280., |row| {
+            match text(row, "roleState") {
+                "found" => ("Read".to_string(), None),
+                "missing" => (
+                    "No such role, so it grants nothing".to_string(),
+                    Some(Tone::Warning),
+                ),
+                "unread" => (
+                    "Could not be read, so what it grants is not known".to_string(),
+                    Some(Tone::Warning),
+                ),
+                other => (other.to_string(), None),
+            }
+        }),
+        plain("through", "Through", 260.),
+    ],
+    facts: &[],
+};
+
 /// What is wrong in the cluster: no capability's answer, but what the pods,
 /// the nodes and the events add up to ([`crate::problems`]), shown as a list
 /// like any other. Worst first, which is the order it is worked out in.

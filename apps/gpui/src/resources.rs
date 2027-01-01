@@ -53,6 +53,7 @@ use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
@@ -66,6 +67,7 @@ use gpui_kit::{
 use serde_json::Value;
 use std::hash::{Hash as _, Hasher as _};
 
+use crate::access::Subject;
 use crate::backend::{Backend, Listed};
 use crate::components::{
     Chosen, ErrorNotice, Facts, NamespacePicker, ReadFailure, SidePane, StateLine, StatusMark,
@@ -114,8 +116,9 @@ impl Row {
         let named = |key: &str| resource.get(key).and_then(Value::as_str);
         let mut id = std::hash::DefaultHasher::new();
         // The kind too, where a row says one: a User and a Group can share
-        // a name.
-        (named("kind"), named("namespace"), named("name")).hash(&mut id);
+        // a name. And a row that is no object says what tells it apart.
+        let its = (named("kind"), named("namespace"), named("name"));
+        (named("key"), its).hash(&mut id);
         Self {
             id: id.finish(),
             // A line apart, so no filter matches across two cells.
@@ -141,6 +144,8 @@ struct Picked {
     logs: Option<Target>,
     /// What its manifest is asked for by, where it has one.
     yaml: Option<Of>,
+    /// A subject's own: who is asked about.
+    access: Option<Subject>,
 }
 
 impl Picked {
@@ -158,6 +163,9 @@ impl Picked {
                 .then(|| Target::of("", "", &row.resource))
                 .flatten(),
             yaml: Of::row(kind, "", "", &row.resource),
+            access: (kind.screen == "access")
+                .then(|| Subject::row("", "", &row.resource))
+                .flatten(),
         }
     }
 }
@@ -319,6 +327,9 @@ impl TableDelegate for Rows {
     }
 }
 
+/// The least height of the table: its heading and four rows.
+const TABLE_LEAST: f32 = 160.;
+
 pub struct ResourceList {
     kind: &'static Kind,
     /// The name the cluster is listed under: what the reader is told.
@@ -331,6 +342,8 @@ pub struct ResourceList {
     declared: String,
     /// How many reads were asked for: an answer to any but the last is late.
     asked: usize,
+    /// Whether its keeper reads for it ([`Self::fed`]).
+    fed: bool,
     read: Read,
     /// The chosen namespaces the rows shown are missing, each with why.
     unread: Vec<(String, String)>,
@@ -392,6 +405,14 @@ impl EventEmitter<Of> for ResourceList {}
 
 /// The reader asked for the log of a pod, from its pane.
 impl EventEmitter<Target> for ResourceList {}
+
+/// "Permissions", pressed in the pane about a subject.
+impl EventEmitter<Subject> for ResourceList {}
+
+/// A list that is given its rows asks whoever gives them to read again.
+pub struct Reload;
+
+impl EventEmitter<Reload> for ResourceList {}
 
 impl ResourceList {
     /// The screen for `kind` in `cluster`, saying its rows are being read.
@@ -458,6 +479,7 @@ impl ResourceList {
             chosen: chosen.to_vec(),
             declared: String::new(),
             asked: 0,
+            fed: false,
             unread: Vec::new(),
             cut: false,
             gaps: Vec::new(),
@@ -467,6 +489,19 @@ impl ResourceList {
             picked: None,
             filter,
         }
+    }
+
+    /// A list that does not read for itself: its keeper reads, and gives it
+    /// the rows with [`Self::loaded`].
+    pub fn fed(mut self) -> Self {
+        self.fed = true;
+        self
+    }
+
+    /// A read is on its way, as the keeper of a list that is given its
+    /// rows says when it begins one.
+    pub fn reading(&mut self, cx: &mut Context<Self>) {
+        self.begin(cx);
     }
 
     /// The namespace the cluster's kubeconfig entry declares, if it does.
@@ -541,6 +576,9 @@ impl ResourceList {
 
     /// Ask the backend for the rows of the chosen namespaces.
     fn read(&mut self, cx: &mut Context<Self>) {
+        if self.fed {
+            return cx.emit(Reload);
+        }
         let read = self.begin(cx);
         let listed = cx
             .global::<Backend>()
@@ -704,7 +742,8 @@ impl Render for ResourceList {
                     false => format!("{count} · {shown} shown"),
                 }
             }
-            // No further than was read, here too.
+            // No further than was read, here too: and none read is not none.
+            None if read == 0 && !self.gaps.is_empty() => format!("No {} read", kind.many),
             None if all && !self.gaps.is_empty() => format!("At least {read} {noun}"),
             None if all => format!("{read} {noun}"),
             None if !self.gaps.is_empty() => format!("{shown} of at least {read} {noun}"),
@@ -792,11 +831,24 @@ impl Render for ResourceList {
                         .px_5()
                         .child(StateLine::new("list-count", count))
                 }))
-                .children(
-                    Unread::each("list-gap", &self.gaps)
-                        .into_iter()
-                        .map(|gap| div().flex_none().px_5().child(gap)),
-                )
+                // Every notice whole while the page has the room. When it
+                // has not, they give way and scroll: the rows keep some.
+                .children((!self.gaps.is_empty()).then(|| {
+                    div()
+                        .id("list-gaps")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink(1.)
+                        .min_h(px(48.))
+                        .child(
+                            v_flex()
+                                .gap_3()
+                                .px_5()
+                                .children(Unread::each("list-gap", &self.gaps))
+                                .overflow_y_scrollbar(),
+                        )
+                }))
                 // Or the newest of these reads as the newest there is, and a
                 // filter that finds nothing as nothing to find. On a line of
                 // its own: the heading's row has no room for a sentence.
@@ -816,7 +868,8 @@ impl Render for ResourceList {
                     div()
                         .flex()
                         .flex_1()
-                        .min_h_0()
+                        // The heading and a few rows, whatever is above.
+                        .min_h(px(TABLE_LEAST))
                         .border_t_1()
                         .border_color(cx.theme().border)
                         .child(
@@ -859,8 +912,21 @@ impl Render for ResourceList {
                                     .label("YAML")
                                     .on_click(ask)
                             });
+                            let access = picked.access.clone().map(|subject| {
+                                let subject = Subject {
+                                    asks: self.asks.clone(),
+                                    cluster: cluster.to_string(),
+                                    ..subject
+                                };
+                                let ask = cx.listener(move |_, _, _, cx| cx.emit(subject.clone()));
+                                Button::new("pane-access")
+                                    .outline()
+                                    .label("Permissions")
+                                    .on_click(ask)
+                            });
                             // Each its own width, not the pane's.
                             let more = h_flex().gap_2().children(yaml).children(logs);
+                            let more = more.children(access);
                             SidePane::new("peek", picked.name.clone(), picked.about.clone(), close)
                                 // Whole, on as many lines as it takes.
                                 .children(picked.note.clone().map(Label::new))
@@ -899,9 +965,10 @@ mod tests {
     };
     use serde_json::{json, Value};
 
-    use super::{phrase, refused, Of, ResourceList, Target};
+    use super::{phrase, refused, Of, Reload, ResourceList, Subject, Target};
     use crate::backend::Listed;
     use crate::components::Chosen;
+    use crate::fixtures::backend_answering;
     use crate::fixtures::{backend_listing_kinds, event, pod};
     use crate::kinds;
 
@@ -1987,6 +2054,8 @@ mod tests {
         see(cx, &opened, |window, _| assert!(offered(window).is_empty()));
         assert_eq!(picker(cx).expanded(), Some(false));
         assert_eq!(picker(cx).focused(), Some(true));
+        // Refresh is there once the read the last choice began is back.
+        until(cx, &opened, |window| window.try_find("refresh").is_some());
         press(cx, "tab");
         see(cx, &opened, |window, _| {
             assert_eq!(window.find("refresh").focused(), Some(true))
@@ -2317,6 +2386,129 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert!(window.try_find("peek").is_some());
             assert!(window.try_find("pane-yaml").is_none());
+        });
+    }
+
+    /// The permissions of a subject are one answer's, with its bindings:
+    /// the list that shows them does not read, it asks its keeper to. And
+    /// a resource is a row again for each place it may be acted on in.
+    #[gpui_kit::test]
+    fn a_list_given_its_rows_asks_its_keeper_to_read_and_tells_rows_of_one_name_apart(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.set_global(backend_answering(|_, _| {
+                Err("the list read for itself".into())
+            }))
+        });
+        let mut list = None;
+        let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let kind = &kinds::PERMISSIONS;
+                ResourceList::new(kind, "kind-demo", "kind-demo", &[], window, cx).fed()
+            });
+            list = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let opened: Opened = (window, list.unwrap());
+        let asked = Rc::new(RefCell::new(0));
+        let count_it = asked.clone();
+        cx.update(|cx| {
+            cx.subscribe(&opened.1, move |_, _: &Reload, _| {
+                *count_it.borrow_mut() += 1
+            })
+            .detach()
+        });
+        see(cx, &opened, |window, cx| {
+            opened.1.update(cx, |list, cx| list.load(window, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(*asked.borrow(), 1);
+        see(cx, &opened, |window, _| {
+            let said = label(window, "page-state").unwrap_or_default();
+            assert!(said.starts_with("Reading"), "{said}");
+        });
+
+        let permission = |scope: &str, names: &str| {
+            json!({
+                "key": format!("{scope}/{names}"), "name": "pods", "group": "core",
+                "scope": scope, "verbs": "get", "names": names, "via": "RoleBinding one, Role r: get",
+            })
+        };
+        let both = || {
+            vec![
+                permission("Whole cluster", ""),
+                permission("payments", "api"),
+            ]
+        };
+        show(cx, &opened, Ok(Listed::from(both())));
+        assert_eq!(count(cx, &opened).as_deref(), Some("2 permissions"));
+        see(cx, &opened, |window, cx| {
+            let rows = window.find_all_by_role(Role::Row);
+            let second = rows
+                .iter()
+                .find(|row| row.label() == Some("pods, core, payments, get, api"));
+            let at = second.expect("a row for the namespace").bounds().center();
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+        let named = |cx: &mut TestAppContext| peek(cx, &opened).contains(&"api".to_string());
+        assert!(named(cx), "{:?}", peek(cx, &opened));
+        // Given its rows again, the pane is still about the second.
+        show(cx, &opened, Ok(Listed::from(both())));
+        assert!(named(cx), "{:?}", peek(cx, &opened));
+
+        see(cx, &opened, |window, cx| window.click("refresh", cx));
+        cx.run_until_parked();
+        assert_eq!(*asked.borrow(), 2);
+    }
+
+    /// The pane about a subject is where a reader asks what it may do. The
+    /// list says who of which cluster is meant; whoever holds the list
+    /// shows the answer.
+    #[gpui_kit::test]
+    fn a_subjects_pane_offers_what_it_is_granted_where_it_can_be_asked_about(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(
+            cx,
+            "access",
+            Ok(vec![
+                json!({ "kind": "ServiceAccount", "name": "builder", "namespace": "payments" }),
+                json!({ "kind": "ServiceAccount", "name": "stray", "namespace": null }),
+            ]),
+        );
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let record = asked.clone();
+        cx.update(|cx| {
+            cx.subscribe(&opened.1, move |_, subject: &Subject, _| {
+                record.borrow_mut().push(subject.clone())
+            })
+            .detach()
+        });
+        pick(cx, &opened, "builder");
+        see(cx, &opened, |window, cx| {
+            assert_eq!(label(window, "pane-access").as_deref(), Some("Permissions"));
+            // A subject is no object of the cluster's: it has no manifest.
+            assert!(window.try_find("pane-yaml").is_none());
+            window.click("pane-access", cx);
+        });
+        assert_eq!(
+            *asked.borrow(),
+            [Subject {
+                asks: "kind-demo".into(),
+                cluster: "kind-demo".into(),
+                kind: "ServiceAccount".into(),
+                namespace: "payments".into(),
+                name: "builder".into(),
+            }]
+        );
+        // An account in no namespace is nobody to ask about.
+        pick(cx, &opened, "stray");
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("peek").is_some());
+            assert!(window.try_find("pane-access").is_none());
         });
     }
 
