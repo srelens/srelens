@@ -922,7 +922,21 @@ impl Render for Shell {
                     // In the middle of the bar, as the design draws it.
                     .child(div().flex_1())
                     .child(div().w(px(460.)).flex_shrink(1.).child(go_to))
-                    .child(div().flex_1()),
+                    .child(div().flex_1())
+                    // What is wrong with the cluster shown, from any screen.
+                    .children(self.current().is_some().then(|| {
+                        Button::new("title-problems")
+                            .ghost()
+                            .small()
+                            .icon(IconName::TriangleAlert)
+                            .tooltip("Problems")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut screens = nav::GROUPS.iter().flat_map(|g| g.screens);
+                                this.land = true;
+                                this.open(screens.find(|screen| screen.id == "problems"), cx);
+                            }))
+                    }))
+                    .child(div().w_2()),
             )
             .child(
                 h_flex()
@@ -1229,6 +1243,7 @@ mod tests {
                     // combobox no name of its own, here as in the namespace
                     // picker; the group around it says what it is.
                     (Role::ComboBox, String::new()),
+                    button("Problems"),
                     button("alpha"),
                     button("beta"),
                     button("Home"),
@@ -1239,8 +1254,9 @@ mod tests {
                 ]
             );
 
-            // Round again to the search, then on to the first cluster, and
-            // choose it.
+            // Round again to the search, then past Problems to the first
+            // cluster, and choose it.
+            tab(window);
             tab(window);
             assert_eq!(window.find("rail-0").focused(), Some(true));
             // A press is the key going down and coming up again.
@@ -1494,9 +1510,9 @@ mod tests {
             .map(|ix| cluster("/k/config", &format!("cluster-{ix:02}")))
             .collect();
         let opened = opened_with(cx, Map::new(), Ok(many));
-        // After the title bar's search the rail is next in the Tab order, a
-        // mark at a time.
-        for _ in 0..41 {
+        // After the title bar's search and its Problems button the rail is
+        // next in the Tab order, a mark at a time.
+        for _ in 0..42 {
             see(cx, &opened, |window, cx| {
                 window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
             });
@@ -1778,9 +1794,9 @@ mod tests {
                 window.dispatch_keystroke(key, cx);
             })
         };
-        // Past the search, both clusters and Home to the navigation, which
-        // is one stop.
-        for _ in 0..5 {
+        // Past the title bar's two stops, both clusters and Home to the
+        // navigation, which is one stop.
+        for _ in 0..6 {
             key("tab");
         }
         key("home");
@@ -2967,6 +2983,22 @@ mod tests {
             assert_eq!(window.find("rail-0").selected(), Some(true));
             // The screen stays: it is the other cluster's services now.
             assert_eq!(tabs(window), ["Services"]);
+        });
+    }
+
+    /// The title bar's way to what is wrong, from any screen.
+    #[gpui_kit::test]
+    fn problems_in_the_title_bar_opens_the_problems_of_the_cluster_shown(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let _asked = answering(cx, a_cluster);
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        see(cx, &opened, |window, cx| {
+            assert_eq!(window.find("title-problems").label(), Some("Problems"));
+            window.click("title-problems", cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Problems"]);
+            assert_eq!(screen(window, "Problems").selected(), Some(true));
         });
     }
 
