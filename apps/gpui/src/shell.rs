@@ -914,6 +914,15 @@ impl Shell {
             // The cluster's name and no word about a connection: nothing
             // holds one open yet, so there is none to report.
             bar = bar.left(Label::new(self.mark(cluster, cx).name).text_xs());
+            // The namespaces a reader chose for it, which its lists are of.
+            // Kept by what the cluster is asked by.
+            let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
+            let chosen = self.scopes.get(asks).map(Vec::as_slice);
+            let of = match chosen.unwrap_or_default() {
+                [] => "all".to_string(),
+                chosen => crate::backend::phrase(chosen),
+            };
+            bar = bar.left(quiet(format!("Namespaces: {of}").into()));
         }
         if let Some(reason) = &self.settings_problem {
             let text = SharedString::from(format!(
@@ -2082,14 +2091,30 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 drawn(window, "status"),
-                ["beta", "2 clusters in the kubeconfigs"]
+                ["beta", "Namespaces: all", "2 clusters in the kubeconfigs"]
+            );
+        });
+        // The namespaces a reader chose for the cluster, which every list
+        // of it is of.
+        cx.update(|cx| {
+            opened.1.update(cx, |shell, cx| {
+                let asks = shell.current().unwrap().name.clone();
+                let chosen = ["payments", "checkout"].map(String::from);
+                shell.scopes.insert(asks, chosen.to_vec());
+                cx.notify();
+            })
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                drawn(window, "status")[1],
+                "Namespaces: payments and checkout"
             );
         });
         let one = opened_with(cx, Map::new(), Ok(vec![cluster("/k/config", "alpha")]));
         see(cx, &one, |window, _| {
             assert_eq!(
                 drawn(window, "status"),
-                ["alpha", "1 cluster in the kubeconfigs"]
+                ["alpha", "Namespaces: all", "1 cluster in the kubeconfigs"]
             );
         });
     }
@@ -2332,6 +2357,10 @@ mod tests {
         until(cx, &opened, |window| !pod_rows(window).is_empty());
         choose(cx, &opened, "a-namespace");
         until(cx, &opened, |_| last() == ("deployments", chose.clone()));
+        // The status bar says so as soon as it is chosen.
+        see(cx, &opened, |window, _| {
+            assert_eq!(drawn(window, "status")[1], "Namespaces: a-namespace");
+        });
 
         // Another kind of that cluster opens on what was chosen, and is not
         // read for every namespace first.
