@@ -3502,7 +3502,7 @@ mod tests {
         // The account is the last row.
         press_in_its_pane(cx, &opened, "pane-access");
         until(cx, &opened, |window| {
-            pod_rows(window) == ["pods, core, Whole cluster, get, —"]
+            pod_rows(window) == ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
         });
         see(cx, &opened, |window, _| {
             assert_eq!(called(window, "access-name").as_deref(), Some("builder"));
@@ -3602,7 +3602,7 @@ mod tests {
             window.pointer_up(at, MouseButton::Left, cx);
         });
         see(cx, &opened, |window, cx| window.click("pane-access", cx));
-        let hers = ["pods, core, Whole cluster, get, —"];
+        let hers = ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"];
         until(cx, &opened, |window| pod_rows(window) == hers);
         // The account's answer arrives now.
         *gate.0.lock().unwrap() = true;

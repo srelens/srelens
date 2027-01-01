@@ -245,6 +245,19 @@ fn scope(of: &Value) -> &str {
     }
 }
 
+/// The verbs the design's matrix gives a column each: the ones a reader
+/// looks for first. Any other is named in a column of its own.
+pub const MATRIX: [&str; 6] = ["get", "list", "watch", "create", "update", "delete"];
+
+/// A resource as kubectl names it: `pods/exec`, `leases.coordination.k8s.io`,
+/// `deployments.apps/scale`.
+fn resource_name(group: &str, resource: &str) -> String {
+    let (plural, sub) = resource.split_once('/').unwrap_or((resource, ""));
+    let dot = if group.is_empty() { "" } else { "." };
+    let slash = if sub.is_empty() { "" } else { "/" };
+    format!("{plural}{dot}{group}{slash}{sub}")
+}
+
 /// The permissions of an answer, each as a row of [`crate::kinds::PERMISSIONS`].
 pub fn permissions(answer: &Value) -> Vec<Value> {
     let grants: Vec<&Value> = each(answer, "grants").collect();
@@ -274,6 +287,28 @@ pub fn permissions(answer: &Value) -> Vec<Value> {
             ))
         });
         let via: Vec<String> = via.collect();
+        // The roles that grant it, once each, in the order of their bindings.
+        let mut roles: Vec<String> = Vec::new();
+        for grant in by
+            .keys()
+            .filter_map(|at| grants.get(usize::try_from(*at).ok()?))
+        {
+            let role = format!("{} {}", text(grant, "roleKind"), text(grant, "roleName"));
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+        // "*" is every verb: each of the matrix's, and whatever else there is.
+        let every = verbs.contains(&"*");
+        let mark = |verb: &str| match every || verbs.contains(&verb) {
+            true => "✓",
+            false => "–",
+        };
+        let other: Vec<&str> = verbs
+            .iter()
+            .filter(|verb| !MATRIX.contains(verb))
+            .copied()
+            .collect();
         let (url, group, resource) = (
             text(permission, "url"),
             text(permission, "group"),
@@ -284,17 +319,18 @@ pub fn permissions(answer: &Value) -> Vec<Value> {
             // What tells it from every other row: a resource is named again
             // for another place, and again for a few objects of it.
             "key": format!("{place}\n{group}\n{resource}\n{url}\n{}", names.join("\n")),
-            "name": if url.is_empty() { resource } else { url },
-            // As the role writes it, a wildcard too. A URL is in none: said
-            // so, or a rule for every URL reads as one for every resource.
-            "group": match (url, group) {
-                ("", "") => "core",
-                ("", group) => group,
-                _ => "URL path",
+            // As the role writes it, a wildcard too. A URL is said to be
+            // one, or a rule for every URL reads as one for every resource.
+            "name": match url {
+                "" => resource_name(group, resource),
+                url => format!("URL {url}"),
             },
+            "get": mark("get"), "list": mark("list"), "watch": mark("watch"),
+            "create": mark("create"), "update": mark("update"), "delete": mark("delete"),
+            "other": other.join(", "),
             "scope": scope(permission),
-            "verbs": verbs.join(", "),
             "names": names.join(", "),
+            "by": roles.join(", "),
             "via": via.join("; "),
         })
     };
@@ -486,31 +522,49 @@ mod tests {
         assert_eq!(
             shown(&PERMISSIONS, &permissions(&builder)),
             [
-                // In the answer's order: a URL before the resources.
+                // In the answer's order: a URL before the resources. A rule
+                // about a URL says it is one, so a "*" among the URLs is not
+                // read as every resource.
                 [
-                    "/metrics",
-                    // A rule about a URL is of no API group, and a "*" among
-                    // the URLs is not every resource: the row says which.
-                    "URL path",
-                    "Whole cluster",
-                    "get",
+                    "URL /metrics",
+                    "✓",
+                    "–",
+                    "–",
+                    "–",
+                    "–",
+                    "–",
                     "—",
+                    "Whole cluster",
+                    "—",
+                    "ClusterRole view",
                     "ClusterRoleBinding view-all, ClusterRole view: get"
                 ],
                 [
                     "pods",
-                    "core",
-                    "Whole cluster",
-                    "get, list",
+                    "✓",
+                    "✓",
+                    "–",
+                    "–",
+                    "–",
+                    "–",
                     "—",
+                    "Whole cluster",
+                    "—",
+                    "ClusterRole view",
                     "ClusterRoleBinding view-all, ClusterRole view: get, list"
                 ],
                 [
-                    "deployments",
-                    "apps",
+                    "deployments.apps",
+                    "✓",
+                    "–",
+                    "–",
+                    "–",
+                    "✓",
+                    "–",
+                    "—",
                     "payments",
-                    "get, update",
                     "api, web",
+                    "Role editor",
                     "RoleBinding edit-here, Role editor: get, update"
                 ],
             ]
@@ -554,6 +608,85 @@ mod tests {
                 "No such role, so it grants nothing",
                 "User alice"
             ]]
+        );
+    }
+
+    /// The design's matrix: a resource a row, and a column for each verb a
+    /// reader looks for first, so "can it delete" is read down one column.
+    #[test]
+    fn a_permission_is_a_row_of_the_verbs_it_allows_named_as_kubectl_names_it() {
+        let permission = |group: &str, resource: &str, url: Option<&str>, verbs: &[&str]| {
+            let verbs: Vec<Value> = verbs
+                .iter()
+                .map(|verb| json!({ "verb": verb, "grants": [0] }))
+                .collect();
+            json!({
+                "namespace": "payments", "group": group, "resource": resource,
+                "resourceNames": [], "url": url, "verbs": verbs,
+            })
+        };
+        let answer = json!({
+            "grants": [
+                { "kind": "RoleBinding", "name": "workers", "namespace": "payments",
+                  "roleKind": "Role", "roleName": "ledger-worker", "roleState": "found", "matched": [] },
+            ],
+            "permissions": [
+                permission("", "secrets", None, &["get"]),
+                permission("coordination.k8s.io", "leases", None, &["get", "list", "watch", "create", "update", "patch"]),
+                permission("", "pods/exec", None, &["create"]),
+                permission("batch", "jobs", None, &["*"]),
+                permission("", "", Some("/metrics"), &["get"]),
+                permission("*", "*", None, &["deletecollection", "delete"]),
+            ],
+            "unread": [],
+        });
+        let rows = shown(&PERMISSIONS, &permissions(&answer));
+        let cells: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|row| row[..8].iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                //  resource                      get  list watch create update delete other
+                ["secrets", "✓", "–", "–", "–", "–", "–", "—"],
+                [
+                    "leases.coordination.k8s.io",
+                    "✓",
+                    "✓",
+                    "✓",
+                    "✓",
+                    "✓",
+                    "–",
+                    "patch"
+                ],
+                ["pods/exec", "–", "–", "–", "✓", "–", "–", "—"],
+                // Every verb is each of these, and whatever else there is.
+                ["jobs.batch", "✓", "✓", "✓", "✓", "✓", "✓", "*"],
+                // Not a resource: a rule for every URL is not one for every
+                // resource, and the row says which it is.
+                ["URL /metrics", "✓", "–", "–", "–", "–", "–", "—"],
+                ["*.*", "–", "–", "–", "–", "–", "✓", "deletecollection"],
+            ]
+        );
+        // The roles that grant it, once each, as the design's last column.
+        assert_eq!(rows[0][10], "Role ledger-worker");
+        let headings: Vec<&str> = PERMISSIONS.columns.iter().map(|c| c.heading).collect();
+        assert_eq!(
+            headings,
+            [
+                "Resource",
+                "get",
+                "list",
+                "watch",
+                "create",
+                "update",
+                "delete",
+                "Other verbs",
+                "Scope",
+                "Only named",
+                "Granted by"
+            ]
         );
     }
 
@@ -708,7 +841,10 @@ mod tests {
                 called(window, "list-count").as_deref(),
                 Some("1 permission")
             );
-            assert_eq!(rows(window), ["pods, core, Whole cluster, get, list, —"]);
+            assert_eq!(
+                rows(window),
+                ["pods, ✓, ✓, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+            );
         });
 
         turn_to(cx, &opened, "Bindings");
@@ -731,7 +867,7 @@ mod tests {
         until(cx, &opened, |_| asked.lock().unwrap().len() == 2);
         turn_to(cx, &opened, "Permissions");
         until(cx, &opened, |window| {
-            rows(window) == ["pods, core, Whole cluster, get, —"]
+            rows(window) == ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
         });
         assert_eq!(asked.lock().unwrap().len(), 2);
     }
@@ -828,7 +964,10 @@ mod tests {
         let opened = open(cx, subject("ServiceAccount", "payments", "builder"));
         read(cx, &opened);
         see(cx, &opened, |window, _| {
-            assert_eq!(rows(window), ["pods, core, Whole cluster, get, —"])
+            assert_eq!(
+                rows(window),
+                ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+            )
         });
         // The answer to a time of asking that is not the last.
         let late = answer(&["delete"], json!([]));
@@ -838,7 +977,10 @@ mod tests {
                 .update(cx, |access, cx| access.arrived(0, Ok(late), cx))
         });
         see(cx, &opened, |window, _| {
-            assert_eq!(rows(window), ["pods, core, Whole cluster, get, —"])
+            assert_eq!(
+                rows(window),
+                ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+            )
         });
 
         read(cx, &opened);
@@ -855,7 +997,7 @@ mod tests {
             window.click("retry", cx);
         });
         until(cx, &opened, |window| {
-            rows(window) == ["pods, core, Whole cluster, list, —"]
+            rows(window) == ["pods, –, ✓, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
         });
         assert_eq!(asked.lock().unwrap().len(), 3);
     }
@@ -896,7 +1038,8 @@ mod tests {
         assert_eq!(
             shown(&PERMISSIONS, &rows)[2],
             [
-                "*", "*", "payments", "get, *", "api",
+                // Every verb is each of the matrix's, and named beside them.
+                "*.*", "✓", "✓", "✓", "✓", "✓", "✓", "*", "payments", "api", "ClusterRole admin",
                 "ClusterRoleBinding one, ClusterRole admin: get, *; ClusterRoleBinding two, ClusterRole admin: *"
             ]
         );

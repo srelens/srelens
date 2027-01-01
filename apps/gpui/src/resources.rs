@@ -2416,8 +2416,8 @@ mod tests {
 
         let permission = |scope: &str, names: &str| {
             json!({
-                "key": format!("{scope}/{names}"), "name": "pods", "group": "core",
-                "scope": scope, "verbs": "get", "names": names, "via": "RoleBinding one, Role r: get",
+                "key": format!("{scope}/{names}"), "name": "pods", "get": "✓", "by": "Role r",
+                "scope": scope, "names": names, "via": "RoleBinding one, Role r: get",
             })
         };
         let both = || {
@@ -2430,9 +2430,9 @@ mod tests {
         assert_eq!(count(cx, &opened).as_deref(), Some("2 permissions"));
         see(cx, &opened, |window, cx| {
             let rows = window.find_all_by_role(Role::Row);
-            let second = rows
-                .iter()
-                .find(|row| row.label() == Some("pods, core, payments, get, api"));
+            let second = rows.iter().find(|row| {
+                row.label() == Some("pods, ✓, —, —, —, —, —, —, payments, api, Role r")
+            });
             let at = second.expect("a row for the namespace").bounds().center();
             window.pointer_down(at, MouseButton::Left, cx);
             window.pointer_up(at, MouseButton::Left, cx);
