@@ -278,9 +278,24 @@ impl TableDelegate for Rows {
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let (text, tone) = self.row(row_ix).cells[col_ix].clone();
+        // A verb of a matrix: the cell is called the verb, and what is
+        // drawn is the design's mark for allowed or not.
+        if let Some(allowed) = self.kind.columns[col_ix].marked(&text) {
+            let theme = cx.theme();
+            let mark = match allowed {
+                true => div()
+                    .id("verb-allowed")
+                    .child(Icon::new(IconName::Check).text_color(theme.success)),
+                false => div()
+                    .id("verb-not")
+                    .text_color(theme.muted_foreground)
+                    .child("–"),
+            };
+            return mark.test_support().into_any_element();
+        }
         match tone {
             Some(tone) => StatusMark::new(text, tone).into_any_element(),
             None => div().truncate().child(text).into_any_element(),
@@ -2416,7 +2431,7 @@ mod tests {
 
         let permission = |scope: &str, names: &str| {
             json!({
-                "key": format!("{scope}/{names}"), "name": "pods", "get": "✓", "by": "Role r",
+                "key": format!("{scope}/{names}"), "name": "pods", "get": "get", "by": "Role r",
                 "scope": scope, "names": names, "via": "RoleBinding one, Role r: get",
             })
         };
@@ -2430,9 +2445,9 @@ mod tests {
         assert_eq!(count(cx, &opened).as_deref(), Some("2 permissions"));
         see(cx, &opened, |window, cx| {
             let rows = window.find_all_by_role(Role::Row);
-            let second = rows.iter().find(|row| {
-                row.label() == Some("pods, ✓, —, —, —, —, —, —, payments, api, Role r")
-            });
+            let second = rows
+                .iter()
+                .find(|row| row.label() == Some("pods, payments, api, get, —, —, —, —, —, Role r"));
             let at = second.expect("a row for the namespace").bounds().center();
             window.pointer_down(at, MouseButton::Left, cx);
             window.pointer_up(at, MouseButton::Left, cx);

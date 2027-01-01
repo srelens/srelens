@@ -253,6 +253,11 @@ pub const MATRIX: [&str; 6] = ["get", "list", "watch", "create", "update", "dele
 /// `deployments.apps/scale`.
 fn resource_name(group: &str, resource: &str) -> String {
     let (plural, sub) = resource.split_once('/').unwrap_or((resource, ""));
+    // Every resource of the core group, which has no name to say, is not
+    // every resource.
+    if group.is_empty() && plural == "*" {
+        return format!("{resource} (core)");
+    }
     let dot = if group.is_empty() { "" } else { "." };
     let slash = if sub.is_empty() { "" } else { "/" };
     format!("{plural}{dot}{group}{slash}{sub}")
@@ -300,10 +305,8 @@ pub fn permissions(answer: &Value) -> Vec<Value> {
         }
         // "*" is every verb: each of the matrix's, and whatever else there is.
         let every = verbs.contains(&"*");
-        let mark = |verb: &str| match every || verbs.contains(&verb) {
-            true => "✓",
-            false => "–",
-        };
+        // Said only where allowed: a cell with nothing to say is not.
+        let mark = |verb: &'static str| (every || verbs.contains(&verb)).then_some(verb);
         let other: Vec<&str> = verbs
             .iter()
             .filter(|verb| !MATRIX.contains(verb))
@@ -527,44 +530,44 @@ mod tests {
                 // read as every resource.
                 [
                     "URL /metrics",
-                    "✓",
-                    "–",
-                    "–",
-                    "–",
-                    "–",
-                    "–",
-                    "—",
                     "Whole cluster",
                     "—",
+                    "get",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
                     "ClusterRole view",
+                    "—",
                     "ClusterRoleBinding view-all, ClusterRole view: get"
                 ],
                 [
                     "pods",
-                    "✓",
-                    "✓",
-                    "–",
-                    "–",
-                    "–",
-                    "–",
-                    "—",
                     "Whole cluster",
                     "—",
+                    "get",
+                    "list",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
                     "ClusterRole view",
+                    "—",
                     "ClusterRoleBinding view-all, ClusterRole view: get, list"
                 ],
                 [
                     "deployments.apps",
-                    "✓",
-                    "–",
-                    "–",
-                    "–",
-                    "✓",
-                    "–",
-                    "—",
                     "payments",
                     "api, web",
+                    "get",
+                    "—",
+                    "—",
+                    "—",
+                    "update",
+                    "—",
                     "Role editor",
+                    "—",
                     "RoleBinding edit-here, Role editor: get, update"
                 ],
             ]
@@ -637,57 +640,84 @@ mod tests {
                 permission("batch", "jobs", None, &["*"]),
                 permission("", "", Some("/metrics"), &["get"]),
                 permission("*", "*", None, &["deletecollection", "delete"]),
+                permission("", "*", None, &["get"]),
             ],
             "unread": [],
         });
         let rows = shown(&PERMISSIONS, &permissions(&answer));
+        // The resource, and what it says under each verb's heading: the
+        // verb where it is allowed, which a screen reader is given and a
+        // filter finds.
         let cells: Vec<Vec<&str>> = rows
             .iter()
-            .map(|row| row[..8].iter().map(String::as_str).collect())
+            .map(|row| {
+                row[..1]
+                    .iter()
+                    .chain(&row[3..9])
+                    .map(String::as_str)
+                    .collect()
+            })
             .collect();
         assert_eq!(
             cells,
             [
-                //  resource                      get  list watch create update delete other
-                ["secrets", "✓", "–", "–", "–", "–", "–", "—"],
+                ["secrets", "get", "—", "—", "—", "—", "—"],
                 [
                     "leases.coordination.k8s.io",
-                    "✓",
-                    "✓",
-                    "✓",
-                    "✓",
-                    "✓",
-                    "–",
-                    "patch"
+                    "get",
+                    "list",
+                    "watch",
+                    "create",
+                    "update",
+                    "—"
                 ],
-                ["pods/exec", "–", "–", "–", "✓", "–", "–", "—"],
+                ["pods/exec", "—", "—", "—", "create", "—", "—"],
                 // Every verb is each of these, and whatever else there is.
-                ["jobs.batch", "✓", "✓", "✓", "✓", "✓", "✓", "*"],
+                [
+                    "jobs.batch",
+                    "get",
+                    "list",
+                    "watch",
+                    "create",
+                    "update",
+                    "delete"
+                ],
                 // Not a resource: a rule for every URL is not one for every
                 // resource, and the row says which it is.
-                ["URL /metrics", "✓", "–", "–", "–", "–", "–", "—"],
-                ["*.*", "–", "–", "–", "–", "–", "✓", "deletecollection"],
+                ["URL /metrics", "get", "—", "—", "—", "—", "—"],
+                ["*.*", "—", "—", "—", "—", "—", "delete"],
+                // Every resource of the core group is not every resource.
+                ["* (core)", "get", "—", "—", "—", "—", "—"],
             ]
         );
-        // The roles that grant it, once each, as the design's last column.
-        assert_eq!(rows[0][10], "Role ledger-worker");
+        // The roles that grant it, once each, as the design's last column,
+        // and beside the list the verbs that have no column.
+        assert_eq!(rows[0][9..11], ["Role ledger-worker", "—"]);
+        let other: Vec<&str> = rows.iter().map(|row| row[10].as_str()).collect();
+        assert_eq!(
+            other,
+            ["—", "patch", "—", "*", "—", "deletecollection", "—"]
+        );
         let headings: Vec<&str> = PERMISSIONS.columns.iter().map(|c| c.heading).collect();
+        // What limits a verb, a place or a few names, is read before it.
         assert_eq!(
             headings,
             [
                 "Resource",
+                "Scope",
+                "Only named",
                 "get",
                 "list",
                 "watch",
                 "create",
                 "update",
                 "delete",
-                "Other verbs",
-                "Scope",
-                "Only named",
                 "Granted by"
             ]
         );
+        // All of it in the page the design draws, with nothing to scroll to.
+        let wide: f32 = PERMISSIONS.columns.iter().map(|column| column.width).sum();
+        assert!(wide <= 1156., "{wide}");
     }
 
     type Opened = (WindowHandle<Root>, Entity<Access>);
@@ -843,8 +873,17 @@ mod tests {
             );
             assert_eq!(
                 rows(window),
-                ["pods, ✓, ✓, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+                ["pods, Whole cluster, —, get, list, —, —, —, —, ClusterRole view"]
             );
+            // Said as the verb, and drawn as the design's mark under the
+            // verb's heading: two allowed, four not.
+            let drawn = |mark: &'static str| {
+                let mark = gpui_kit::ElementId::from(mark);
+                let all = window.elements().into_iter();
+                all.filter(|element| element.path().last() == Some(&mark))
+                    .count()
+            };
+            assert_eq!((drawn("verb-allowed"), drawn("verb-not")), (2, 4));
         });
 
         turn_to(cx, &opened, "Bindings");
@@ -867,7 +906,7 @@ mod tests {
         until(cx, &opened, |_| asked.lock().unwrap().len() == 2);
         turn_to(cx, &opened, "Permissions");
         until(cx, &opened, |window| {
-            rows(window) == ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+            rows(window) == ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"]
         });
         assert_eq!(asked.lock().unwrap().len(), 2);
     }
@@ -966,7 +1005,7 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 rows(window),
-                ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+                ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"]
             )
         });
         // The answer to a time of asking that is not the last.
@@ -979,7 +1018,7 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 rows(window),
-                ["pods, ✓, –, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+                ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"]
             )
         });
 
@@ -997,7 +1036,7 @@ mod tests {
             window.click("retry", cx);
         });
         until(cx, &opened, |window| {
-            rows(window) == ["pods, –, ✓, –, –, –, –, —, Whole cluster, —, ClusterRole view"]
+            rows(window) == ["pods, Whole cluster, —, —, list, —, —, —, —, ClusterRole view"]
         });
         assert_eq!(asked.lock().unwrap().len(), 3);
     }
@@ -1039,7 +1078,8 @@ mod tests {
             shown(&PERMISSIONS, &rows)[2],
             [
                 // Every verb is each of the matrix's, and named beside them.
-                "*.*", "✓", "✓", "✓", "✓", "✓", "✓", "*", "payments", "api", "ClusterRole admin",
+                "*.*", "payments", "api", "get", "list", "watch", "create", "update", "delete",
+                "ClusterRole admin", "*",
                 "ClusterRoleBinding one, ClusterRole admin: get, *; ClusterRoleBinding two, ClusterRole admin: *"
             ]
         );

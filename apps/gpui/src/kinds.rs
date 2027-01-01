@@ -308,6 +308,9 @@ enum Cell {
     /// The field is a stamp: how long ago that was, ordered by when. For a
     /// row that says when and not how old.
     Since,
+    /// A verb's column in a matrix: the field is the verb where the row
+    /// allows it. The cell says the verb and is drawn as a mark.
+    Mark,
     /// The row through a wording of the column's own. With a tone, the cell
     /// is a status: a dot in that tone before the word.
     Worded(fn(&Value) -> (String, Option<Tone>)),
@@ -347,7 +350,7 @@ impl Column {
                 let word = say(row).0;
                 Order::Text(if word == NOTHING { String::new() } else { word })
             }
-            Cell::Plain => match row.get(self.key) {
+            Cell::Plain | Cell::Mark => match row.get(self.key) {
                 Some(Value::Number(number)) => Order::Number(number.as_f64().unwrap_or(0.)),
                 Some(Value::String(text)) => Order::Text(text.clone()),
                 _ => Order::Text(String::new()),
@@ -366,7 +369,7 @@ impl Column {
                 let ago = since(text(row, self.key), Timestamp::now());
                 (ago.map_or(NOTHING.to_string(), format_age), None)
             }
-            Cell::Plain | Cell::Age => {
+            Cell::Plain | Cell::Age | Cell::Mark => {
                 let said = match row.get(self.key) {
                     Some(Value::String(text)) if !text.is_empty() => text.clone(),
                     Some(Value::Number(number)) => number.to_string(),
@@ -390,7 +393,21 @@ const fn plain(key: &'static str, heading: &'static str, width: f32) -> Column {
     }
 }
 
+/// A verb's column of a matrix.
+const fn mark(verb: &'static str, width: f32) -> Column {
+    let mut column = plain(verb, verb, width);
+    column.cell = Cell::Mark;
+    column
+}
+
 impl Column {
+    /// Whether a cell of this column that says `said` is a mark drawn for
+    /// the verb allowed, or for the verb not. None where the column is of
+    /// words, drawn as they are.
+    pub fn marked(&self, said: &str) -> Option<bool> {
+        matches!(self.cell, Cell::Mark).then(|| said != NOTHING)
+    }
+
     /// A column the current app does not let a reader order by.
     const fn fixed(mut self) -> Self {
         self.sorts = false;
@@ -672,19 +689,22 @@ pub static PERMISSIONS: Kind = Kind {
     derived: None,
     manifest: None,
     columns: &[
-        plain("name", "Resource", 240.),
-        plain("get", "get", 64.),
-        plain("list", "list", 64.),
-        plain("watch", "watch", 72.),
-        plain("create", "create", 72.),
-        plain("update", "update", 72.),
-        plain("delete", "delete", 72.),
-        plain("other", "Other verbs", 160.),
-        plain("scope", "Scope", 140.),
-        plain("names", "Only named", 160.),
-        plain("by", "Granted by", 260.),
+        plain("name", "Resource", 220.),
+        // What limits a verb is read before it.
+        plain("scope", "Scope", 130.),
+        plain("names", "Only named", 130.),
+        mark("get", 64.),
+        mark("list", 64.),
+        mark("watch", 72.),
+        mark("create", 72.),
+        mark("update", 72.),
+        mark("delete", 72.),
+        plain("by", "Granted by", 240.),
     ],
-    facts: &[plain("via", "Granted by", 0.)],
+    facts: &[
+        plain("other", "Other verbs", 0.),
+        plain("via", "Granted by", 0.),
+    ],
 };
 
 /// The bindings that name a subject, or a group it is in
