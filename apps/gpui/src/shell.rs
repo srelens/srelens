@@ -119,6 +119,11 @@ pub struct Shell {
     /// was asked from until they go back or turn elsewhere: a manifest, or
     /// what a subject is granted.
     over: Option<AnyView>,
+    /// The other tabs, each as it was left, with an empty place where the
+    /// one shown belongs: its state is the fields above while it is shown.
+    tabs: Vec<Page>,
+    /// Which of the tabs is shown.
+    at: usize,
     /// The next list opened takes the keyboard: it was asked for from a
     /// control that is gone by the time it is drawn.
     land: bool,
@@ -126,6 +131,20 @@ pub struct Shell {
     closed: HashSet<&'static str>,
     /// Where the navigation is scrolled to.
     nav_scroll: ListState,
+}
+
+/// What one tab holds: the cluster it is of, the screen, and whatever that
+/// screen had read. Set aside whole, a tab comes back as it was left and
+/// nothing is read from the cluster again.
+#[derive(Default)]
+struct Page {
+    current: Option<String>,
+    screen: Option<&'static Screen>,
+    list: Option<(Listed, Entity<ResourceList>)>,
+    part: Option<&'static Kind>,
+    overview: Option<(String, Entity<Overview>)>,
+    logs: Option<(Reading, Entity<Logs>)>,
+    over: Option<AnyView>,
 }
 
 /// What a list on the page was opened for: the capability its kind is
@@ -155,6 +174,8 @@ impl Shell {
             reading: HashMap::new(),
             logs: None,
             over: None,
+            tabs: vec![Page::default()],
+            at: 0,
             land: false,
             closed: nav::GROUPS
                 .iter()
@@ -270,6 +291,70 @@ impl Shell {
         cx.notify();
     }
 
+    /// Set the tab shown aside and give back what it held.
+    fn leave(&mut self) -> Page {
+        Page {
+            current: self.current.clone(),
+            screen: self.screen.take(),
+            list: self.list.take(),
+            part: self.part.take(),
+            overview: self.overview.take(),
+            logs: self.logs.take(),
+            over: self.over.take(),
+        }
+    }
+
+    /// Show the tab at `to`, as it was left.
+    fn turn(&mut self, to: usize, cx: &mut Context<Self>) {
+        if to == self.at || to >= self.tabs.len() {
+            return;
+        }
+        self.tabs[self.at] = self.leave();
+        let page = std::mem::take(&mut self.tabs[to]);
+        self.at = to;
+        self.current = page.current;
+        self.screen = page.screen;
+        self.list = page.list;
+        self.part = page.part;
+        self.overview = page.overview;
+        self.logs = page.logs;
+        self.over = page.over;
+        cx.notify();
+    }
+
+    /// A new tab after the others, on the cluster being shown, and shown.
+    fn new_tab(&mut self, cx: &mut Context<Self>) {
+        let current = self.current.clone();
+        self.tabs.push(Page {
+            current,
+            ..Page::default()
+        });
+        self.turn(self.tabs.len() - 1, cx);
+    }
+
+    /// Close the tab at `ix`. The last one stays: the window has a page.
+    fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 || ix >= self.tabs.len() {
+            return;
+        }
+        if ix == self.at {
+            // The one beside it is shown: the next, or the one before the last.
+            self.turn(
+                if ix + 1 < self.tabs.len() {
+                    ix + 1
+                } else {
+                    ix - 1
+                },
+                cx,
+            );
+        }
+        self.tabs.remove(ix);
+        if self.at > ix {
+            self.at -= 1;
+        }
+        cx.notify();
+    }
+
     fn open(&mut self, screen: Option<&'static Screen>, cx: &mut Context<Self>) {
         self.screen = screen;
         // Asked for from the navigation, a screen is its list, not a
@@ -362,7 +447,9 @@ impl Shell {
                     this.land = true;
                     let mut screens = nav::GROUPS.iter().flat_map(|group| group.screens);
                     let logs = screens.find(|screen| screen.id == "logs");
-                    this.open(logs.or(this.screen), cx);
+                    // In a tab of its own: the pods stay open beside it.
+                    this.new_tab(cx);
+                    this.open(logs, cx);
                 })
                 .detach();
                 (of, list)
@@ -668,7 +755,43 @@ impl Shell {
     }
 
     fn render_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.screen.map_or("Home", |screen| screen.label);
+        let title = |screen: Option<&'static Screen>| screen.map_or("Home", |screen| screen.label);
+        let several = self.tabs.len() > 1;
+        // ponytail: a tab says its screen and not its cluster or pod. Add
+        // them once two tabs of one name are common.
+        let tabs = (0..self.tabs.len()).map(|ix| {
+            let shown = match ix == self.at {
+                true => self.screen,
+                false => self.tabs[ix].screen,
+            };
+            let tab = Tab::new().label(title(shown));
+            match several {
+                false => tab,
+                true => tab.suffix(
+                    Button::new(SharedString::from(format!("close-tab-{ix}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip(format!("Close {}", title(shown)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(ix, cx);
+                        })),
+                ),
+            }
+        });
+        let strip = TabBar::new("tab-strip")
+            .selected_index(self.at)
+            .children(tabs)
+            .on_click(cx.listener(|this, to: &usize, _, cx| this.turn(*to, cx)))
+            .suffix(
+                Button::new("new-tab")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .tooltip("New tab")
+                    .on_click(cx.listener(|this, _, _, cx| this.new_tab(cx))),
+            );
         v_flex()
             .id("page")
             .test_support()
@@ -681,11 +804,7 @@ impl Shell {
             .border_color(cx.theme().border)
             .rounded(px(10.))
             .overflow_hidden()
-            .child(
-                TabBar::new("tab-strip")
-                    .selected_index(0)
-                    .child(Tab::new().label(title)),
-            )
+            .child(strip)
             .children(self.render_unread(cx))
             .children(self.render_switch(cx))
             .child(self.render_body(cx))
@@ -1061,6 +1180,7 @@ mod tests {
                     // One stop for all the screens: the arrow keys move among them.
                     (Role::Tree, String::new()),
                     (Role::Tab, "Home".to_string()),
+                    button("New tab"),
                 ]
             );
 
@@ -2670,6 +2790,98 @@ mod tests {
         }
     }
 
+    /// Press the tab a screen reader calls `label`.
+    fn press_tab(window: &mut Window, label: &str, cx: &mut App) {
+        let tabs = window.within("tab-strip").find_all_by_role(Role::Tab);
+        let tab = tabs.iter().find(|tab| tab.label() == Some(label));
+        let at = tab.expect("a tab of that name").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    }
+
+    /// The tab shown, as a screen reader says it.
+    fn shown_tab(window: &mut Window) -> Vec<String> {
+        let tabs = window.within("tab-strip").find_all_by_role(Role::Tab);
+        let shown = tabs.into_iter().filter(|tab| tab.selected() == Some(true));
+        labels(shown.collect())
+    }
+
+    /// A page is left open, not left: a reader looks at something else in a
+    /// tab of its own and comes back to the rows they had, which are not
+    /// read from the cluster a second time.
+    #[gpui_kit::test]
+    fn a_new_tab_opens_beside_the_page_which_is_there_to_come_back_to(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = a_worker_writing(cx, "ledger-worker-7f88", String::new());
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        let read = asked.lock().unwrap().len();
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Pods"]);
+            // The only tab is not one to close: the window always has a page.
+            assert!(window.try_find("close-tab-0").is_none());
+        });
+
+        see(cx, &opened, |window, cx| window.click("new-tab", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Pods", "Home"]);
+            assert_eq!(shown_tab(window), ["Home"]);
+            assert_eq!(screen(window, "Pods").selected(), Some(false));
+            assert!(pod_rows(window).is_empty());
+        });
+        // What is opened now is opened in the new tab.
+        see(cx, &opened, |window, cx| open_screen(window, "Nodes", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Pods", "Nodes"])
+        });
+
+        see(cx, &opened, |window, cx| press_tab(window, "Pods", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(shown_tab(window), ["Pods"]);
+            assert_eq!(screen(window, "Pods").selected(), Some(true));
+            assert!(!pod_rows(window).is_empty());
+        });
+        let pods = |asked: &Answered| {
+            let asked = asked.lock().unwrap();
+            asked
+                .iter()
+                .filter(|(one, _)| *one == "k8s.listPods")
+                .count()
+        };
+        assert_eq!(pods(&asked), 1, "coming back read the pods again");
+        assert!(
+            asked.lock().unwrap().len() > read,
+            "the other tab read nothing"
+        );
+
+        // Closing the tab shown shows the one beside it.
+        see(cx, &opened, |window, cx| window.click("close-tab-0", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Nodes"]);
+            assert_eq!(shown_tab(window), ["Nodes"]);
+            assert_eq!(screen(window, "Nodes").selected(), Some(true));
+            assert!(window.try_find("close-tab-0").is_none());
+        });
+    }
+
+    /// Each tab is of the cluster it was opened on: the rail follows the tab.
+    #[gpui_kit::test]
+    fn a_tab_keeps_the_cluster_it_was_opened_on(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let _asked = answering(cx, a_cluster);
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        see(cx, &opened, |window, cx| window.click("new-tab", cx));
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(window.find("rail-0").selected(), Some(true));
+        });
+        see(cx, &opened, |window, cx| press_tab(window, "Pods", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(window.find("rail-1").selected(), Some(true));
+            assert_eq!(window.find("rail-0").selected(), Some(false));
+        });
+    }
+
     /// The switch between kinds is one more row above the table: in the
     /// frame, at the window the app opens with and at the smallest it
     /// allows, it is in the page, and going from one kind to the other
@@ -3383,7 +3595,9 @@ mod tests {
         ask_for_its_log(cx, &opened);
         until(cx, &opened, |window| window.try_find("log").is_some());
         see(cx, &opened, |window, _| {
-            assert_eq!(tabs(window), ["Logs"]);
+            // In a tab of its own: the pods it was asked from stay open.
+            assert_eq!(tabs(window), ["Pods", "Logs"]);
+            assert_eq!(shown_tab(window), ["Logs"]);
             assert_eq!(screen(window, "Logs").selected(), Some(true));
             assert_eq!(
                 called(window, "logs-of").as_deref(),
