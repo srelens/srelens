@@ -77,17 +77,22 @@ impl Kind {
     /// "Pod · payments", or "Node" for one that lives in no namespace.
     pub fn about(&self, row: &Value) -> String {
         let mut letters = self.one.chars();
-        let one: String = match self.derived {
-            // A row worked out from other lists is about a thing of some
-            // kind, which the row names.
-            Some(_) => text(row, "kind").to_string(),
-            None => letters
+        // A row worked out from other lists is about a thing of some kind,
+        // which the row names. So is a row of a list that shows each row's
+        // kind: a subject is an account, a user or a group. Such a row
+        // lives where it says, which for some is nowhere.
+        let own = self.derived.is_some() || self.columns.iter().any(|one| one.key == "kind");
+        let one: String = match own {
+            true => text(row, "kind").to_string(),
+            false => letters
                 .next()
                 .map(|first| first.to_uppercase().chain(letters).collect())
                 .unwrap_or_default(),
         };
         match text(row, "namespace") {
-            namespace if self.namespaced && !namespace.is_empty() => format!("{one} · {namespace}"),
+            namespace if (self.namespaced || own) && !namespace.is_empty() => {
+                format!("{one} · {namespace}")
+            }
             _ => one,
         }
     }
@@ -1447,6 +1452,38 @@ mod tests {
         // It is a list of its own, outside the kinds that have manifests.
         assert!(KINDS.iter().all(|kind| kind.screen != "access"));
         assert_eq!((subjects.manifest, subjects.namespaced), (None, false));
+    }
+
+    /// A subject is an account of a namespace, or a user or a group of
+    /// none: its pane says which, as a binding's says which kind it is.
+    #[test]
+    fn a_row_that_says_its_own_kind_is_about_a_thing_of_that_kind_where_it_lives() {
+        let subjects = of("access").unwrap();
+        let account = |namespace: &str| json!({ "kind": "ServiceAccount", "name": "default", "namespace": namespace });
+        assert_eq!(
+            subjects.about(&account("payments")),
+            "ServiceAccount · payments"
+        );
+        assert_eq!(subjects.about(&account("batch")), "ServiceAccount · batch");
+        let user = json!({ "kind": "User", "name": "alice", "namespace": null });
+        assert_eq!(subjects.about(&user), "User");
+        let binding = |kind: &str, namespace: &str| json!({ "kind": kind, "name": "edit", "namespace": namespace });
+        assert_eq!(
+            super::BINDINGS.about(&binding("RoleBinding", "payments")),
+            "RoleBinding · payments"
+        );
+        assert_eq!(
+            super::BINDINGS.about(&binding("ClusterRoleBinding", "")),
+            "ClusterRoleBinding"
+        );
+        // A kind whose rows are all of one kind says that, and a
+        // namespace only if it lives in one.
+        assert_eq!(
+            super::PERMISSIONS.about(&json!({ "name": "pods", "namespace": "payments" })),
+            "Permission"
+        );
+        let node = json!({ "name": "node-1", "namespace": "payments", "kind": "Node" });
+        assert_eq!(of("nodes").unwrap().about(&node), "Node");
     }
 
     /// A kind's name for a reader is not what the API calls it, and a kind

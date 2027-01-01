@@ -765,7 +765,7 @@ mod tests {
             .map(|id| called(window, id))
         };
         let said = [
-            "The Roles in payments, batch could not be read.",
+            "The Roles in payments and batch could not be read.",
             "roles is forbidden",
             "The ClusterRoleBindings could not be read.",
             "timed out",

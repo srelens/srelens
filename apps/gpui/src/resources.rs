@@ -68,7 +68,7 @@ use serde_json::Value;
 use std::hash::{Hash as _, Hasher as _};
 
 use crate::access::Subject;
-use crate::backend::{Backend, Listed};
+use crate::backend::{phrase, Backend, Listed};
 use crate::components::{
     Chosen, ErrorNotice, Facts, NamespacePicker, ReadFailure, SidePane, StateLine, StatusMark,
     Unread,
@@ -359,25 +359,6 @@ pub struct ResourceList {
     filter: Entity<InputState>,
     /// For a kind that lives in a namespace.
     picker: Option<Entity<NamespacePicker>>,
-}
-
-/// How `namespaces` are named in a sentence: the current app's
-/// `namespacePhrase`. A few are all named, and of many the first few.
-fn phrase(namespaces: &[String]) -> String {
-    const NAMED: usize = 3;
-    match namespaces {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] if namespaces.len() <= NAMED => {
-            format!("{} and {last}", first.join(", "))
-        }
-        many => format!(
-            "{} namespaces: {} and {} more",
-            many.len(),
-            many[..NAMED].join(", "),
-            many.len() - NAMED
-        ),
-    }
 }
 
 /// What a sentence about the list adds for the namespaces `chosen`: nothing
@@ -833,6 +814,9 @@ impl Render for ResourceList {
                 }))
                 // Every notice whole while the page has the room. When it
                 // has not, they give way and scroll: the rows keep some.
+                // ponytail: scrolled by the wheel only (a screen reader has
+                // every notice in its label). Give the region a tab stop
+                // and arrow keys if notices this many turn out common.
                 .children((!self.gaps.is_empty()).then(|| {
                     div()
                         .id("list-gaps")
@@ -2503,6 +2487,12 @@ mod tests {
                 namespace: "payments".into(),
                 name: "builder".into(),
             }]
+        );
+        // The pane says who: an account's name is its namespace's, and the
+        // cluster has a "default" in each.
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("builder, ServiceAccount · payments")
         );
         // An account in no namespace is nobody to ask about.
         pick(cx, &opened, "stray");

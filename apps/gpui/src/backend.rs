@@ -26,14 +26,34 @@ pub fn gaps(answer: &Value) -> Vec<(String, String)> {
     let gap = |unread: &Value| {
         let said = |key: &str| unread[key].as_str().unwrap_or_default();
         let places = unread["namespaces"].as_array().into_iter().flatten();
-        let places: Vec<&str> = places.filter_map(Value::as_str).collect();
+        let places = places.filter_map(Value::as_str).map(String::from);
+        let places: Vec<String> = places.collect();
         let what = match places[..] {
             [] => format!("the {}s", said("kind")),
-            _ => format!("the {}s in {}", said("kind"), places.join(", ")),
+            _ => format!("the {}s in {}", said("kind"), phrase(&places)),
         };
         (what, said("reason").to_string())
     };
     unread.map(gap).collect()
+}
+
+/// How `namespaces` are named in a sentence: the current app's
+/// `namespacePhrase`. A few are all named, and of many the first few.
+pub fn phrase(namespaces: &[String]) -> String {
+    const NAMED: usize = 3;
+    match namespaces {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] if namespaces.len() <= NAMED => {
+            format!("{} and {last}", first.join(", "))
+        }
+        many => format!(
+            "{} namespaces: {} and {} more",
+            many.len(),
+            many[..NAMED].join(", "),
+            many.len() - NAMED
+        ),
+    }
 }
 
 /// What a read of a list came back with.
@@ -293,10 +313,30 @@ mod tests {
     use srelens_capability::Registry;
     use srelens_kube::client_cache::ClientCache;
 
-    use super::{Backend, Listed};
+    use super::{gaps, Backend, Listed};
     use crate::fixtures::{backend_listing_kinds, backend_listing_pods, pod, pods};
     use crate::kinds::{self, Kind};
     use srelens_kube::contexts::ContextDto;
+
+    /// A credential kept to a few namespaces is refused in all the others,
+    /// and a sentence that named each would be the page.
+    #[test]
+    fn what_an_answer_could_not_list_is_named_with_a_few_of_the_places_it_was_refused_in() {
+        let unread = |namespaces: &[&str]| json!({ "unread": [{ "kind": "Role", "reason": "roles is forbidden", "namespaces": namespaces }] });
+        let named = |namespaces: &[&str]| gaps(&unread(namespaces)).remove(0).0;
+        assert_eq!(named(&[]), "the Roles");
+        assert_eq!(named(&["payments"]), "the Roles in payments");
+        assert_eq!(
+            named(&["payments", "batch"]),
+            "the Roles in payments and batch"
+        );
+        assert_eq!(
+            named(&["a", "b", "c", "d", "e"]),
+            "the Roles in 5 namespaces: a, b, c and 2 more"
+        );
+        assert_eq!(gaps(&unread(&[]))[0].1, "roles is forbidden");
+        assert_eq!(gaps(&json!({ "subjects": [] })), []);
+    }
 
     /// Ask the backend and wait for its answer, as startup does.
     fn read<T, F: Future<Output = T>>(backend: &Backend, ask: impl FnOnce(&Backend) -> F) -> T {
