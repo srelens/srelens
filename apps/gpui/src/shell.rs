@@ -2724,6 +2724,8 @@ mod tests {
                         warned("c", worker, "FailedMount"),
                         warned("d", "Pod/cart", "Unhealthy"),
                         warned("e", "Pod/gone", "FailedScheduling"),
+                        warned("f", "Pod/gone", "FailedMount"),
+                        warned("g", "Pod/gone", "Unhealthy"),
                     ] }))
                 }
                 _ => Ok(one_of(kind)),
@@ -2736,18 +2738,23 @@ mod tests {
         until(cx, &opened, |window| !pod_rows(window).is_empty());
         see(cx, &opened, |window, cx| {
             window.click("filter", cx);
-            window.input("crashloop", cx);
+            window.input("ledger", cx);
         });
 
         for (wide, tall) in [(1440., 900.), (960., 600.)] {
             cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
             see(cx, &opened, |window, _| {
                 let first = pod_rows(window).remove(0);
+                // Where the window shows every row, the longest reason is
+                // among them: several warnings about a pod that is gone.
+                let drawn = pod_rows(window);
+                let gone = |row: &String| row.contains(" + 2 other warnings, Earlier, Pod gone, ");
+                assert!(wide < 1000. || drawn.iter().any(gone), "{drawn:#?}");
                 let page = window.find("page").bounds();
                 let inside = window.within("page");
                 assert_eq!(
                     inside.find("list-count").label(),
-                    Some("At least 13 current problems, 1 earlier warning · 12 shown")
+                    Some("At least 13 current problems, 1 earlier warning · 14 shown")
                 );
                 assert_eq!(
                     inside.find("list-gap-0").label(),
@@ -2759,7 +2766,7 @@ mod tests {
                     Some("The events past the first 2000 could not be read.")
                 );
                 assert!(
-                    first.starts_with("CrashLoopBackOff, Critical, Pod ledger-reconciliation-worker-7f88d9c5b6-00000, payments-reconciliation-eu-west-1, 0/3 ready · 1234 restarts · Back-off restarting failed container "),
+                    first.starts_with("CrashLoopBackOff, Critical, Pod ledger-reconciliation-worker-7f88d9c5b6-00000, payments-reconciliation-eu-west-1, 0/3 ready · 1234 restarts · Back-off restarting failed container ledger-reconciliation-worker in pod ledger-reconciliation-worker-7f88d9c5b6-00000_payments-reconciliation-eu-west-1 · 12288 occurrences, "),
                     "{first}"
                 );
                 let picker = inside.find_all_by_role(Role::ComboBox).remove(0).bounds();

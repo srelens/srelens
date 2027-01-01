@@ -650,7 +650,7 @@ pub static PROBLEMS: Kind = Kind {
         worded("severity", "Severity", 100., severity).fixed(),
         worded("object", "Resource", 280., problem_of),
         worded("namespace", "Namespace", 150., problem_in),
-        plain("detail", "Details", 280.).sentence(),
+        worded("detail", "Details", 280., details).sentence(),
         AGE,
     ],
     facts: &[worded("warning", "Warnings", 0., warned)],
@@ -700,15 +700,27 @@ fn problem_in(row: &Value) -> (String, Option<Tone>) {
     (said.to_string(), None)
 }
 
-/// The recent warnings about a pod or node that has a problem of its own,
-/// and how often they were given.
-fn warned(row: &Value) -> (String, Option<Tone>) {
-    let said = match (text(row, "warning"), row["count"].as_i64().unwrap_or(1)) {
-        ("", _) => NOTHING.to_string(),
-        (warning, ..=1) => format!("{warning}, once"),
-        (warning, times) => format!("{warning}, {times} times"),
+/// What a problem says of itself, and how often its warnings were given
+/// when that is more than once (the current app's Details).
+fn details(row: &Value) -> (String, Option<Tone>) {
+    let detail = match text(row, "detail") {
+        "" => NOTHING,
+        detail => detail,
+    };
+    let said = match row["count"].as_i64() {
+        Some(times) if times > 1 => format!("{detail} · {times} occurrences"),
+        _ => detail.to_string(),
     };
     (said, None)
+}
+
+/// The recent warnings about a pod or node that has a problem of its own.
+fn warned(row: &Value) -> (String, Option<Tone>) {
+    let said = match text(row, "warning") {
+        "" => NOTHING,
+        warning => warning,
+    };
+    (said.to_string(), None)
 }
 
 /// In the order the navigation lists them.
@@ -1848,6 +1860,106 @@ mod tests {
         assert_eq!(asked.len(), KINDS.len());
     }
 
+    /// The rules read a pod's, a node's and an event's fields by name, and a
+    /// name the capability does not answer with reads as nothing: fewer
+    /// problems, silently. So: the real registry, over a stand-in API server
+    /// with one broken pod, one cordoned node under pressure and one warning
+    /// a minute old.
+    #[test]
+    fn problems_are_worked_out_from_what_the_real_capabilities_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ClientCache::new_many(vec![]);
+        let registry = srelens_registry::build_registry_with_paths_and_settings(
+            cache.clone(),
+            vec![],
+            Some(dir.path().join("settings.json")),
+        );
+        let backend = Backend::new(registry).unwrap();
+        backend.wait(async {
+            let (client, _) = fake_api(|asked| {
+                let mut list = listed(asked);
+                let item = &mut list["items"][0];
+                match asked.path.rsplit('/').next() {
+                    Some("pods") => {
+                        item["spec"] =
+                            json!({ "containers": [{ "name": "app", "image": "acme/app:1" }] });
+                        item["status"] = json!({ "phase": "Running", "containerStatuses": [{
+                            "name": "app", "image": "acme/app:1", "imageID": "", "ready": false,
+                            "restartCount": 14,
+                            "state": { "waiting": { "reason": "CrashLoopBackOff" } },
+                        }] });
+                    }
+                    Some("nodes") => {
+                        item["spec"] = json!({ "unschedulable": true, "taints": [{
+                            "key": "node.kubernetes.io/memory-pressure", "effect": "NoSchedule",
+                        }] });
+                        item["status"]["conditions"] =
+                            json!([{ "type": "Ready", "status": "True" }]);
+                    }
+                    Some("events") => {
+                        let at = Timestamp::now() - std::time::Duration::from_secs(60);
+                        item["involvedObject"] =
+                            json!({ "kind": "Widget", "name": "api", "apiVersion": "acme.io/v1" });
+                        item["reason"] = json!("ReconcileFailed");
+                        item["count"] = json!(6);
+                        item["lastTimestamp"] = json!(at.to_string());
+                    }
+                    _ => {}
+                }
+                list
+            });
+            cache.preload("kind-demo", client).await;
+        });
+
+        let listed = backend.wait(backend.list(&super::PROBLEMS, "kind-demo", &[]));
+        let listed = listed.unwrap();
+        assert_eq!(listed.gaps, []);
+        let shown: Vec<Vec<String>> = listed
+            .rows
+            .iter()
+            .map(|row| {
+                super::PROBLEMS
+                    .columns
+                    .iter()
+                    .map(|c| c.show(row).0)
+                    .collect()
+            })
+            .collect();
+        let age = |at: usize| shown[at][5].clone();
+        assert_eq!(
+            shown,
+            [
+                // No role and no version said: nothing, not "<none> · ".
+                vec![
+                    "Ready,SchedulingDisabled,MemoryPressure".to_string(),
+                    "Critical".into(),
+                    "Node one".into(),
+                    "Cluster-scoped".into(),
+                    "—".into(),
+                    age(0),
+                ],
+                vec![
+                    "CrashLoopBackOff".to_string(),
+                    "Critical".into(),
+                    "Pod one".into(),
+                    "payments".into(),
+                    "0/1 ready · 14 restarts".into(),
+                    age(1),
+                ],
+                vec![
+                    "ReconcileFailed".to_string(),
+                    "Warning".into(),
+                    "Widget api (acme.io)".into(),
+                    "payments".into(),
+                    "Back-off restarting · 6 occurrences".into(),
+                    "1m".into(),
+                ],
+            ],
+            "{:#?}",
+            listed.rows
+        );
+    }
+
     /// Problems are a list no capability answers, so they are not a row of
     /// the table of kinds; a screen finds them as it finds any kind.
     #[test]
@@ -1957,14 +2069,25 @@ mod tests {
                 ("Severity", "Critical".to_string()),
                 ("Resource", "Pod web".to_string()),
                 ("Age", "3m".to_string()),
-                ("Warnings", "BackOff + 1 other warning, 6 times".to_string()),
+                ("Warnings", "BackOff + 1 other warning".to_string()),
             ]
         );
-        let mut once = crash.clone();
-        once["warning"] = json!("BackOff");
-        once["count"] = json!(1);
-        assert_eq!(problems.says(&once)[3].1, "BackOff, once");
         assert_eq!(problems.says(&crash)[3].1, "—");
+        // How often the warnings were given is said with the details, as
+        // the current app says it, and not at all of one given once.
+        assert_eq!(
+            problems.note(&warned).as_deref(),
+            Some("0/1 ready · 14 restarts · 6 occurrences")
+        );
+        let mut once = warned.clone();
+        once["count"] = json!(1);
+        assert_eq!(
+            problems.note(&once).as_deref(),
+            Some("0/1 ready · 14 restarts")
+        );
+        let mut bare = warned.clone();
+        bare["detail"] = json!("");
+        assert_eq!(shown(&bare)[4], said("— · 6 occurrences"));
         // The severity has no order of its own to give: worst first is how
         // the list starts.
         let sorts: Vec<_> = problems.columns.iter().map(|c| c.sorts()).collect();

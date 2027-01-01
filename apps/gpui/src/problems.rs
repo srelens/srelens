@@ -224,7 +224,13 @@ pub fn derive(
             words.push(&word);
         }
         words.extend(pressure);
-        let (roles, version) = (text(node, "roles"), text(node, "version"));
+        // A node with no role says "<none>", which is kubectl's word for
+        // nothing, and one with no kubelet yet says no version.
+        let detail = [text(node, "roles"), text(node, "version")];
+        let detail: Vec<&str> = detail
+            .into_iter()
+            .filter(|said| !matches!(*said, "" | "<none>"))
+            .collect();
         let name = text(node, "name");
         rows.push(json!({
             "name": "Node/".to_string() + name,
@@ -235,7 +241,7 @@ pub fn derive(
             "group": "",
             "object": name,
             "reason": once(words).join(","),
-            "detail": if roles.is_empty() { version.to_string() } else { format!("{roles} · {version}") },
+            "detail": detail.join(" · "),
             "created": node["created"],
             "age": node["age"],
         }));

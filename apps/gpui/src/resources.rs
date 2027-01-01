@@ -588,6 +588,10 @@ impl ResourceList {
     /// reach the resource's namespace says nothing of it either way, and
     /// nor does one that left out any of what its rows are worked out from.
     fn rearrange(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Rows)) {
+        // ponytail: any gap keeps the pane, whichever list it is in, so a
+        // reader who may not list nodes keeps a pod's pane after the pod is
+        // fixed, until they close it. Let a kind say which gaps a row
+        // hangs on when that is in the way.
         let reached = |picked: &Picked| {
             self.gaps.is_empty() && !self.unread.iter().any(|(one, _)| *one == picked.namespace)
         };
