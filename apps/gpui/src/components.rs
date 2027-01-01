@@ -1068,6 +1068,78 @@ impl RenderOnce for SidePane {
     }
 }
 
+/// What a reader chose in a [`GoTo`]: one of the names it offered.
+pub struct Went(pub String);
+
+/// The title bar's "Go to anything by name": one searchable list of
+/// everything a reader can be taken to, which says the one chosen and is
+/// ready for the next. What the names are, and where each leads, is the
+/// screen's that offers them.
+pub struct GoTo {
+    list: Entity<ComboboxState<SearchableVec<SharedString>>>,
+    /// What is offered now. Offering it again is nothing: the kit starts a
+    /// search over when it is given its rows, whatever a reader had typed.
+    offered: Vec<String>,
+}
+
+impl EventEmitter<Went> for GoTo {}
+
+impl GoTo {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let list = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(Vec::new()), Vec::new(), window, cx)
+                .searchable(true)
+        });
+        type Event = ComboboxEvent<SearchableVec<SharedString>>;
+        cx.subscribe_in(&list, window, |_, list, event: &Event, window, cx| {
+            let ComboboxEvent::Change(chosen) = event else {
+                return;
+            };
+            // Letting go of the choice is a change too, to nothing.
+            if let Some(to) = chosen.first() {
+                cx.emit(Went(to.to_string()));
+                // And of what was typed to find it: the next search is new.
+                list.update(cx, |list, cx| {
+                    list.clear_selection(cx);
+                    list.set_query("", window, cx);
+                });
+            }
+        })
+        .detach();
+        Self {
+            list,
+            offered: Vec::new(),
+        }
+    }
+
+    /// Everything there is to go to, in the order to offer it.
+    pub fn offer(&mut self, names: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if names == self.offered {
+            return;
+        }
+        let rows: Vec<SharedString> = names.iter().map(Into::into).collect();
+        self.offered = names;
+        self.list.update(cx, |list, cx| {
+            list.set_items(SearchableVec::new(rows), window, cx)
+        });
+    }
+}
+
+impl Render for GoTo {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("go-to")
+            .test_support()
+            .role(Role::Group)
+            .aria_label("Go to anything by name")
+            .child(
+                Combobox::new(&self.list)
+                    .placeholder("Go to anything by name")
+                    .search_placeholder("Search screens and clusters"),
+            )
+    }
+}
+
 /// What a reader chose in a [`NamespacePicker`], in the order they chose
 /// it. No namespace is all of them.
 pub struct Chosen(pub Vec<String>);
@@ -1184,9 +1256,9 @@ mod tests {
     };
 
     use super::{
-        nav_heading, nav_row, unread, Chosen, ClusterMark, CountRow, ErrorNotice, Facts, LogView,
-        NamespacePicker, NavList, NavTitle, ReadFailure, SectionHead, SidePane, Stat, StateLine,
-        Stats, StatusMark, Unread,
+        nav_heading, nav_row, unread, Chosen, ClusterMark, CountRow, ErrorNotice, Facts, GoTo,
+        LogView, NamespacePicker, NavList, NavTitle, ReadFailure, SectionHead, SidePane, Stat,
+        StateLine, Stats, StatusMark, Unread, Went,
     };
     use crate::status::Tone;
     use gpui_kit::assets::IconName;
@@ -2155,6 +2227,66 @@ mod tests {
             assert!(cut.bounds().size.width <= px(300.), "{:?}", cut.bounds());
             assert_eq!(cut.label(), Some(long));
         });
+    }
+
+    /// A reader is taken to what they choose, once, and the field is
+    /// empty again for the next place: it is a way there, not a setting.
+    #[gpui_kit::test]
+    fn go_to_offers_every_name_and_says_the_one_chosen_then_waits_for_the_next(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut made = None;
+        let window = cx.open_window(size(px(600.), px(400.)), |window, cx| {
+            let go = cx.new(|cx| GoTo::new(window, cx));
+            made = Some(go.clone());
+            Root::new(go, window, cx)
+        });
+        let go = made.unwrap();
+        let went = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let went = went.clone();
+            cx.subscribe(&go, move |_, to: &Went, _| {
+                went.borrow_mut().push(to.0.clone())
+            })
+            .detach()
+        });
+        see(cx, window, |window, cx| {
+            go.update(cx, |go, cx| {
+                go.offer(names(&["Pods", "Nodes", "beta"]), window, cx)
+            })
+        });
+        see(cx, window, |window, _| {
+            let field = window.find("go-to");
+            assert_eq!(field.label(), Some("Go to anything by name"));
+            assert_eq!(field.role(), Some(Role::Group));
+        });
+
+        press(cx, window, None);
+        see(cx, window, |window, _| {
+            assert_eq!(offered(window), ["Pods", "Nodes", "beta"])
+        });
+        // What a reader typed outlives the same names being offered again,
+        // as a screen does on every draw.
+        see(cx, window, |window, cx| window.input("no", cx));
+        see(cx, window, |window, cx| {
+            go.update(cx, |go, cx| {
+                go.offer(names(&["Pods", "Nodes", "beta"]), window, cx)
+            })
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(offered(window), ["Nodes"])
+        });
+        press(cx, window, Some("Nodes"));
+        assert_eq!(*went.borrow(), ["Nodes"]);
+        // Nothing stays chosen, so the same place can be gone to again.
+        press(cx, window, None);
+        // Nor does what was typed: everything is offered again.
+        see(cx, window, |window, _| {
+            assert_eq!(offered(window), ["Pods", "Nodes", "beta"])
+        });
+        press(cx, window, Some("Nodes"));
+        assert_eq!(*went.borrow(), ["Nodes", "Nodes"]);
     }
 
     type Said = Rc<RefCell<Vec<Vec<String>>>>;

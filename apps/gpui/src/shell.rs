@@ -55,8 +55,8 @@ use std::collections::{HashMap, HashSet};
 use crate::access::{Access, Subject};
 use crate::backend::{Backend, Clusters};
 use crate::components::{
-    nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, NavList, NavTitle, ReadFailure,
-    StateLine,
+    nav_heading, nav_row, Chosen, ClusterMark, ErrorNotice, Facts, GoTo, NavList, NavTitle,
+    ReadFailure, StateLine, Went,
 };
 use crate::kinds::{self, Kind};
 use crate::logs::{Logs, Target};
@@ -119,6 +119,9 @@ pub struct Shell {
     /// was asked from until they go back or turn elsewhere: a manifest, or
     /// what a subject is granted.
     over: Option<AnyView>,
+    /// The title bar's search, made when the window first draws: it needs
+    /// the window. It is offered the screens, then the clusters read.
+    go_to: Option<Entity<GoTo>>,
     /// The other tabs, each as it was left, with an empty place where the
     /// one shown belongs: its state is the fields above while it is shown.
     tabs: Vec<Page>,
@@ -174,6 +177,7 @@ impl Shell {
             reading: HashMap::new(),
             logs: None,
             over: None,
+            go_to: None,
             tabs: vec![Page::default()],
             at: 0,
             land: false,
@@ -353,6 +357,47 @@ impl Shell {
             self.at -= 1;
         }
         cx.notify();
+    }
+
+    /// A cluster as the title bar's search offers it, apart from a screen
+    /// of the same name.
+    fn cluster_named(name: &str) -> String {
+        format!("Cluster {name}")
+    }
+
+    /// The title bar's search, offering what there is to go to now.
+    fn keep_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<GoTo> {
+        let go_to = match &self.go_to {
+            Some(go_to) => go_to.clone(),
+            None => {
+                let go_to = cx.new(|cx| GoTo::new(window, cx));
+                cx.subscribe(&go_to, |this, _, to: &Went, cx| this.go(&to.0, cx))
+                    .detach();
+                self.go_to = Some(go_to.clone());
+                go_to
+            }
+        };
+        let screens = nav::GROUPS.iter().flat_map(|group| group.screens);
+        let screens = screens.map(|screen| screen.label.to_string());
+        let clusters = self.clusters().iter();
+        let clusters = clusters.map(|cluster| Self::cluster_named(&self.mark(cluster, cx).name));
+        let names: Vec<String> = screens.chain(clusters).collect();
+        go_to.update(cx, |go_to, cx| go_to.offer(names, window, cx));
+        go_to
+    }
+
+    /// Go to what the title bar's search said: a screen, or a cluster.
+    fn go(&mut self, to: &str, cx: &mut Context<Self>) {
+        let mut screens = nav::GROUPS.iter().flat_map(|group| group.screens);
+        if let Some(screen) = screens.find(|screen| screen.label == to) {
+            self.land = true;
+            return self.open(Some(screen), cx);
+        }
+        let clusters = self.clusters().iter();
+        let mut named = clusters.filter(|c| Self::cluster_named(&self.mark(c, cx).name) == to);
+        if let Some(key) = named.next().map(|cluster| cluster.key.clone()) {
+            self.choose(key, cx);
+        }
     }
 
     fn open(&mut self, screen: Option<&'static Screen>, cx: &mut Context<Self>) {
@@ -861,17 +906,23 @@ impl Render for Shell {
         // Here and not where a cluster or a screen is chosen: a table needs
         // the window, and this is the one place every such change passes.
         self.keep_page(window, cx);
+        let go_to = self.keep_go_to(window, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().title_bar)
             .text_color(cx.theme().foreground)
             .child(
-                TitleBar::new().child(
-                    div()
-                        .id("app-name")
-                        .test_support()
-                        .child(Label::new("srelens").text_sm().font_semibold()),
-                ),
+                TitleBar::new()
+                    .child(
+                        div()
+                            .id("app-name")
+                            .test_support()
+                            .child(Label::new("srelens").text_sm().font_semibold()),
+                    )
+                    // In the middle of the bar, as the design draws it.
+                    .child(div().flex_1())
+                    .child(div().w(px(460.)).flex_shrink(1.).child(go_to))
+                    .child(div().flex_1()),
             )
             .child(
                 h_flex()
@@ -1174,6 +1225,10 @@ mod tests {
             assert_eq!(
                 stops,
                 [
+                    // The title bar's search. ponytail: the kit gives its
+                    // combobox no name of its own, here as in the namespace
+                    // picker; the group around it says what it is.
+                    (Role::ComboBox, String::new()),
                     button("alpha"),
                     button("beta"),
                     button("Home"),
@@ -1184,7 +1239,9 @@ mod tests {
                 ]
             );
 
-            // Round again to the first cluster, and choose it.
+            // Round again to the search, then on to the first cluster, and
+            // choose it.
+            tab(window);
             assert_eq!(window.find("rail-0").focused(), Some(true));
             // A press is the key going down and coming up again.
             let enter = Keystroke::parse("enter").unwrap();
@@ -1437,8 +1494,9 @@ mod tests {
             .map(|ix| cluster("/k/config", &format!("cluster-{ix:02}")))
             .collect();
         let opened = opened_with(cx, Map::new(), Ok(many));
-        // The rail is first in the Tab order, a mark at a time.
-        for _ in 0..40 {
+        // After the title bar's search the rail is next in the Tab order, a
+        // mark at a time.
+        for _ in 0..41 {
             see(cx, &opened, |window, cx| {
                 window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
             });
@@ -1720,8 +1778,9 @@ mod tests {
                 window.dispatch_keystroke(key, cx);
             })
         };
-        // Past both clusters and Home to the navigation, which is one stop.
-        for _ in 0..4 {
+        // Past the search, both clusters and Home to the navigation, which
+        // is one stop.
+        for _ in 0..5 {
             key("tab");
         }
         key("home");
@@ -2861,6 +2920,53 @@ mod tests {
             assert_eq!(shown_tab(window), ["Nodes"]);
             assert_eq!(screen(window, "Nodes").selected(), Some(true));
             assert!(window.try_find("close-tab-0").is_none());
+        });
+    }
+
+    /// Everything the navigation and the rail lead to is one search away
+    /// from the title bar, whichever group is closed.
+    #[gpui_kit::test]
+    fn go_to_anything_in_the_title_bar_opens_a_screen_or_a_cluster_by_name(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let _asked = answering(cx, a_cluster);
+        let press = |cx: &mut TestAppContext, label: Option<&str>| {
+            see(cx, &opened, |window, cx| {
+                let at = match label {
+                    Some(label) => window.find_by_label(label),
+                    None => window
+                        .within("go-to")
+                        .find_all_by_role(Role::ComboBox)
+                        .remove(0),
+                }
+                .bounds()
+                .center();
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            });
+        };
+        let offered = |cx: &mut TestAppContext, typed: &str| {
+            see(cx, &opened, |window, cx| window.input(typed, cx));
+            see(cx, &opened, |window, _| {
+                labels(window.find_all_by_role(Role::ListItem))
+            })
+        };
+        press(cx, None);
+        // A screen of a group that is closed in the navigation.
+        assert_eq!(offered(cx, "servi"), ["Services", "ServiceAccounts"]);
+        press(cx, Some("Services"));
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Services"])
+        });
+
+        press(cx, None);
+        assert_eq!(offered(cx, "alph"), ["Cluster alpha"]);
+        press(cx, Some("Cluster alpha"));
+        see(cx, &opened, |window, _| {
+            assert_eq!(window.find("rail-0").selected(), Some(true));
+            // The screen stays: it is the other cluster's services now.
+            assert_eq!(tabs(window), ["Services"]);
         });
     }
 
