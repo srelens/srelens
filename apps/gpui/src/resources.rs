@@ -73,6 +73,7 @@ use crate::components::{
 };
 use crate::kinds::{self, Kind, Order};
 use crate::logs::Target;
+use crate::manifest::Of;
 use crate::status::Tone;
 use srelens_kube::list_cap::APP_LIST_CAP;
 
@@ -136,6 +137,8 @@ struct Picked {
     says: Vec<(&'static str, String)>,
     /// A pod's own: the namespace, pod and container its log is read from.
     logs: Option<Target>,
+    /// What its manifest is asked for by, where it has one.
+    yaml: Option<Of>,
 }
 
 impl Picked {
@@ -152,6 +155,7 @@ impl Picked {
             logs: (kind.screen == "pods")
                 .then(|| Target::of("", "", &row.resource))
                 .flatten(),
+            yaml: Of::row(kind, "", "", &row.resource),
         }
     }
 }
@@ -380,6 +384,9 @@ fn refused(reason: &str) -> bool {
 
 /// Said when the reader chooses namespaces: what is chosen now.
 impl EventEmitter<Chosen> for ResourceList {}
+
+/// The reader asked for the manifest of a resource, from its pane.
+impl EventEmitter<Of> for ResourceList {}
 
 /// The reader asked for the log of a pod, from its pane.
 impl EventEmitter<Target> for ResourceList {}
@@ -830,19 +837,30 @@ impl Render for ResourceList {
                                     ..target
                                 };
                                 let ask = cx.listener(move |_, _, _, cx| cx.emit(target.clone()));
-                                // Its own width, not the pane's.
-                                h_flex().child(
-                                    Button::new("pane-logs")
-                                        .outline()
-                                        .label("Logs")
-                                        .on_click(ask),
-                                )
+                                Button::new("pane-logs")
+                                    .outline()
+                                    .label("Logs")
+                                    .on_click(ask)
                             });
+                            let yaml = picked.yaml.clone().map(|of| {
+                                let of = Of {
+                                    asks: self.asks.clone(),
+                                    cluster: cluster.to_string(),
+                                    ..of
+                                };
+                                let ask = cx.listener(move |_, _, _, cx| cx.emit(of.clone()));
+                                Button::new("pane-yaml")
+                                    .outline()
+                                    .label("YAML")
+                                    .on_click(ask)
+                            });
+                            // Each its own width, not the pane's.
+                            let more = h_flex().gap_2().children(yaml).children(logs);
                             SidePane::new("peek", picked.name.clone(), picked.about.clone(), close)
                                 // Whole, on as many lines as it takes.
                                 .children(picked.note.clone().map(Label::new))
                                 .child(facts)
-                                .children(logs)
+                                .child(more)
                         })),
                 )
                 .into_any_element(),
@@ -876,7 +894,7 @@ mod tests {
     };
     use serde_json::{json, Value};
 
-    use super::{phrase, refused, ResourceList, Target};
+    use super::{phrase, refused, Of, ResourceList, Target};
     use crate::backend::Listed;
     use crate::components::Chosen;
     use crate::fixtures::{backend_listing_kinds, event, pod};
@@ -2177,6 +2195,68 @@ mod tests {
         // Read whole, and the node is no problem any more.
         show(cx, &opened, Ok(without(vec![])));
         assert_eq!(about(cx, &opened), None);
+    }
+
+    /// The pane says a few facts; the manifest says the rest. The list says
+    /// which resource of which cluster is meant, and whoever holds the
+    /// list shows it.
+    #[gpui_kit::test]
+    fn a_pane_offers_the_manifest_of_what_it_is_about_where_there_is_one(cx: &mut TestAppContext) {
+        let heard = |cx: &mut TestAppContext, opened: &Opened| {
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let record = asked.clone();
+            cx.update(|cx| {
+                cx.subscribe(&opened.1, move |_, of: &Of, _| {
+                    record.borrow_mut().push(of.clone())
+                })
+                .detach()
+            });
+            asked
+        };
+        let of = |kind: &'static str, namespace: &str, name: &str| Of {
+            asks: "kind-demo".into(),
+            cluster: "kind-demo".into(),
+            kind,
+            namespace: namespace.into(),
+            name: name.into(),
+        };
+        let worker = pod("payments", "ledger-worker", "Pending", "CrashLoopBackOff");
+        let opened = showing(cx, "pods", Ok(vec![worker]));
+        let asked = heard(cx, &opened);
+        pick(cx, &opened, "ledger-worker");
+        see(cx, &opened, |window, cx| {
+            assert_eq!(label(window, "pane-yaml").as_deref(), Some("YAML"));
+            window.click("pane-yaml", cx);
+        });
+        assert_eq!(*asked.borrow(), [of("Pod", "payments", "ledger-worker")]);
+
+        // One that lives in no namespace is asked for without one.
+        let opened = showing(
+            cx,
+            "nodes",
+            Ok(vec![json!({ "name": "node-1", "status": "Ready" })]),
+        );
+        let asked = heard(cx, &opened);
+        pick(cx, &opened, "node-1");
+        see(cx, &opened, |window, cx| window.click("pane-yaml", cx));
+        assert_eq!(*asked.borrow(), [of("Node", "", "node-1")]);
+
+        // An event's row is not named as its object is: no manifest.
+        let opened = showing(
+            cx,
+            "events",
+            Ok(vec![event(
+                "BackOff",
+                "Warning",
+                "2m",
+                "2026-12-30T10:00:00Z",
+            )]),
+        );
+        pick(cx, &opened, "BackOff");
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("peek").is_some());
+            assert!(window.try_find("pane-yaml").is_none());
+        });
     }
 
     /// The pane about a pod is where a reader asks what it last wrote. The

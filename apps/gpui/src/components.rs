@@ -29,7 +29,7 @@ use gpui_kit::FocusHandle;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, list, px, relative, rgb, AnyElement, App, ClickEvent, Context, ElementId, Entity,
-    EventEmitter, FontWeight, Hsla, ListAlignment, ListState, Role, ScrollHandle, SharedString,
+    EventEmitter, FontWeight, Hsla, ListAlignment, ListOffset, ListState, Role, SharedString,
     StyleRefinement, Window,
 };
 
@@ -737,8 +737,9 @@ fn unread(failed: &[(String, String)]) -> Vec<(String, String)> {
 pub struct LogView {
     id: ElementId,
     text: SharedString,
-    scroll: ScrollHandle,
+    scroll: ListState,
     keys: Option<FocusHandle>,
+    called: &'static str,
 }
 
 /// The most characters of one line of a log that are drawn. A line is laid
@@ -762,14 +763,31 @@ impl LogView {
     pub fn new(
         id: impl Into<ElementId>,
         text: impl Into<SharedString>,
-        scroll: &ScrollHandle,
+        scroll: &ListState,
     ) -> Self {
         Self {
             id: id.into(),
             text: text.into(),
             scroll: scroll.clone(),
             keys: None,
+            called: "Log",
         }
+    }
+
+    /// What a screen reader is told this is, where it is not a log: the
+    /// same view shows any text that is read line by line.
+    pub fn called(self, what: &'static str) -> Self {
+        Self {
+            called: what,
+            ..self
+        }
+    }
+
+    /// Where a log is scrolled to, kept by whoever draws it from one frame
+    /// to the next. When the text changes, its keeper says so with `reset`
+    /// and the number of lines, and `scroll_to_end` to start at the newest.
+    pub fn scroll() -> ListState {
+        ListState::new(0, ListAlignment::Top, px(600.))
     }
 
     /// Let the log hold the keyboard through `focus`, and scroll by it:
@@ -789,18 +807,30 @@ impl RenderOnce for LogView {
         );
         let count = self.text.lines().count();
         let called = match count {
-            1 => "Log, 1 line".to_string(),
-            count => format!("Log, {count} lines"),
+            1 => format!("{}, 1 line", self.called),
+            count => format!("{}, {count} lines", self.called),
         };
-        // ponytail: every line is an element, which is fine for the few
-        // hundred a read returns; a list that draws only what is in view
-        // when a log can be thousands. Colour codes are shown as written.
-        let lines = self.text.lines().map(|line| {
+        // A keeper that did not say the text changed still sees all of it.
+        if self.scroll.item_count() != count {
+            self.scroll.reset(count);
+        }
+        // Where each line is in the text: only the lines in view are drawn,
+        // and a manifest can be twenty thousand. Colour codes are shown as
+        // written.
+        let text = self.text.clone();
+        let start = text.as_ptr() as usize;
+        let found = text.lines().map(|line| {
+            let at = line.as_ptr() as usize - start;
+            at..at + line.len()
+        });
+        let found: Vec<_> = found.collect();
+        let lines = list(self.scroll.clone(), move |line, _, _| {
             div()
-                .flex_none()
                 .w_full()
+                .px_5()
                 .line_height(size * 1.5)
-                .child(Label::new(shown(line)))
+                .child(Label::new(shown(&text[found[line].clone()])))
+                .into_any_element()
         });
         div()
             .id(self.id)
@@ -813,8 +843,6 @@ impl RenderOnce for LogView {
             .w_full()
             .font_family(face)
             .text_size(size)
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
             .when_some(self.keys, |log, focus| {
                 let (scroll, line) = (self.scroll.clone(), size * 1.5);
                 log.track_focus(&focus)
@@ -823,25 +851,22 @@ impl RenderOnce for LogView {
                     .border_color(gpui_kit::transparent_black())
                     .focus(|log| log.border_color(cx.theme().ring))
                     .on_key_down(move |event, window, cx| {
-                        let (page, end) = (scroll.bounds().size.height, scroll.max_offset().y);
-                        let mut at = scroll.offset();
-                        // The offset counts down from nought at the top.
-                        at.y = match event.keystroke.key.as_str() {
-                            "up" => at.y + line,
-                            "down" => at.y - line,
-                            "pageup" => at.y + page,
-                            "pagedown" => at.y - page,
-                            "home" => px(0.),
-                            "end" => -end,
+                        let page = scroll.viewport_bounds().size.height;
+                        // The list keeps it between its two ends.
+                        match event.keystroke.key.as_str() {
+                            "up" => scroll.scroll_by(-line),
+                            "down" => scroll.scroll_by(line),
+                            "pageup" => scroll.scroll_by(-page),
+                            "pagedown" => scroll.scroll_by(page),
+                            "home" => scroll.scroll_to(ListOffset::default()),
+                            "end" => scroll.scroll_to_end(),
                             _ => return,
-                        };
-                        // The handle keeps it between its two ends.
-                        scroll.set_offset(at);
+                        }
                         window.refresh();
                         cx.stop_propagation();
                     })
             })
-            .child(v_flex().w_full().px_5().py_2().children(lines))
+            .child(lines.size_full())
             .vertical_scrollbar(&self.scroll)
     }
 }
@@ -1830,10 +1855,54 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn a_line_view_is_called_what_it_holds(cx: &mut TestAppContext) {
+        let scroll = LogView::scroll();
+        let window = alone(cx, move || {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(280.))
+                .h(px(300.))
+                .child(LogView::new("yaml", "kind: Pod\n", &scroll).called("Manifest"))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(window.find("yaml").label(), Some("Manifest, 1 line"));
+        });
+    }
+
+    /// A manifest can be twenty thousand lines, and every line drawn on
+    /// every frame took over a second a frame.
+    #[gpui_kit::test]
+    fn only_the_lines_in_view_are_drawn_however_many_there_are(cx: &mut TestAppContext) {
+        let scroll = LogView::scroll();
+        let mut text = String::new();
+        for at in 0..20_000 {
+            text.push_str(&format!("    key-{at}: value\n"));
+        }
+        let window = alone(cx, move || {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(280.))
+                .h(px(300.))
+                .child(LogView::new("log", text.clone(), &scroll))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(window.find("log").label(), Some("Log, 20000 lines"));
+            let said = texts(window);
+            assert!(said.len() < 200, "{} lines drawn", said.len());
+            // What a line is set in by is kept: YAML means nothing without it.
+            assert_eq!(said[0].text(), "    key-0: value");
+        });
+    }
+
     /// Five hundred lines are not read with a pointer alone.
     #[gpui_kit::test]
     fn a_log_that_holds_the_keyboard_scrolls_by_it(cx: &mut TestAppContext) {
-        let scroll = gpui_kit::ScrollHandle::new();
+        let scroll = LogView::scroll();
         let mut text = String::from("first\n");
         for at in 0..200 {
             text.push_str(&format!("line {at}\n"));
@@ -1865,22 +1934,28 @@ mod tests {
         });
         assert_eq!(press(cx, "end"), (false, true));
         assert_eq!(press(cx, "home"), (true, false));
-        assert_eq!(scroll.offset().y, px(0.));
+        assert_eq!(at(&scroll), px(0.));
         // An arrow moves by a line, a page key by what is in view.
         press(cx, "down");
-        let line = -scroll.offset().y;
+        let line = at(&scroll);
         assert!(line > px(10.) && line < px(40.), "{line:?}");
         press(cx, "pagedown");
-        assert!(-scroll.offset().y > px(250.), "{:?}", scroll.offset());
+        assert!(at(&scroll) > px(250.), "{:?}", at(&scroll));
         press(cx, "pageup");
-        assert_eq!(-scroll.offset().y, line);
+        assert_eq!(at(&scroll), line);
         // And not past either end.
         press(cx, "up");
         press(cx, "up");
-        assert_eq!(scroll.offset().y, px(0.));
-        press(cx, "end");
-        press(cx, "pagedown");
-        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert_eq!(at(&scroll), px(0.));
+        assert_eq!(press(cx, "end"), (false, true));
+        let end = at(&scroll);
+        assert_eq!(press(cx, "pagedown"), (false, true));
+        assert_eq!(at(&scroll), end);
+    }
+
+    /// How far down a log is scrolled.
+    fn at(scroll: &gpui_kit::ListState) -> gpui_kit::Pixels {
+        -scroll.scroll_px_offset_for_scrollbar().y
     }
 
     /// One line can be a megabyte, and a megabyte laid out again on every
@@ -1889,9 +1964,9 @@ mod tests {
     fn a_line_too_long_to_draw_is_cut_and_says_how_much_of_it_is_not_shown(
         cx: &mut TestAppContext,
     ) {
-        let scroll = gpui_kit::ScrollHandle::new();
+        let scroll = LogView::scroll();
         // Not cut inside a character.
-        let text = format!("{}\n{}\nshort\n", "é".repeat(50_000), "y".repeat(10_000));
+        let text = format!("{}\nshort\n", "é".repeat(50_000));
         let window = alone(cx, move || {
             div()
                 .flex()
@@ -1902,7 +1977,7 @@ mod tests {
                 .into_any_element()
         });
         see(cx, window, |window, _| {
-            assert_eq!(window.find("log").label(), Some("Log, 3 lines"));
+            assert_eq!(window.find("log").label(), Some("Log, 2 lines"));
             let said = texts(window);
             let said: Vec<&str> = said.iter().map(|one| one.text()).collect();
             let cut = format!(
@@ -1914,16 +1989,17 @@ mod tests {
                 "{:?}",
                 said.iter().map(|one| one.len()).collect::<Vec<_>>()
             );
-            // As long as is drawn whole.
-            assert!(said.contains(&"y".repeat(10_000).as_str()));
         });
+        // As long as is drawn is drawn whole.
+        let whole = "y".repeat(10_000);
+        assert_eq!(super::shown(&whole), whole);
     }
 
     #[gpui_kit::test]
     fn a_log_is_drawn_line_for_line_inside_its_room_and_scrolls_to_its_newest_line(
         cx: &mut TestAppContext,
     ) {
-        let scroll = gpui_kit::ScrollHandle::new();
+        let scroll = LogView::scroll();
         let long = "x".repeat(3000);
         let mut text = format!("first\n\n\tindented \u{1b}[31mred\u{1b}[0m\n{long}\n");
         for at in 0..60 {
@@ -1966,7 +2042,7 @@ mod tests {
             }
             assert!(!drawn(window).contains(&"last".to_string()));
         });
-        scroll.scroll_to_bottom();
+        scroll.scroll_to_end();
         see(cx, window, |window, _| {
             let room = window.find("log").bounds();
             let last = texts(window);

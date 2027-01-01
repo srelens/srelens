@@ -56,6 +56,7 @@ use crate::components::{
 };
 use crate::kinds::{self, Kind};
 use crate::logs::{Logs, Target};
+use crate::manifest::{Back, Manifest, Of};
 use crate::nav::{self, Screen};
 use crate::overview::{Open, Overview};
 use crate::resources::ResourceList;
@@ -110,6 +111,9 @@ pub struct Shell {
     /// The Logs screen while it is the page, with the cluster it is for and
     /// the pod it reads, if one was chosen there.
     logs: Option<(Reading, Entity<Logs>)>,
+    /// The manifest a reader asked for from a pane, shown in place of the
+    /// list it was asked from until they go back or turn elsewhere.
+    yaml: Option<Entity<Manifest>>,
     /// The next list opened takes the keyboard: it was asked for from a
     /// control that is gone by the time it is drawn.
     land: bool,
@@ -145,6 +149,7 @@ impl Shell {
             overview: None,
             reading: HashMap::new(),
             logs: None,
+            yaml: None,
             land: false,
             closed: nav::GROUPS
                 .iter()
@@ -244,6 +249,9 @@ impl Shell {
 
     fn open(&mut self, screen: Option<&'static Screen>, cx: &mut Context<Self>) {
         self.screen = screen;
+        // Asked for from the navigation, a screen is its list, not a
+        // manifest left open on it.
+        self.yaml = None;
         cx.notify();
     }
 
@@ -277,6 +285,9 @@ impl Shell {
         self.keep_logs(window, cx);
         let list = wanted.map(|(kind, asks, name)| ((kind.capability, asks, name), kind));
         if self.list.as_ref().map(|(of, _)| of) != list.as_ref().map(|(of, _)| of) {
+            // A manifest is of the list it was asked from: under another
+            // cluster's mark it would be read as that cluster's.
+            self.yaml = None;
             // What a credential that may not list namespaces is shown.
             let declared = self.current().map(|cluster| cluster.namespace.clone());
             let declared = declared.unwrap_or_default();
@@ -294,6 +305,28 @@ impl Shell {
                 }
                 cx.subscribe(&list, move |this, _, chosen: &Chosen, _| {
                     this.scopes.insert(asks.clone(), chosen.0.clone());
+                })
+                .detach();
+                // YAML, pressed in the pane.
+                cx.subscribe_in(&list, window, |this, _, of: &Of, window, cx| {
+                    let manifest = cx.new(|cx| {
+                        let mut manifest = Manifest::new(of.clone(), cx);
+                        manifest.load(cx);
+                        // The button pressed goes with the list.
+                        manifest.focus(window, cx);
+                        manifest
+                    });
+                    cx.subscribe_in(&manifest, window, |this, _, _: &Back, window, cx| {
+                        this.yaml = None;
+                        // And the button pressed goes with the manifest.
+                        if let Some((_, list)) = &this.list {
+                            list.update(cx, |list, cx| list.focus(window, cx));
+                        }
+                        cx.notify();
+                    })
+                    .detach();
+                    this.yaml = Some(manifest);
+                    cx.notify();
                 })
                 .detach();
                 // Logs, pressed in the pane about a pod.
@@ -514,7 +547,12 @@ impl Shell {
                         None => "The kubeconfigs on this machine name no clusters.",
                     }))
             }
-            // A screen is the page's region and sets its own text in.
+            // A screen is the page's region and sets its own text in. A
+            // manifest is shown in place of the list it was asked from,
+            // which is kept as it was left.
+            (Read::Done(_), Some(_), Some(_)) if self.yaml.is_some() => {
+                v_flex().flex_1().min_h_0().children(self.yaml.clone())
+            }
             (Read::Done(_), Some(_), Some(_)) if self.list.is_some() => v_flex()
                 .flex_1()
                 .min_h_0()
@@ -2735,6 +2773,212 @@ mod tests {
                         last.bounds()
                     );
                 }
+            });
+        }
+    }
+
+    /// A cluster with two pods and one Secret with the longest of names,
+    /// where any manifest is `yaml`.
+    fn a_cluster_with_manifests(cx: &mut TestAppContext, yaml: String) -> Answered {
+        let pod = |namespace: &str, name: &str| {
+            json!({
+                "name": name, "namespace": namespace, "phase": "Running", "status": "Running",
+                "ready": "1/1", "restarts": 0, "age": "3d",
+            })
+        };
+        answering(cx, move |capability, input| match capability {
+            "k8s.listPods" => Ok(json!({ "pods": [
+                pod("checkout", "cart-5d4f"), pod("payments", "ledger-worker-7f88"),
+            ] })),
+            "k8s.listSecrets" => Ok(json!({ "secrets": [{
+                "name": LONG_NAME, "namespace": "payments", "type": "Opaque", "keys": 2, "age": "3d",
+            }] })),
+            "k8s.getManifest" => Ok(json!({ "yaml": yaml })),
+            _ => a_cluster(capability, input),
+        })
+    }
+
+    const LONG_NAME: &str =
+        "ledger-reconciliation-worker-database-credentials-for-the-reporting-replica-7f88d9c5b6";
+
+    /// Pick the last row of the list and press `button` in its pane.
+    fn press_in_its_pane(cx: &mut TestAppContext, opened: &Opened, button: &'static str) {
+        until(cx, opened, |window| !pod_rows(window).is_empty());
+        see(cx, opened, |window, cx| {
+            let rows = window.within("page").find_all_by_role(Role::Row);
+            let mut named = rows
+                .iter()
+                .filter(|row| row.label().is_some_and(|l| !l.is_empty()));
+            let at = named.next_back().unwrap().bounds().center();
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+        see(cx, opened, |window, cx| window.click(button, cx));
+    }
+
+    fn how_often(asked: &Answered, capability: &str) -> usize {
+        let asked = asked.lock().unwrap();
+        asked.iter().filter(|(one, _)| *one == capability).count()
+    }
+
+    #[gpui_kit::test]
+    fn yaml_in_a_pane_shows_the_manifest_in_place_of_the_list_and_back_returns_to_the_list_as_it_was(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = a_cluster_with_manifests(cx, "kind: Pod\nmetadata:\n  name: ledger\n".into());
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        until(cx, &opened, |window| pod_rows(window).len() == 2);
+        see(cx, &opened, |window, cx| {
+            window.click("filter", cx);
+            window.input("ledger", cx);
+        });
+        until(cx, &opened, |window| pod_rows(window).len() == 1);
+        press_in_its_pane(cx, &opened, "pane-yaml");
+        until(cx, &opened, |window| window.try_find("yaml").is_some());
+        see(cx, &opened, |window, _| {
+            assert_eq!(called(window, "yaml").as_deref(), Some("Manifest, 3 lines"));
+            assert_eq!(
+                called(window, "yaml-name").as_deref(),
+                Some("ledger-worker-7f88")
+            );
+            assert_eq!(
+                called(window, "yaml-of").as_deref(),
+                Some("Pod · payments · beta")
+            );
+            // In place of the list, on the screen it was opened from.
+            assert!(pod_rows(window).is_empty());
+            assert_eq!(screen(window, "Pods").selected(), Some(true));
+            // The button pressed went with the list: the keyboard is on
+            // the manifest it opened.
+            assert_eq!(window.find("yaml").focused(), Some(true));
+        });
+        {
+            let asked = asked.lock().unwrap();
+            let of = |capability: &str| {
+                let mut asked = asked.iter().filter(|(one, _)| *one == capability);
+                asked.next().map(|(_, input)| input.clone()).unwrap()
+            };
+            // Of the cluster the list was read from, by what that was asked.
+            let (listed, manifest) = (of("k8s.listPods"), of("k8s.getManifest"));
+            assert_eq!(manifest["context"], listed["context"]);
+            assert_eq!(
+                (&manifest["kind"], &manifest["namespace"], &manifest["name"]),
+                (
+                    &json!("Pod"),
+                    &json!("payments"),
+                    &json!("ledger-worker-7f88")
+                )
+            );
+        }
+
+        // Back: the list as it was left, not read again, with the keyboard.
+        see(cx, &opened, |window, cx| window.click("yaml-back", cx));
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("yaml").is_none());
+            assert_eq!(pod_rows(window).len(), 1);
+            assert!(window.try_find("peek").is_some());
+            let focused = window.elements().into_iter();
+            let mut focused = focused.filter(|element| element.try_focused() == Ok(Some(true)));
+            let list = gpui_kit::ElementId::from("list");
+            assert!(
+                focused.any(|element| element.path().contains(&list)),
+                "the keyboard is nowhere in the list"
+            );
+        });
+        assert_eq!(how_often(&asked, "k8s.listPods"), 1);
+    }
+
+    /// One cluster's manifest under another's mark, or a manifest under a
+    /// screen it is not of, would be read as what it is not.
+    #[gpui_kit::test]
+    fn a_manifest_goes_when_the_reader_turns_to_another_cluster_or_screen(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        a_cluster_with_manifests(cx, "kind: Pod\n".into());
+        let open_one = |cx: &mut TestAppContext| {
+            press_in_its_pane(cx, &opened, "pane-yaml");
+            until(cx, &opened, |window| window.try_find("yaml").is_some());
+        };
+        let gone = |cx: &mut TestAppContext| {
+            until(cx, &opened, |window| !pod_rows(window).is_empty());
+            see(cx, &opened, |window, _| {
+                assert!(window.try_find("yaml").is_none())
+            });
+        };
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        open_one(cx);
+        // Another cluster, and back to the first: its list, not the manifest.
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        gone(cx);
+        see(cx, &opened, |window, cx| window.click("rail-1", cx));
+        gone(cx);
+        // Another screen.
+        open_one(cx);
+        see(cx, &opened, |window, cx| open_screen(window, "Secrets", cx));
+        gone(cx);
+        // The same screen, asked for again from the navigation.
+        open_one(cx);
+        see(cx, &opened, |window, cx| open_screen(window, "Secrets", cx));
+        gone(cx);
+    }
+
+    /// A manifest in the frame with the worst it can hold: the longest of
+    /// names, the note about a Secret, twenty thousand lines and one of
+    /// them unbroken and thousands of characters long.
+    #[gpui_kit::test]
+    fn a_manifest_stays_inside_the_page_whatever_it_is_of(cx: &mut TestAppContext) {
+        let mut yaml = format!(
+            "apiVersion: v1\nkind: Secret\ndata:\n  key: {}\n",
+            "x".repeat(5000)
+        );
+        for at in 0..20_000 {
+            yaml.push_str(&format!("  key-{at}: ''\n"));
+        }
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        a_cluster_with_manifests(cx, yaml);
+        see(cx, &opened, |window, cx| open_screen(window, "Secrets", cx));
+        press_in_its_pane(cx, &opened, "pane-yaml");
+        until(cx, &opened, |window| window.try_find("yaml").is_some());
+
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                let (back, name, of, refresh, note, yaml) = (
+                    inside.find("yaml-back").bounds(),
+                    inside.find("yaml-name").bounds(),
+                    inside.find("yaml-of").bounds(),
+                    inside.find("refresh").bounds(),
+                    inside.find("yaml-note").bounds(),
+                    inside.find("yaml").bounds(),
+                );
+                for one in [back, name, of, refresh, note, yaml] {
+                    assert!(
+                        one.left() >= page.left() && one.right() <= page.right(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+                // One row: back, whose it is, and refresh, none over another.
+                assert!(back.right() <= name.left(), "{wide}: {back:?} {name:?}");
+                assert!(name.right() <= of.left(), "{wide}: {name:?} {of:?}");
+                assert!(of.right() <= refresh.left(), "{wide}: {of:?} {refresh:?}");
+                assert!(name.size.width > px(100.), "{wide}: {name:?}");
+                assert!(name.size.height <= px(32.) && of.size.height <= px(32.));
+                assert!(note.top() >= back.bottom() && note.bottom() <= yaml.top());
+                // The manifest is the rest of the page, to its foot.
+                assert!(
+                    page.bottom() - yaml.bottom() < px(2.),
+                    "{wide}: {yaml:?} {page:?}"
+                );
+                assert!(yaml.bottom() <= page.bottom(), "{wide}: {yaml:?} {page:?}");
+                assert!(yaml.size.height > px(300.), "{wide}: {yaml:?}");
+                // Its lines are inside it, and few of the thousands are drawn.
+                let said = texts(window);
+                assert!(said.len() < 400, "{} texts drawn", said.len());
+                let top = said.iter().find(|one| one.text() == "apiVersion: v1");
+                let top = top.expect("starts at its top").bounds();
+                assert!(top.left() >= yaml.left() && top.right() <= yaml.right());
             });
         }
     }

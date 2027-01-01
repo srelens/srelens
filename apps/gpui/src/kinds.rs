@@ -62,6 +62,9 @@ pub struct Kind {
     /// For a list no capability answers: how it is worked out from the
     /// lists of other kinds. Its `capability` and `answer` are then empty.
     pub derived: Option<Derived>,
+    /// The API kind its manifest is asked for by, such as "Deployment".
+    /// None for what has no manifest of its own to show.
+    pub manifest: Option<&'static str>,
     pub columns: &'static [Column],
     /// What a row carries that the table has no room for, said where there
     /// is room: beside the list, about the one row a reader picked. A
@@ -644,6 +647,7 @@ pub static PROBLEMS: Kind = Kind {
         read: problems::read_now,
         counted: problems::counted,
     }),
+    manifest: None,
     columns: &[
         worded("reason", "Problem", 240., problem),
         // No order of its own: its words do not sort from worst to least.
@@ -734,6 +738,7 @@ pub const KINDS: &[Kind] = &[
         answer: "nodes",
         namespaced: false,
         derived: None,
+        manifest: Some("Node"),
         columns: &[
             NAME,
             worded("status", "Status", 220., node),
@@ -753,6 +758,7 @@ pub const KINDS: &[Kind] = &[
         answer: "summaries",
         namespaced: false,
         derived: None,
+        manifest: Some("Namespace"),
         columns: &[
             NAME,
             worded("phase", "Status", 140., phase),
@@ -773,6 +779,7 @@ pub const KINDS: &[Kind] = &[
         answer: "events",
         namespaced: true,
         derived: None,
+        manifest: None,
         columns: &[
             // Narrow enough that all seven are in view in the window the
             // app opens with, with the message at more than its least.
@@ -803,6 +810,7 @@ pub const KINDS: &[Kind] = &[
         answer: "pods",
         namespaced: true,
         derived: None,
+        manifest: Some("Pod"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -826,6 +834,7 @@ pub const KINDS: &[Kind] = &[
         answer: "deployments",
         namespaced: true,
         derived: None,
+        manifest: Some("Deployment"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -845,6 +854,7 @@ pub const KINDS: &[Kind] = &[
         answer: "statefulsets",
         namespaced: true,
         derived: None,
+        manifest: Some("StatefulSet"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -864,6 +874,7 @@ pub const KINDS: &[Kind] = &[
         answer: "daemonsets",
         namespaced: true,
         derived: None,
+        manifest: Some("DaemonSet"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -888,6 +899,7 @@ pub const KINDS: &[Kind] = &[
         answer: "jobs",
         namespaced: true,
         derived: None,
+        manifest: Some("Job"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -908,6 +920,7 @@ pub const KINDS: &[Kind] = &[
         answer: "cronjobs",
         namespaced: true,
         derived: None,
+        manifest: Some("CronJob"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -928,6 +941,7 @@ pub const KINDS: &[Kind] = &[
         answer: "configmaps",
         namespaced: true,
         derived: None,
+        manifest: Some("ConfigMap"),
         columns: &[NAME, NAMESPACE, plain("keys", "Keys", 80.), AGE],
         facts: &[],
     },
@@ -940,6 +954,7 @@ pub const KINDS: &[Kind] = &[
         answer: "secrets",
         namespaced: true,
         derived: None,
+        manifest: Some("Secret"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -958,6 +973,7 @@ pub const KINDS: &[Kind] = &[
         answer: "services",
         namespaced: true,
         derived: None,
+        manifest: Some("Service"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -978,6 +994,7 @@ pub const KINDS: &[Kind] = &[
         answer: "ingresses",
         namespaced: true,
         derived: None,
+        manifest: Some("Ingress"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -998,6 +1015,7 @@ pub const KINDS: &[Kind] = &[
         answer: "endpointslices",
         namespaced: true,
         derived: None,
+        manifest: Some("EndpointSlice"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -1018,6 +1036,7 @@ pub const KINDS: &[Kind] = &[
         answer: "networkpolicies",
         namespaced: true,
         derived: None,
+        manifest: Some("NetworkPolicy"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -1038,6 +1057,7 @@ pub const KINDS: &[Kind] = &[
         answer: "persistentvolumeclaims",
         namespaced: true,
         derived: None,
+        manifest: Some("PersistentVolumeClaim"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -1062,6 +1082,7 @@ pub const KINDS: &[Kind] = &[
         answer: "persistentvolumes",
         namespaced: false,
         derived: None,
+        manifest: Some("PersistentVolume"),
         columns: &[
             NAME,
             Column {
@@ -1086,6 +1107,7 @@ pub const KINDS: &[Kind] = &[
         answer: "storageclasses",
         namespaced: false,
         derived: None,
+        manifest: Some("StorageClass"),
         columns: &[
             NAME,
             plain("provisioner", "Provisioner", 260.),
@@ -1105,6 +1127,7 @@ pub const KINDS: &[Kind] = &[
         answer: "serviceaccounts",
         namespaced: true,
         derived: None,
+        manifest: Some("ServiceAccount"),
         columns: &[NAME, NAMESPACE, plain("secrets", "Secrets", 80.), AGE],
         facts: &[],
     },
@@ -1117,6 +1140,7 @@ pub const KINDS: &[Kind] = &[
         answer: "roles",
         namespaced: true,
         derived: None,
+        manifest: Some("Role"),
         columns: &[NAME, NAMESPACE, plain("rules", "Rules", 80.), AGE],
         facts: &[],
     },
@@ -1129,6 +1153,7 @@ pub const KINDS: &[Kind] = &[
         answer: "rolebindings",
         namespaced: true,
         derived: None,
+        manifest: Some("RoleBinding"),
         columns: &[
             NAME,
             NAMESPACE,
@@ -1147,6 +1172,7 @@ pub const KINDS: &[Kind] = &[
         answer: "clusterroles",
         namespaced: false,
         derived: None,
+        manifest: Some("ClusterRole"),
         columns: &[NAME, plain("rules", "Rules", 80.), AGE],
         facts: &[],
     },
@@ -1159,6 +1185,7 @@ pub const KINDS: &[Kind] = &[
         answer: "clusterrolebindings",
         namespaced: false,
         derived: None,
+        manifest: Some("ClusterRoleBinding"),
         columns: &[
             NAME,
             plain("role", "Role", 260.),
@@ -1180,6 +1207,7 @@ pub const KINDS: &[Kind] = &[
         answer: "releases",
         namespaced: true,
         derived: None,
+        manifest: None,
         columns: &[
             Column {
                 heading: "Release",
@@ -1210,6 +1238,7 @@ mod tests {
 
     use super::{age_seconds, of, on, since, storage_size, Order, KINDS};
     use crate::backend::Backend;
+    use crate::manifest::{asks, Of};
     use crate::nav;
     use crate::status::Tone::{self, Danger, Success, Warning};
 
@@ -1252,6 +1281,133 @@ mod tests {
                 kind.screen
             );
         }
+    }
+
+    /// A kind's name for a reader is not what the API calls it, and a kind
+    /// the backend cannot place would be asked for in the wrong group, or
+    /// in `default`, and nothing would say so. So: every kind, listed and
+    /// then asked for through the real registry, and where the request went.
+    #[test]
+    fn a_manifest_is_asked_for_where_the_api_server_keeps_that_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ClientCache::new_many(vec![]);
+        let registry = srelens_registry::build_registry_with_paths_and_settings(
+            cache.clone(),
+            vec![],
+            Some(dir.path().join("settings.json")),
+        );
+        let backend = Backend::new(registry).unwrap();
+        let requests = backend.wait(async {
+            let (client, requests) = fake_api(|asked| match asked.path.ends_with("/one") {
+                true => {
+                    json!({ "apiVersion": "v1", "kind": "Thing", "metadata": { "name": "one" } })
+                }
+                false => listed(asked),
+            });
+            cache.preload("kind-demo", client).await;
+            requests
+        });
+        let core = "/api/v1/namespaces/payments";
+        let group =
+            |group: &str, plural: &str| format!("/apis/{group}/namespaces/payments/{plural}/one");
+        let rbac = "rbac.authorization.k8s.io/v1";
+        let expected: Vec<(&str, Option<String>)> = vec![
+            ("node", Some("/api/v1/nodes/one".into())),
+            ("namespace", Some("/api/v1/namespaces/one".into())),
+            // Its row is named by a key of the list's, not by the object.
+            ("event", None),
+            ("pod", Some(format!("{core}/pods/one"))),
+            ("deployment", Some(group("apps/v1", "deployments"))),
+            ("StatefulSet", Some(group("apps/v1", "statefulsets"))),
+            ("DaemonSet", Some(group("apps/v1", "daemonsets"))),
+            ("job", Some(group("batch/v1", "jobs"))),
+            ("CronJob", Some(group("batch/v1", "cronjobs"))),
+            ("ConfigMap", Some(format!("{core}/configmaps/one"))),
+            ("secret", Some(format!("{core}/secrets/one"))),
+            ("service", Some(format!("{core}/services/one"))),
+            ("ingress", Some(group("networking.k8s.io/v1", "ingresses"))),
+            (
+                "EndpointSlice",
+                Some(group("discovery.k8s.io/v1", "endpointslices")),
+            ),
+            (
+                "NetworkPolicy",
+                Some(group("networking.k8s.io/v1", "networkpolicies")),
+            ),
+            (
+                "PersistentVolumeClaim",
+                Some(format!("{core}/persistentvolumeclaims/one")),
+            ),
+            (
+                "PersistentVolume",
+                Some("/api/v1/persistentvolumes/one".into()),
+            ),
+            (
+                "StorageClass",
+                Some("/apis/storage.k8s.io/v1/storageclasses/one".into()),
+            ),
+            (
+                "ServiceAccount",
+                Some(format!("{core}/serviceaccounts/one")),
+            ),
+            ("role", Some(group(rbac, "roles"))),
+            ("RoleBinding", Some(group(rbac, "rolebindings"))),
+            (
+                "ClusterRole",
+                Some(format!("/apis/{rbac}/clusterroles/one")),
+            ),
+            (
+                "ClusterRoleBinding",
+                Some(format!("/apis/{rbac}/clusterrolebindings/one")),
+            ),
+            // A release is Helm's, kept in a Secret: not a manifest to show.
+            ("Helm release", None),
+        ];
+        assert_eq!(
+            KINDS.iter().map(|kind| kind.one).collect::<Vec<_>>(),
+            expected.iter().map(|(one, _)| *one).collect::<Vec<_>>()
+        );
+        for (kind, (one, path)) in KINDS.iter().zip(expected) {
+            let listed = backend.wait(backend.list(kind, "kind-demo", &[]));
+            let listed = listed.unwrap_or_else(|why| panic!("{one}: {why}"));
+            let of = Of::row(kind, "kind-demo", "kind-demo", &listed.rows[0]);
+            requests.lock().unwrap().clear();
+            let went = of.map(|of| {
+                let answer = backend.wait(backend.call::<Value>("k8s.getManifest", asks(&of)));
+                assert!(answer.is_ok(), "{one}: {answer:?}");
+                let seen = requests.lock().unwrap();
+                let got = seen.iter().filter(|seen| seen.path.ends_with("/one"));
+                got.map(|seen| seen.path.clone())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            assert_eq!(went, path, "{one}");
+        }
+        // Problems are worked out, not kept.
+        assert_eq!(super::PROBLEMS.manifest, None);
+    }
+
+    /// A kind that lives in a namespace is read from `default` when none
+    /// is named: the wrong object, and nothing says so. A row that names
+    /// none has no manifest to ask for.
+    #[test]
+    fn a_row_that_does_not_say_where_it_lives_has_no_manifest_to_ask_for() {
+        let pods = of("pods").unwrap();
+        let row = |namespace: &str, name: &str| json!({ "name": name, "namespace": namespace });
+        let found = Of::row(pods, "asks", "demo", &row("payments", "web")).unwrap();
+        assert_eq!(
+            asks(&found),
+            json!({ "context": "asks", "kind": "Pod", "namespace": "payments", "name": "web" })
+        );
+        assert_eq!(Of::row(pods, "asks", "demo", &row("", "web")), None);
+        assert_eq!(Of::row(pods, "asks", "demo", &row("payments", "")), None);
+        // One that lives in none is asked for without one, whatever its row says.
+        let nodes = of("nodes").unwrap();
+        let found = Of::row(nodes, "asks", "demo", &row("payments", "node-1")).unwrap();
+        assert_eq!(
+            asks(&found),
+            json!({ "context": "asks", "kind": "Node", "name": "node-1" })
+        );
     }
 
     /// One resource of any kind, as a stand-in API server lists it: the

@@ -12,7 +12,7 @@ use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, AnyElement, Context, FocusHandle, ScrollHandle, Window};
+use gpui_kit::{div, px, AnyElement, Context, FocusHandle, ListState, Window};
 use serde_json::{json, Value};
 
 use crate::backend::Backend;
@@ -83,7 +83,7 @@ pub struct Logs {
     /// How many times it was read: an answer to an earlier read is late.
     asked: usize,
     read: Read,
-    scroll: ScrollHandle,
+    scroll: ListState,
     /// The log's hold on the keyboard.
     focus: FocusHandle,
 }
@@ -95,7 +95,7 @@ impl Logs {
             previous: false,
             asked: 0,
             read: Read::Reading,
-            scroll: ScrollHandle::new(),
+            scroll: LogView::scroll(),
             focus: cx.focus_handle(),
         }
     }
@@ -147,11 +147,14 @@ impl Logs {
             return;
         }
         self.read = match read {
-            Ok(wrote) => Read::Done(wrote),
+            Ok(wrote) => {
+                // The newest line is the one a reader came for.
+                self.scroll.reset(wrote.lines().count());
+                self.scroll.scroll_to_end();
+                Read::Done(wrote)
+            }
             Err(reason) => Read::Failed(reason),
         };
-        // The newest line is the one a reader came for.
-        self.scroll.scroll_to_bottom();
         cx.notify();
     }
 

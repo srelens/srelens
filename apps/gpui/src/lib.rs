@@ -8,6 +8,7 @@ pub mod components;
 mod fixtures;
 pub mod kinds;
 pub mod logs;
+pub mod manifest;
 pub mod marks;
 pub mod nav;
 pub mod overview;
