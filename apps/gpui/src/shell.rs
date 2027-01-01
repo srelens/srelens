@@ -55,6 +55,7 @@ use crate::components::{
     StateLine,
 };
 use crate::kinds::{self, Kind};
+use crate::logs::{Logs, Target};
 use crate::nav::{self, Screen};
 use crate::overview::{Open, Overview};
 use crate::resources::ResourceList;
@@ -69,6 +70,10 @@ enum Read {
     /// In the order of the rail.
     Done(Vec<ContextDto>),
 }
+
+/// What the Logs screen is for: a cluster, by what it is asked by, and the
+/// pod chosen on it, if one was.
+type Reading = (String, Option<Target>);
 
 pub struct Shell {
     /// The settings shared with the Tauri app; empty when they could not be read.
@@ -99,6 +104,12 @@ pub struct Shell {
     /// The overview of the cluster being shown, with what it is asked by,
     /// while the overview is the screen.
     overview: Option<(String, Entity<Overview>)>,
+    /// The pod whose log a reader last asked for, for each cluster by what
+    /// it is asked by. It outlives a look at another screen or cluster.
+    reading: HashMap<String, Target>,
+    /// The Logs screen while it is the page, with the cluster it is for and
+    /// the pod it reads, if one was chosen there.
+    logs: Option<(Reading, Entity<Logs>)>,
     /// The next list opened takes the keyboard: it was asked for from a
     /// control that is gone by the time it is drawn.
     land: bool,
@@ -132,6 +143,8 @@ impl Shell {
             scopes: HashMap::new(),
             part: None,
             overview: None,
+            reading: HashMap::new(),
+            logs: None,
             land: false,
             closed: nav::GROUPS
                 .iter()
@@ -261,6 +274,7 @@ impl Shell {
         };
 
         self.keep_overview(cx);
+        self.keep_logs(cx);
         let list = wanted.map(|(kind, asks, name)| ((kind.capability, asks, name), kind));
         if self.list.as_ref().map(|(of, _)| of) != list.as_ref().map(|(of, _)| of) {
             // What a credential that may not list namespaces is shown.
@@ -282,9 +296,40 @@ impl Shell {
                     this.scopes.insert(asks.clone(), chosen.0.clone());
                 })
                 .detach();
+                // Logs, pressed in the pane about a pod.
+                cx.subscribe(&list, |this, _, target: &Target, cx| {
+                    this.reading.insert(target.asks.clone(), target.clone());
+                    let mut screens = nav::GROUPS.iter().flat_map(|group| group.screens);
+                    let logs = screens.find(|screen| screen.id == "logs");
+                    this.open(logs.or(this.screen), cx);
+                })
+                .detach();
                 (of, list)
             });
         }
+    }
+
+    /// Open, keep or close the Logs screen, so that there is one exactly
+    /// while it is the page, reading the pod chosen on the cluster shown.
+    fn keep_logs(&mut self, cx: &mut Context<Self>) {
+        let wanted = match (self.screen, self.current()) {
+            (Some(screen), Some(cluster)) if screen.id == "logs" => {
+                let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
+                Some((asks.clone(), self.reading.get(asks).cloned()))
+            }
+            _ => None,
+        };
+        if self.logs.as_ref().map(|(of, _)| of) == wanted.as_ref() {
+            return;
+        }
+        self.logs = wanted.map(|of| {
+            let logs = cx.new(|cx| {
+                let mut logs = Logs::new(of.1.clone());
+                logs.load(cx);
+                logs
+            });
+            (of, logs)
+        });
     }
 
     /// Open, keep or close the overview, so that there is one exactly while
@@ -473,6 +518,10 @@ impl Shell {
                 .flex_1()
                 .min_h_0()
                 .children(self.overview.as_ref().map(|(_, overview)| overview.clone())),
+            (Read::Done(_), Some(_), Some(_)) if self.logs.is_some() => v_flex()
+                .flex_1()
+                .min_h_0()
+                .children(self.logs.as_ref().map(|(_, logs)| logs.clone())),
             (Read::Done(_), Some(_), Some(screen)) => body
                 .child(heading(screen.label.into()))
                 .child(Self::state(format!(
@@ -2683,6 +2732,171 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A cluster with one pod, crash-looping, whose containers are an init
+    /// container and `worker`, and whose log is `wrote`.
+    fn a_worker_writing(cx: &mut TestAppContext, pod: &'static str, wrote: String) -> Answered {
+        answering(cx, move |capability, input| match capability {
+            "k8s.listPods" => Ok(json!({ "pods": [{
+                "name": pod, "namespace": "payments", "phase": "Running",
+                "status": "CrashLoopBackOff", "ready": "0/1", "restarts": 14, "age": "3d",
+                "containers": [{ "name": "migrate", "kind": "init" }, { "name": "worker", "kind": "app" }],
+            }] })),
+            "k8s.podLogs" => Ok(json!({ "logs": wrote })),
+            _ => a_cluster(capability, input),
+        })
+    }
+
+    /// Pick the pod of the list and press Logs in its pane.
+    fn ask_for_its_log(cx: &mut TestAppContext, opened: &Opened) {
+        until(cx, opened, |window| !pod_rows(window).is_empty());
+        see(cx, opened, |window, cx| {
+            let rows = window.within("page").find_all_by_role(Role::Row);
+            let mut named = rows
+                .iter()
+                .filter(|row| row.label().is_some_and(|l| !l.is_empty()));
+            let at = named.next_back().unwrap().bounds().center();
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+        see(cx, opened, |window, cx| window.click("pane-logs", cx));
+    }
+
+    #[gpui_kit::test]
+    fn logs_in_a_pods_pane_opens_the_logs_screen_on_that_pod_and_keeps_it_for_that_cluster(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = a_worker_writing(
+            cx,
+            "ledger-worker-7f88",
+            "starting\nFATAL: no database\n".into(),
+        );
+        // From the navigation, before any pod was chosen.
+        see(cx, &opened, |window, cx| open_screen(window, "Logs", cx));
+        see(cx, &opened, |window, _| {
+            let state = called(window, "page-state").unwrap_or_default();
+            assert!(state.starts_with("No pod is chosen."), "{state}");
+        });
+
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        ask_for_its_log(cx, &opened);
+        until(cx, &opened, |window| window.try_find("log").is_some());
+        see(cx, &opened, |window, _| {
+            assert_eq!(tabs(window), ["Logs"]);
+            assert_eq!(screen(window, "Logs").selected(), Some(true));
+            assert_eq!(
+                called(window, "logs-of").as_deref(),
+                Some("ledger-worker-7f88 · worker · payments · beta")
+            );
+            assert_eq!(called(window, "log").as_deref(), Some("Log, 2 lines"));
+        });
+        {
+            let asked = asked.lock().unwrap();
+            let of = |capability: &str| {
+                let mut asked = asked.iter().filter(|(one, _)| *one == capability);
+                asked.next().map(|(_, input)| input.clone()).unwrap()
+            };
+            // Of the cluster the list was read from, by what that was asked.
+            let (listed, log) = (of("k8s.listPods"), of("k8s.podLogs"));
+            assert_eq!(log["context"], listed["context"]);
+            assert_eq!(
+                (&log["namespace"], &log["pod"], &log["container"]),
+                (
+                    &json!("payments"),
+                    &json!("ledger-worker-7f88"),
+                    &json!("worker")
+                )
+            );
+        }
+
+        // It is still the pod of the screen after a look elsewhere.
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        see(cx, &opened, |window, cx| open_screen(window, "Logs", cx));
+        until(cx, &opened, |window| window.try_find("log").is_some());
+        // Another cluster has no pod of that choice.
+        see(cx, &opened, |window, cx| window.click("rail-0", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(screen(window, "Logs").selected(), Some(true));
+            let state = called(window, "page-state").unwrap_or_default();
+            assert!(state.starts_with("No pod is chosen."), "{state}");
+            assert!(window.try_find("log").is_none());
+        });
+        // And back on its own cluster it is chosen still.
+        see(cx, &opened, |window, cx| window.click("rail-1", cx));
+        until(cx, &opened, |window| window.try_find("log").is_some());
+    }
+
+    /// The log in the frame with the worst it can hold: a pod with a long
+    /// name, as many lines as are read, one of them unbroken and thousands
+    /// of characters long.
+    #[gpui_kit::test]
+    fn a_log_stays_inside_the_page_and_starts_at_its_newest_line(cx: &mut TestAppContext) {
+        const POD: &str = "ledger-reconciliation-worker-with-a-very-long-name-7f88d9c5b6-x2k9q";
+        let mut wrote = String::new();
+        for at in 0..498 {
+            wrote.push_str(&format!(
+                "2026-12-31T10:00:{:02}Z INFO line {at}\n",
+                at % 60
+            ));
+        }
+        wrote.push_str(&"x".repeat(5000));
+        wrote.push_str("\nthe newest line\n");
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        a_worker_writing(cx, POD, wrote);
+        see(cx, &opened, |window, cx| open_screen(window, "Pods", cx));
+        ask_for_its_log(cx, &opened);
+        until(cx, &opened, |window| window.try_find("log").is_some());
+
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                assert_eq!(
+                    inside.find("logs-count").label(),
+                    Some("The last 500 lines of this run")
+                );
+                let (of, run, refresh, log) = (
+                    inside.find("logs-of").bounds(),
+                    inside.find("run").bounds(),
+                    inside.find("refresh").bounds(),
+                    inside.find("log").bounds(),
+                );
+                for one in [of, run, refresh, inside.find("logs-count").bounds(), log] {
+                    assert!(
+                        one.left() >= page.left() && one.right() <= page.right(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+                // Whose log it is gives way to the controls, on one line.
+                assert!(of.right() <= run.left(), "{wide}: {of:?} {run:?}");
+                assert!(run.right() <= refresh.left(), "{wide}: {run:?} {refresh:?}");
+                assert!(of.size.height <= px(32.), "{wide}: {of:?}");
+                // The log is the rest of the page, to its foot.
+                assert!(log.bottom() <= page.bottom(), "{wide}: {log:?} {page:?}");
+                assert!(
+                    page.bottom() - log.bottom() < px(2.),
+                    "{wide}: {log:?} {page:?}"
+                );
+                assert!(log.size.height > px(300.), "{wide}: {log:?}");
+            });
+        }
+        // After the read the newest line is the one in view.
+        cx.simulate_window_resize(opened.0.into(), size(px(1440.), px(900.)));
+        see(cx, &opened, |window, _| {
+            let log = window.find("log").bounds();
+            let said = texts(window);
+            let newest = said.iter().find(|one| one.text() == "the newest line");
+            let newest = newest.expect("drawn");
+            assert!(newest.visible());
+            assert!(
+                newest.bounds().bottom() <= log.bottom() && newest.bounds().top() >= log.top(),
+                "{:?} {log:?}",
+                newest.bounds()
+            );
+        });
     }
 
     /// Problems in the frame with the most they say above their table: one

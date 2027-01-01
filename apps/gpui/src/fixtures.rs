@@ -129,12 +129,13 @@ pub fn pods(pods: &[Value]) -> Value {
     json!({ "pods": pods })
 }
 
-/// What the overview reads besides lists.
-const OVERVIEW_READS: [&str; 4] = [
+/// What the overview and the logs read besides lists.
+const OVERVIEW_READS: [&str; 5] = [
     "k8s.clusterInfo",
     "k8s.clusterFacts",
     "k8s.podOverview",
     "k8s.countResources",
+    "k8s.podLogs",
 ];
 
 /// A backend where `answer` stands in for the clusters, for everything the

@@ -28,8 +28,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, list, px, relative, rgb, AnyElement, App, ClickEvent, Context, ElementId, Entity,
-    EventEmitter, FontWeight, Hsla, ListAlignment, ListState, Role, SharedString, StyleRefinement,
-    Window,
+    EventEmitter, FontWeight, Hsla, ListAlignment, ListState, Role, ScrollHandle, SharedString,
+    StyleRefinement, Window,
 };
 
 use crate::status::Tone;
@@ -725,6 +725,73 @@ fn unread(failed: &[(String, String)]) -> Vec<(String, String)> {
     groups.into_iter().map(said).collect()
 }
 
+/// What a program wrote, line for line as it wrote it, in the fixed-width
+/// face: a log.
+///
+/// It takes the room it is given and scrolls inside it; `scroll` is the
+/// caller's, so a screen can start at the newest line. A line too long for
+/// its width goes on to the next. A screen reader hears how many lines
+/// there are, and each line as text.
+#[derive(IntoElement)]
+pub struct LogView {
+    id: ElementId,
+    text: SharedString,
+    scroll: ScrollHandle,
+}
+
+impl LogView {
+    pub fn new(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        scroll: &ScrollHandle,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            scroll: scroll.clone(),
+        }
+    }
+}
+
+impl RenderOnce for LogView {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (face, size) = (
+            cx.theme().mono_font_family.clone(),
+            cx.theme().mono_font_size,
+        );
+        let count = self.text.lines().count();
+        let called = match count {
+            1 => "Log, 1 line".to_string(),
+            count => format!("Log, {count} lines"),
+        };
+        // ponytail: every line is an element, which is fine for the few
+        // hundred a read returns; a list that draws only what is in view
+        // when a log can be thousands. Colour codes are shown as written.
+        let lines = self.text.lines().map(|line| {
+            div()
+                .flex_none()
+                .w_full()
+                .line_height(size * 1.5)
+                .child(Label::new(line.to_string()))
+        });
+        div()
+            .id(self.id)
+            .test_support()
+            .role(Role::Log)
+            .aria_label(called)
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .font_family(face)
+            .text_size(size)
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .child(v_flex().w_full().px_5().py_2().children(lines))
+            .vertical_scrollbar(&self.scroll)
+    }
+}
+
 /// What could not be read and why, in the words of whatever failed, where
 /// the way to read again is elsewhere on the page. A page of several parts,
 /// each read on its own, says one of these for each reason; a page that is
@@ -1038,7 +1105,7 @@ mod tests {
     };
 
     use super::{
-        nav_heading, nav_row, unread, Chosen, ClusterMark, CountRow, ErrorNotice, Facts,
+        nav_heading, nav_row, unread, Chosen, ClusterMark, CountRow, ErrorNotice, Facts, LogView,
         NamespacePicker, NavList, NavTitle, ReadFailure, SectionHead, SidePane, Stat, StateLine,
         Stats, StatusMark, Unread,
     };
@@ -1707,6 +1774,67 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_log_is_drawn_line_for_line_inside_its_room_and_scrolls_to_its_newest_line(
+        cx: &mut TestAppContext,
+    ) {
+        let scroll = gpui_kit::ScrollHandle::new();
+        let long = "x".repeat(3000);
+        let mut text = format!("first\n\n\tindented \u{1b}[31mred\u{1b}[0m\n{long}\n");
+        for at in 0..60 {
+            text.push_str(&format!("line {at}\n"));
+        }
+        text.push_str("last\n");
+        let handle = scroll.clone();
+        let window = alone(cx, move || {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(280.))
+                .h(px(300.))
+                .child(LogView::new("log", text.clone(), &handle))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            let log = window.find("log");
+            // A line that ends the text is not one more, empty, line.
+            assert_eq!(log.label(), Some("Log, 65 lines"));
+            let room = log.bounds();
+            assert_eq!((room.size.width, room.size.height), (px(280.), px(300.)));
+            let said = texts(window);
+            let at = |text: &str| {
+                let one = said.iter().find(|one| one.text() == text);
+                one.unwrap_or_else(|| panic!("no {text:?}")).bounds()
+            };
+            // An empty line takes a line's room: the third starts two down.
+            let (first, third) = (at("first"), at("\tindented \u{1b}[31mred\u{1b}[0m"));
+            assert_eq!(third.top() - first.top(), first.size.height * 2.);
+            // The long line goes on to the next lines, inside the log.
+            let long = at(&long);
+            assert!(long.size.height > first.size.height * 10., "{long:?}");
+            for one in &said {
+                let one = one.bounds();
+                assert!(
+                    one.left() >= room.left() && one.right() <= room.right(),
+                    "{one:?} outside {room:?}"
+                );
+            }
+            assert!(!drawn(window).contains(&"last".to_string()));
+        });
+        scroll.scroll_to_bottom();
+        see(cx, window, |window, _| {
+            let room = window.find("log").bounds();
+            let last = texts(window);
+            let last = last.iter().find(|one| one.text() == "last").unwrap();
+            assert!(last.visible());
+            assert!(
+                last.bounds().bottom() <= room.bottom(),
+                "{:?} {room:?}",
+                last.bounds()
+            );
+        });
     }
 
     #[gpui_kit::test]

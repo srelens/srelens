@@ -72,6 +72,7 @@ use crate::components::{
     Unread,
 };
 use crate::kinds::{self, Kind, Order};
+use crate::logs::Target;
 use crate::status::Tone;
 use srelens_kube::list_cap::APP_LIST_CAP;
 
@@ -133,6 +134,8 @@ struct Picked {
     /// The sentence its kind says of it, which the table cuts short.
     note: Option<SharedString>,
     says: Vec<(&'static str, String)>,
+    /// A pod's own: the namespace, pod and container its log is read from.
+    logs: Option<Target>,
 }
 
 impl Picked {
@@ -145,6 +148,10 @@ impl Picked {
             about: kind.about(&row.resource).into(),
             note: kind.note(&row.resource).map(Into::into),
             says: kind.says(&row.resource),
+            // Of no cluster yet: the list knows which it reads.
+            logs: (kind.screen == "pods")
+                .then(|| Target::of("", "", &row.resource))
+                .flatten(),
         }
     }
 }
@@ -373,6 +380,9 @@ fn refused(reason: &str) -> bool {
 
 /// Said when the reader chooses namespaces: what is chosen now.
 impl EventEmitter<Chosen> for ResourceList {}
+
+/// The reader asked for the log of a pod, from its pane.
+impl EventEmitter<Target> for ResourceList {}
 
 impl ResourceList {
     /// The screen for `kind` in `cluster`, saying its rows are being read.
@@ -813,10 +823,26 @@ impl Render for ResourceList {
                                     facts.fact(name, value)
                                 });
                             let close = cx.listener(|this, _, window, cx| this.close(window, cx));
+                            let logs = picked.logs.clone().map(|target| {
+                                let target = Target {
+                                    asks: self.asks.clone(),
+                                    cluster: cluster.to_string(),
+                                    ..target
+                                };
+                                let ask = cx.listener(move |_, _, _, cx| cx.emit(target.clone()));
+                                // Its own width, not the pane's.
+                                h_flex().child(
+                                    Button::new("pane-logs")
+                                        .outline()
+                                        .label("Logs")
+                                        .on_click(ask),
+                                )
+                            });
                             SidePane::new("peek", picked.name.clone(), picked.about.clone(), close)
                                 // Whole, on as many lines as it takes.
                                 .children(picked.note.clone().map(Label::new))
                                 .child(facts)
+                                .children(logs)
                         })),
                 )
                 .into_any_element(),
@@ -850,7 +876,7 @@ mod tests {
     };
     use serde_json::{json, Value};
 
-    use super::{phrase, refused, ResourceList};
+    use super::{phrase, refused, ResourceList, Target};
     use crate::backend::Listed;
     use crate::components::Chosen;
     use crate::fixtures::{backend_listing_kinds, event, pod};
@@ -2151,6 +2177,59 @@ mod tests {
         // Read whole, and the node is no problem any more.
         show(cx, &opened, Ok(without(vec![])));
         assert_eq!(about(cx, &opened), None);
+    }
+
+    /// The pane about a pod is where a reader asks what it last wrote. The
+    /// list says which container of which pod of which cluster is meant;
+    /// whoever holds the list opens the log.
+    #[gpui_kit::test]
+    fn a_pods_pane_offers_its_log_and_names_the_container_it_means(cx: &mut TestAppContext) {
+        let mut worker = pod("payments", "ledger-worker", "Pending", "CrashLoopBackOff");
+        worker["containers"] = json!([
+            { "name": "migrate", "kind": "init" },
+            { "name": "worker", "kind": "app" },
+        ]);
+        // A row that names no container has no log to ask for.
+        let cart = pod("checkout", "cart", "Running", "Running");
+        let opened = showing(cx, "pods", Ok(vec![cart, worker.clone()]));
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let heard = asked.clone();
+        cx.update(|cx| {
+            cx.subscribe(&opened.1, move |_, target: &Target, _| {
+                heard.borrow_mut().push(target.clone())
+            })
+            .detach()
+        });
+
+        pick(cx, &opened, "cart");
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("pane-logs").is_none())
+        });
+        pick(cx, &opened, "ledger-worker");
+        see(cx, &opened, |window, cx| {
+            assert_eq!(label(window, "pane-logs").as_deref(), Some("Logs"));
+            window.click("pane-logs", cx);
+        });
+        assert_eq!(
+            *asked.borrow(),
+            [Target {
+                asks: "kind-demo".into(),
+                cluster: "kind-demo".into(),
+                namespace: "payments".into(),
+                pod: "ledger-worker".into(),
+                container: "worker".into(),
+            }]
+        );
+
+        // Only a pod has a log, whatever a row of another kind carries.
+        let mut api = deployment("payments", "api", "2/2");
+        api["containers"] = worker["containers"].clone();
+        let opened = showing(cx, "deployments", Ok(vec![api]));
+        pick(cx, &opened, "api");
+        see(cx, &opened, |window, _| {
+            assert!(window.try_find("peek").is_some());
+            assert!(window.try_find("pane-logs").is_none());
+        });
     }
 
     fn two_pods() -> Vec<Value> {

@@ -7,6 +7,7 @@ pub mod components;
 #[cfg(test)]
 mod fixtures;
 pub mod kinds;
+pub mod logs;
 pub mod marks;
 pub mod nav;
 pub mod overview;
