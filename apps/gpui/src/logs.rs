@@ -12,7 +12,7 @@ use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, AnyElement, Context, ScrollHandle, Window};
+use gpui_kit::{div, px, AnyElement, Context, FocusHandle, ScrollHandle, Window};
 use serde_json::{json, Value};
 
 use crate::backend::Backend;
@@ -84,17 +84,26 @@ pub struct Logs {
     asked: usize,
     read: Read,
     scroll: ScrollHandle,
+    /// The log's hold on the keyboard.
+    focus: FocusHandle,
 }
 
 impl Logs {
-    pub fn new(target: Option<Target>) -> Self {
+    pub fn new(target: Option<Target>, cx: &mut Context<Self>) -> Self {
         Self {
             target,
             previous: false,
             asked: 0,
             read: Read::Reading,
             scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
         }
+    }
+
+    /// Put the keyboard on the log: the control that opened this screen is
+    /// gone by the time it is drawn.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
     }
 
     /// Read the log again, as an answer to this time of asking.
@@ -214,15 +223,14 @@ impl Render for Logs {
         };
         let body: AnyElement = match &self.read {
             Read::Reading => said(format!("Reading what {pod} last wrote")),
-            // The API server's refusal of a run that never was.
+            // The API server's refusal when there is no run before, or
+            // what it wrote is gone.
             Read::Failed(reason)
                 if self.previous
                     && reason.contains("previous terminated container")
                     && reason.contains("not found") =>
             {
-                said(format!(
-                    "{pod} has not restarted, so there is no run before this one."
-                ))
+                said(format!("{pod} has no earlier run to read."))
             }
             Read::Failed(reason) => div()
                 .px_5()
@@ -250,7 +258,7 @@ impl Render for Logs {
                         .min_h_0()
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .child(LogView::new("log", wrote.clone(), &self.scroll)),
+                        .child(LogView::new("log", wrote.clone(), &self.scroll).keys(&self.focus)),
                 )
                 .into_any_element(),
         };
@@ -284,7 +292,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let mut logs = None;
         let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
-            let view = cx.new(|_| Logs::new(target));
+            let view = cx.new(|cx| Logs::new(target, cx));
             logs = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -493,10 +501,92 @@ mod tests {
         until(cx, &opened, |_| asked.lock().unwrap().len() == 2);
     }
 
-    /// A container that never restarted has no run before: the API server
-    /// refuses, in these words, and that is the ordinary case, not a fault.
+    /// Not after a redraw or two: a reader must not see the oldest lines
+    /// first and then be moved.
     #[gpui_kit::test]
-    fn a_container_that_never_restarted_is_said_to_have_no_run_before(cx: &mut TestAppContext) {
+    fn the_newest_line_is_in_view_on_the_first_frame_the_log_is_drawn(cx: &mut TestAppContext) {
+        let mut wrote = String::new();
+        for at in 0..400 {
+            wrote.push_str(&format!("line {at}\n"));
+        }
+        wrote.push_str("the newest line\n");
+        let wrote: &'static str = wrote.leak();
+        answering(cx, move |_| Ok(wrote));
+        let opened = open(cx, Some(worker()));
+        cx.update(|cx| opened.1.update(cx, |logs, cx| logs.load(cx)));
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let newest = see(cx, &opened, |window, _| {
+                let log = window.try_find("log")?.bounds();
+                let said = gpui_kit::base::test_support::texts(window);
+                let newest = said.iter().find(|one| one.text() == "the newest line");
+                Some(
+                    newest
+                        .is_some_and(|one| one.visible() && one.bounds().bottom() <= log.bottom()),
+                )
+            });
+            match newest {
+                Some(in_view) => return assert!(in_view, "drawn at the oldest line first"),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("the log was never drawn");
+    }
+
+    /// What a pod's row says of its containers is what `Target::of` reads:
+    /// if the two disagreed, the Logs button would be gone from every pod
+    /// and nothing would say so. So: the real registry's row.
+    #[test]
+    fn the_container_is_chosen_from_what_the_real_capability_says_of_a_pod() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ClientCache::new_many(vec![]);
+        let registry = srelens_registry::build_registry_with_paths_and_settings(
+            cache.clone(),
+            vec![],
+            Some(dir.path().join("settings.json")),
+        );
+        let backend = Backend::new(registry).unwrap();
+        backend.wait(async {
+            let (client, _) = fake_api(|_| {
+                json!({ "kind": "PodList", "apiVersion": "v1", "metadata": {}, "items": [{
+                    "metadata": {
+                        "name": "ledger-worker-7f88", "namespace": "payments",
+                        "creationTimestamp": "2026-12-27T08:00:00Z",
+                    },
+                    "spec": {
+                        "initContainers": [{ "name": "migrate", "image": "acme/migrate:1" }],
+                        "containers": [
+                            { "name": "worker", "image": "acme/worker:1" },
+                            { "name": "metrics", "image": "acme/metrics:1" },
+                        ],
+                    },
+                    "status": { "phase": "Running" },
+                }] })
+            });
+            cache.preload("kind-demo", client).await;
+        });
+        let pods = crate::kinds::of("pods").unwrap();
+        let listed = backend.wait(backend.list(pods, "kind-demo", &[])).unwrap();
+        let containers = listed.rows[0]["containers"].as_array().unwrap();
+        let containers: Vec<_> = containers
+            .iter()
+            .map(|one| (one["name"].as_str().unwrap(), one["kind"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            containers,
+            [("worker", "app"), ("metrics", "app"), ("migrate", "init")]
+        );
+        assert_eq!(
+            Target::of("kind-demo", "kind-demo", &listed.rows[0]),
+            Some(worker())
+        );
+    }
+
+    /// The API server refuses the run before in these words when a
+    /// container never restarted, and when what it wrote before is gone.
+    /// Either is ordinary, not a fault, and neither is told from the other.
+    #[gpui_kit::test]
+    fn a_container_with_no_earlier_run_to_read_is_said_to_have_none(cx: &mut TestAppContext) {
         const NONE: &str = "ApiError: previous terminated container \"worker\" in pod \"ledger-worker-7f88\" not found: BadRequest (Status { status: Some(Failure), code: 400 })";
         answering(cx, |previous| match previous {
             true => Err(NONE),
@@ -511,7 +601,7 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 called(window, "page-state").as_deref(),
-                Some("ledger-worker-7f88 has not restarted, so there is no run before this one.")
+                Some("ledger-worker-7f88 has no earlier run to read.")
             );
             assert!(window.try_find("load-error").is_none());
             assert_eq!(run(window), ["Previous run"]);

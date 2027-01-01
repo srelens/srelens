@@ -274,7 +274,7 @@ impl Shell {
         };
 
         self.keep_overview(cx);
-        self.keep_logs(cx);
+        self.keep_logs(window, cx);
         let list = wanted.map(|(kind, asks, name)| ((kind.capability, asks, name), kind));
         if self.list.as_ref().map(|(of, _)| of) != list.as_ref().map(|(of, _)| of) {
             // What a credential that may not list namespaces is shown.
@@ -299,6 +299,8 @@ impl Shell {
                 // Logs, pressed in the pane about a pod.
                 cx.subscribe(&list, |this, _, target: &Target, cx| {
                     this.reading.insert(target.asks.clone(), target.clone());
+                    // The button pressed goes with the list.
+                    this.land = true;
                     let mut screens = nav::GROUPS.iter().flat_map(|group| group.screens);
                     let logs = screens.find(|screen| screen.id == "logs");
                     this.open(logs.or(this.screen), cx);
@@ -311,7 +313,7 @@ impl Shell {
 
     /// Open, keep or close the Logs screen, so that there is one exactly
     /// while it is the page, reading the pod chosen on the cluster shown.
-    fn keep_logs(&mut self, cx: &mut Context<Self>) {
+    fn keep_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = match (self.screen, self.current()) {
             (Some(screen), Some(cluster)) if screen.id == "logs" => {
                 let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
@@ -324,10 +326,13 @@ impl Shell {
         }
         self.logs = wanted.map(|of| {
             let logs = cx.new(|cx| {
-                let mut logs = Logs::new(of.1.clone());
+                let mut logs = Logs::new(of.1.clone(), cx);
                 logs.load(cx);
                 logs
             });
+            if std::mem::take(&mut self.land) {
+                logs.update(cx, |logs, cx| logs.focus(window, cx));
+            }
             (of, logs)
         });
     }
@@ -2791,6 +2796,9 @@ mod tests {
                 Some("ledger-worker-7f88 · worker · payments · beta")
             );
             assert_eq!(called(window, "log").as_deref(), Some("Log, 2 lines"));
+            // The button pressed went with the list: the keyboard is on
+            // the log it opened, not nowhere.
+            assert_eq!(window.find("log").focused(), Some(true));
         });
         {
             let asked = asked.lock().unwrap();
