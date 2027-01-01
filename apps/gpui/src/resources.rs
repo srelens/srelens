@@ -58,7 +58,7 @@ use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
 use gpui_kit::component::SelectionKey;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -273,6 +273,19 @@ impl TableDelegate for Rows {
         col_ix == self.kind.filling()
     }
 
+    /// The design's heading: small, and quieter than the rows under it.
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        Label::new(self.kind.columns[col_ix].heading)
+            .text_size(px(11.))
+            .font_medium()
+            .text_color(cx.theme().muted_foreground)
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -285,21 +298,27 @@ impl TableDelegate for Rows {
         // drawn is the design's mark for allowed or not.
         if let Some(allowed) = self.kind.columns[col_ix].marked(&text) {
             let theme = cx.theme();
+            // Each as tall as a line of the row's words, and in its middle.
+            let line = || div().flex().items_center().h_full();
             let mark = match allowed {
-                true => div()
+                true => line()
                     .id("verb-allowed")
                     .child(Icon::new(IconName::Check).text_color(theme.success)),
-                false => div()
+                false => line()
                     .id("verb-not")
                     .text_color(theme.muted_foreground)
                     .child("–"),
             };
             return mark.test_support().into_any_element();
         }
+        // In the middle of the row's height, whatever it is made of: the
+        // kit sets a cell's content at its top.
+        let middle = div().size_full().flex().items_center();
         match tone {
-            Some(tone) => StatusMark::new(text, tone).into_any_element(),
-            None => div().truncate().child(text).into_any_element(),
+            Some(tone) => middle.child(StatusMark::new(text, tone)),
+            None => middle.child(div().w_full().truncate().child(text)),
         }
+        .into_any_element()
     }
 
     /// The kit follows a picked row by this through its own ordering.
@@ -756,9 +775,21 @@ impl Render for ResourceList {
             .child(Label::new(kind.title).text_xl().font_semibold())
             // A count in a few words. One that is a sentence has a line of
             // its own below.
+            .children((listed && kind.derived.is_none()).then(|| {
+                // The number alone where the count is only a number: the
+                // heading beside it says of what.
+                let plain = all && self.gaps.is_empty();
+                let drawn = match plain {
+                    true => read.to_string(),
+                    false => count.clone(),
+                };
+                StateLine::new("list-count", count.clone()).pill(drawn)
+            }))
+            // Which cluster's, as the design's crumb. A list given its rows
+            // is a part of a page that says so itself.
             .children(
-                (listed && kind.derived.is_none())
-                    .then(|| StateLine::new("list-count", count.clone())),
+                (!kind.capability.is_empty())
+                    .then(|| StateLine::new("list-cluster", cluster.clone()).one_line()),
             )
             .child(div().flex_1())
             .children(
@@ -876,6 +907,9 @@ impl Render for ResourceList {
                             // than is left pushes the pane off the screen.
                             div().flex_1().min_w_0().child(
                                 DataTable::new(&self.table)
+                                    // The design's row.
+                                    .with_size(px(34.))
+                                    .header_row_height(px(32.))
                                     .bordered(false)
                                     .accessibility_label(format!("{} of {cluster}", kind.title)),
                             ),
@@ -1222,6 +1256,40 @@ mod tests {
             );
             assert!(window.try_find("page-state").is_none());
             assert_eq!(label(window, "refresh").as_deref(), Some("Refresh"));
+        });
+    }
+
+    /// The design's page: the count a pill of the number beside the
+    /// heading, the cluster it is of after it, quiet small headings over
+    /// rows 34 tall.
+    #[gpui_kit::test]
+    fn a_list_is_drawn_to_the_designs_measures(cx: &mut TestAppContext) {
+        let nodes = ["node-a", "node-b", "node-c"].map(|name| node(name, "Ready", false));
+        let opened = showing(cx, "nodes", Ok(nodes.to_vec()));
+        see(cx, &opened, |window, _| {
+            let count = window.find("list-count");
+            // Called what it counts, and drawn as the number: the heading
+            // beside it says of what.
+            assert_eq!(count.label(), Some("3 nodes"));
+            assert_eq!(count.bounds().size.height, px(20.));
+            let words = drawn(window);
+            assert!(words.iter().any(|drawn| drawn == "3"), "{words:?}");
+            assert!(!words.iter().any(|drawn| drawn == "3 nodes"), "{words:?}");
+            let cluster = window.find("list-cluster");
+            assert_eq!(cluster.label(), Some("kind-demo"));
+            assert!(cluster.bounds().left() >= count.bounds().right());
+
+            let rows = window.find_all_by_role(Role::Row);
+            assert_eq!(rows[0].bounds().size.height, px(34.));
+            let all = texts(window);
+            // A heading is the list's own to draw, small and quiet. How
+            // small is not in what a test can measure: a line is as tall
+            // whatever its letters, so that is looked at in the window.
+            assert!(all.iter().any(|text| text.text() == "Name"));
+            // A status sits on the row's line, as the row's other words do.
+            let status = all.iter().find(|text| text.text() == "Ready").unwrap();
+            let off = (status.bounds().center().y - rows[0].bounds().center().y).abs();
+            assert!(off <= px(1.), "{off:?}");
         });
     }
 

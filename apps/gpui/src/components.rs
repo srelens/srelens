@@ -102,6 +102,8 @@ pub struct StateLine {
     id: ElementId,
     text: SharedString,
     one_line: bool,
+    /// What a pill draws, where that is shorter than what it is called.
+    pill: Option<SharedString>,
 }
 
 impl StateLine {
@@ -110,11 +112,20 @@ impl StateLine {
             id: id.into(),
             text: text.into(),
             one_line: false,
+            pill: None,
         }
     }
 }
 
 impl StateLine {
+    /// Draw it as the design's tag, a small pill that holds `drawn`: a
+    /// count beside a heading that says of what. It is still called all of
+    /// what it says.
+    pub fn pill(mut self, drawn: impl Into<SharedString>) -> Self {
+        self.pill = Some(drawn.into());
+        self
+    }
+
     /// Keep it to one line, cut where it does not fit what holds it: for a
     /// line beside a heading, where a second line has no room. A screen
     /// reader still hears all of it.
@@ -132,8 +143,19 @@ impl RenderOnce for StateLine {
             .role(Role::Status)
             .aria_label(self.text.clone())
             .when(self.one_line, |line| line.min_w_0())
+            .when(self.pill.is_some(), |line| {
+                line.flex()
+                    .flex_none()
+                    .items_center()
+                    .h_5()
+                    .px_2()
+                    .rounded_full()
+                    .bg(cx.theme().muted)
+                    .text_size(px(11.))
+                    .font_medium()
+            })
             .child(
-                Label::new(self.text)
+                Label::new(self.pill.unwrap_or(self.text))
                     .text_color(cx.theme().muted_foreground)
                     .when(self.one_line, |text| text.truncate()),
             )

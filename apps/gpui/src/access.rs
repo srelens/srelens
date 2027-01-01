@@ -884,6 +884,17 @@ mod tests {
                     .count()
             };
             assert_eq!((drawn("verb-allowed"), drawn("verb-not")), (2, 4));
+            // The cluster is said once, beside whose access this is.
+            assert!(window.try_find("list-cluster").is_none());
+            // Both on the row's own line, as its words are.
+            let middle = |mark: &'static str| {
+                let mark = gpui_kit::ElementId::from(mark);
+                let mut all = window.elements().into_iter();
+                let found = all.find(|element| element.path().last() == Some(&mark));
+                found.unwrap().bounds().center().y
+            };
+            let apart = (middle("verb-allowed") - middle("verb-not")).abs();
+            assert!(apart <= px(1.), "{apart:?}");
         });
 
         turn_to(cx, &opened, "Bindings");
