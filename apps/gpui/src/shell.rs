@@ -2685,6 +2685,129 @@ mod tests {
         }
     }
 
+    /// Problems in the frame with the most they say above their table: one
+    /// list refused in many words and one cut short, a count that is no more
+    /// than a floor, and a filter on.
+    #[gpui_kit::test]
+    fn problems_keep_what_was_not_read_and_their_count_inside_the_page(cx: &mut TestAppContext) {
+        const REFUSAL: &str = "nodes is forbidden: User \"system:serviceaccount:payments:release-viewer\" cannot list resource \"nodes\" in API group \"\" at the cluster scope";
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        cx.update(|cx| {
+            cx.set_global(backend_listing_kinds(|kind, _| match kind.screen {
+                "pods" => {
+                    let pod = |name: String, status: &str, ready: &str| {
+                        json!({ "name": name, "namespace": "payments-reconciliation-eu-west-1",
+                            "phase": "Running", "status": status, "ready": ready, "restarts": 1234,
+                            "waitingReason": status.replace("Running", ""), "age": "3d",
+                            "created": "2026-12-27T08:00:00Z" })
+                    };
+                    let mut pods: Vec<Value> = (0..12)
+                        .map(|at| pod(format!("ledger-reconciliation-worker-7f88d9c5b6-{at:05}"), "CrashLoopBackOff", "0/3"))
+                        .collect();
+                    pods.push(pod("cart".into(), "Running", "1/1"));
+                    Ok(json!({ "pods": pods }))
+                }
+                "nodes" => Err(REFUSAL.to_string()),
+                "events" => {
+                    // Problems are of the last hour by the clock.
+                    let now = (srelens_kube::k8s_openapi::jiff::Timestamp::now() - Duration::from_secs(60)).to_string();
+                    let warned = |name: &str, about: &str, reason: &str| {
+                        json!({ "name": name, "namespace": "payments-reconciliation-eu-west-1",
+                            "type": "Warning", "reason": reason, "object": about,
+                            "objectApiVersion": "v1", "count": 4096, "created": now, "age": "1m",
+                            "message": "Back-off restarting failed container ledger-reconciliation-worker in pod ledger-reconciliation-worker-7f88d9c5b6-00000_payments-reconciliation-eu-west-1" })
+                    };
+                    let worker = "Pod/ledger-reconciliation-worker-7f88d9c5b6-00000";
+                    Ok(json!({ "truncated": true, "events": [
+                        warned("a", worker, "BackOff"),
+                        warned("b", worker, "Unhealthy"),
+                        warned("c", worker, "FailedMount"),
+                        warned("d", "Pod/cart", "Unhealthy"),
+                        warned("e", "Pod/gone", "FailedScheduling"),
+                    ] }))
+                }
+                _ => Ok(one_of(kind)),
+            }))
+        });
+        cx.executor().allow_parking();
+        see(cx, &opened, |window, cx| {
+            open_screen(window, "Problems", cx)
+        });
+        until(cx, &opened, |window| !pod_rows(window).is_empty());
+        see(cx, &opened, |window, cx| {
+            window.click("filter", cx);
+            window.input("crashloop", cx);
+        });
+
+        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+            cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
+            see(cx, &opened, |window, _| {
+                let first = pod_rows(window).remove(0);
+                let page = window.find("page").bounds();
+                let inside = window.within("page");
+                assert_eq!(
+                    inside.find("list-count").label(),
+                    Some("At least 13 current problems, 1 earlier warning · 12 shown")
+                );
+                assert_eq!(
+                    inside.find("list-gap-0").label(),
+                    Some("The nodes could not be read.")
+                );
+                assert_eq!(inside.find("list-gap-0-reason").label(), Some(REFUSAL));
+                assert_eq!(
+                    inside.find("list-gap-1").label(),
+                    Some("The events past the first 2000 could not be read.")
+                );
+                assert!(
+                    first.starts_with("CrashLoopBackOff, Critical, Pod ledger-reconciliation-worker-7f88d9c5b6-00000, payments-reconciliation-eu-west-1, 0/3 ready · 1234 restarts · Back-off restarting failed container "),
+                    "{first}"
+                );
+                let picker = inside.find_all_by_role(Role::ComboBox).remove(0).bounds();
+                let count = inside.find("list-count").bounds();
+                let above = [
+                    count,
+                    picker,
+                    inside.find("refresh").bounds(),
+                    inside.find("filter").bounds(),
+                    inside.find("list-gap-0").bounds(),
+                    inside.find("list-gap-0-reason").bounds(),
+                    inside.find("list-gap-1").bounds(),
+                    inside.find("list-gap-1-reason").bounds(),
+                ];
+                for one in above {
+                    assert!(
+                        one.left() >= page.left() && one.right() <= page.right(),
+                        "{wide}: {one:?} outside {page:?}"
+                    );
+                }
+                // The count is a sentence: on a line of its own, under the
+                // heading's row, where it has the page's width.
+                assert!(
+                    count.top() >= picker.bottom() && count.size.height <= px(32.),
+                    "{wide}: {count:?} {picker:?}"
+                );
+                // Under all of that there are still rows to read.
+                let rows = inside.find_all_by_role(Role::Row);
+                let row = rows.first().unwrap().bounds();
+                assert!(
+                    row.top() >= above[7].bottom() && row.bottom() <= page.bottom(),
+                    "{wide}: {row:?} {:?} {page:?}",
+                    above[7]
+                );
+                if wide > 1000. {
+                    let headings = inside.find_all_by_role(Role::ColumnHeader);
+                    let last = headings.last().unwrap();
+                    assert_eq!(last.label(), Some("Age"));
+                    assert!(
+                        last.bounds().right() <= page.right(),
+                        "{:?} {page:?}",
+                        last.bounds()
+                    );
+                }
+            });
+        }
+    }
+
     /// Helm releases in the frame, at the window the app opens with and at
     /// the smallest it allows: every column in view at the first, and a
     /// read the cluster refuses, which names Secrets and not releases

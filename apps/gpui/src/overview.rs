@@ -22,8 +22,9 @@ use gpui_kit::{div, px, Context, EventEmitter, SharedString, Window};
 use serde_json::{json, Value};
 
 use crate::backend::{Backend, Listed};
-use crate::components::{CountRow, Facts, SectionHead, Stat, StateLine, Stats, Unread};
+use crate::components::{sentence, CountRow, Facts, SectionHead, Stat, StateLine, Stats, Unread};
 use crate::kinds;
+use crate::problems::short_of_ready;
 use crate::status::{pod_status, Tone};
 
 /// What stands for a figure there is none of yet.
@@ -149,13 +150,6 @@ fn nodes(listed: &Listed) -> (String, Stands) {
     (format!("{}{more}", rows.len()), stands)
 }
 
-/// `said`, with a capital to start it.
-fn sentence(said: &str) -> String {
-    let mut letters = said.chars();
-    let first = letters.next().map(|first| first.to_uppercase().to_string());
-    format!("{}{}", first.unwrap_or_default(), letters.as_str())
-}
-
 /// How many pods, and how many of them are not ready, from
 /// `k8s.podOverview`: every pod of the cluster, with each that is not
 /// simply running described. Not ready are those the pods list marks as
@@ -197,15 +191,6 @@ fn pods(answer: &Value) -> Result<(i64, Stands), String> {
     Ok((total, stands))
 }
 
-/// Whether a pod's `ready`, such as "1/2", says fewer are ready than there
-/// are. One that says nothing a number can be read from is not called short.
-fn short_of_ready(ready: &str) -> bool {
-    let Some((ready, of)) = ready.split_once('/') else {
-        return false;
-    };
-    matches!((ready.trim().parse::<u32>(), of.trim().parse::<u32>()), (Ok(ready), Ok(of)) if ready < of)
-}
-
 /// The count of each of [`COUNTED`], or why that one could not be counted,
 /// from `k8s.countResources`.
 fn counts(answer: &Value) -> Result<Vec<Result<i64, String>>, String> {
@@ -220,39 +205,6 @@ fn counts(answer: &Value) -> Result<Vec<Result<i64, String>>, String> {
             .collect()),
         _ => Err("k8s.countResources answered without its counts".to_string()),
     }
-}
-
-/// What to say of the parts that could not be read: one sentence for each
-/// reason, naming every part that failed for it, in the order given.
-///
-/// A capability can put words of its own before the reason another gives
-/// bare ("the cluster did not answer: ..."), so a reason that ends with
-/// another is that reason: an unreachable cluster is said once, in the words
-/// met first.
-fn unread(failed: &[(String, String)]) -> Vec<(String, String)> {
-    // No reason ends every reason, and is none of them.
-    let same =
-        |a: &str, b: &str| a.is_empty() == b.is_empty() && (a.ends_with(b) || b.ends_with(a));
-    // Each part goes with the first reason met that is its own.
-    let mut groups: Vec<(&String, Vec<&str>)> = Vec::new();
-    for (what, why) in failed {
-        match groups.iter_mut().find(|(reason, _)| same(reason, why)) {
-            Some((_, parts)) => parts.push(what),
-            None => groups.push((why, vec![what])),
-        }
-    }
-    let said = |(reason, parts): (&String, Vec<&str>)| {
-        let list = match parts.split_last() {
-            Some((last, [])) => last.to_string(),
-            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-            None => String::new(),
-        };
-        (
-            format!("{} could not be read.", sentence(&list)),
-            reason.clone(),
-        )
-    };
-    groups.into_iter().map(said).collect()
 }
 
 /// What `k8s.countResources` is asked of `cluster`: each of [`COUNTED`], in
@@ -551,11 +503,7 @@ impl Render for Overview {
                     .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
             );
 
-        let unread = unread(&self.failed());
-        let unread = unread
-            .into_iter()
-            .enumerate()
-            .map(|(at, (said, reason))| Unread::new(format!("unread-{at}"), said, reason));
+        let unread = Unread::each("unread", &self.failed());
         let tiles = Stats::new(
             "figures",
             [
@@ -606,8 +554,8 @@ mod tests {
     use srelens_kube::test_support::{fake_api, Seen};
 
     use super::{
-        control_plane, count_input, counts, nodes, pods, unread, version, Arrived, ControlPlane,
-        Metrics, Open, Overview,
+        control_plane, count_input, counts, nodes, pods, version, Arrived, ControlPlane, Metrics,
+        Open, Overview,
     };
     use crate::backend::{Backend, Listed};
     use crate::fixtures::{a_cluster, backend_answering};
@@ -1362,92 +1310,5 @@ mod tests {
         let wrong = Err("k8s.countResources answered without its counts".to_string());
         assert_eq!(counts(&short), wrong);
         assert_eq!(counts(&json!({})), wrong);
-    }
-
-    #[test]
-    fn what_could_not_be_read_is_said_once_for_each_reason() {
-        let failed = |what: &str, why: &str| (what.to_string(), why.to_string());
-        assert_eq!(unread(&[]), []);
-        // One capability's reason inside another's words is one reason: a
-        // cluster that cannot be reached is said once, in the words met
-        // first. (What a real one answers, with the server down.)
-        let down = "ServiceError: client error (Connect)";
-        assert_eq!(
-            unread(&[
-                failed("the nodes", down),
-                failed("the counts", &format!("the cluster did not answer: {down}")),
-                failed("the pods", down),
-            ]),
-            [failed(
-                "The nodes, the counts and the pods could not be read.",
-                down
-            )]
-        );
-        // A part that gave no reason is not every other reason's.
-        assert_eq!(
-            unread(&[
-                failed("the nodes", ""),
-                failed("the pods", "connection refused"),
-                failed("the counts", ""),
-            ]),
-            [
-                failed("The nodes and the counts could not be read.", ""),
-                failed("The pods could not be read.", "connection refused"),
-            ]
-        );
-        // A part is named once, though its reason is inside two others.
-        assert_eq!(
-            unread(&[
-                failed("the nodes", &format!("list nodes: {down}")),
-                failed("the counts", &format!("the cluster did not answer: {down}")),
-                failed("the pods", down),
-            ]),
-            [
-                failed(
-                    "The nodes and the pods could not be read.",
-                    &format!("list nodes: {down}")
-                ),
-                failed(
-                    "The counts could not be read.",
-                    &format!("the cluster did not answer: {down}")
-                ),
-            ]
-        );
-        assert_eq!(
-            unread(&[
-                failed("the counts", &format!("the cluster did not answer: {down}")),
-                failed("the pods", down),
-                failed("the nodes", "nodes is forbidden"),
-            ]),
-            [
-                failed(
-                    "The counts and the pods could not be read.",
-                    &format!("the cluster did not answer: {down}")
-                ),
-                failed("The nodes could not be read.", "nodes is forbidden"),
-            ]
-        );
-        assert_eq!(
-            unread(&[failed("the nodes", "connection refused")]),
-            [failed("The nodes could not be read.", "connection refused")]
-        );
-        assert_eq!(
-            unread(&[
-                failed("the server's version", "connection refused"),
-                failed("the nodes", "connection refused"),
-                failed("the count of Services", "services is forbidden"),
-                failed("the pods", "connection refused"),
-            ]),
-            [
-                failed(
-                    "The server's version, the nodes and the pods could not be read.",
-                    "connection refused"
-                ),
-                failed(
-                    "The count of Services could not be read.",
-                    "services is forbidden"
-                ),
-            ]
-        );
     }
 }

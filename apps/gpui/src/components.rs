@@ -685,6 +685,46 @@ impl RenderOnce for SectionHead {
     }
 }
 
+/// `said`, with a capital to start it.
+pub(crate) fn sentence(said: &str) -> String {
+    let mut letters = said.chars();
+    let first = letters.next().map(|first| first.to_uppercase().to_string());
+    format!("{}{}", first.unwrap_or_default(), letters.as_str())
+}
+
+/// What to say of the parts that could not be read: one sentence for each
+/// reason, naming every part that failed for it, in the order given.
+///
+/// A capability can put words of its own before the reason another gives
+/// bare ("the cluster did not answer: ..."), so a reason that ends with
+/// another is that reason: an unreachable cluster is said once, in the words
+/// met first.
+fn unread(failed: &[(String, String)]) -> Vec<(String, String)> {
+    // No reason ends every reason, and is none of them.
+    let same =
+        |a: &str, b: &str| a.is_empty() == b.is_empty() && (a.ends_with(b) || b.ends_with(a));
+    // Each part goes with the first reason met that is its own.
+    let mut groups: Vec<(&String, Vec<&str>)> = Vec::new();
+    for (what, why) in failed {
+        match groups.iter_mut().find(|(reason, _)| same(reason, why)) {
+            Some((_, parts)) => parts.push(what),
+            None => groups.push((why, vec![what])),
+        }
+    }
+    let said = |(reason, parts): (&String, Vec<&str>)| {
+        let list = match parts.split_last() {
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        (
+            format!("{} could not be read.", sentence(&list)),
+            reason.clone(),
+        )
+    };
+    groups.into_iter().map(said).collect()
+}
+
 /// What could not be read and why, in the words of whatever failed, where
 /// the way to read again is elsewhere on the page. A page of several parts,
 /// each read on its own, says one of these for each reason; a page that is
@@ -710,6 +750,15 @@ impl Unread {
             said: said.into(),
             reason: reason.into(),
         }
+    }
+
+    /// The notices for `failed`, each a part that could not be read with
+    /// why: one for each reason, naming every part that failed for it. Their
+    /// ids are `id` with their place after it, from `-0`.
+    pub fn each(id: &str, failed: &[(String, String)]) -> Vec<Self> {
+        let said = unread(failed).into_iter().enumerate();
+        said.map(|(at, (said, reason))| Self::new(format!("{id}-{at}"), said, reason))
+            .collect()
     }
 }
 
@@ -989,9 +1038,9 @@ mod tests {
     };
 
     use super::{
-        nav_heading, nav_row, Chosen, ClusterMark, CountRow, ErrorNotice, Facts, NamespacePicker,
-        NavList, NavTitle, ReadFailure, SectionHead, SidePane, Stat, StateLine, Stats, StatusMark,
-        Unread,
+        nav_heading, nav_row, unread, Chosen, ClusterMark, CountRow, ErrorNotice, Facts,
+        NamespacePicker, NavList, NavTitle, ReadFailure, SectionHead, SidePane, Stat, StateLine,
+        Stats, StatusMark, Unread,
     };
     use crate::status::Tone;
     use gpui_kit::assets::IconName;
@@ -1571,6 +1620,93 @@ mod tests {
             assert!(title.right() < note.left(), "{title:?} {note:?}");
             assert!(title.top() < note.bottom() && note.top() < title.bottom());
         });
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_said_once_for_each_reason() {
+        let failed = |what: &str, why: &str| (what.to_string(), why.to_string());
+        assert_eq!(unread(&[]), []);
+        // One capability's reason inside another's words is one reason: a
+        // cluster that cannot be reached is said once, in the words met
+        // first. (What a real one answers, with the server down.)
+        let down = "ServiceError: client error (Connect)";
+        assert_eq!(
+            unread(&[
+                failed("the nodes", down),
+                failed("the counts", &format!("the cluster did not answer: {down}")),
+                failed("the pods", down),
+            ]),
+            [failed(
+                "The nodes, the counts and the pods could not be read.",
+                down
+            )]
+        );
+        // A part that gave no reason is not every other reason's.
+        assert_eq!(
+            unread(&[
+                failed("the nodes", ""),
+                failed("the pods", "connection refused"),
+                failed("the counts", ""),
+            ]),
+            [
+                failed("The nodes and the counts could not be read.", ""),
+                failed("The pods could not be read.", "connection refused"),
+            ]
+        );
+        // A part is named once, though its reason is inside two others.
+        assert_eq!(
+            unread(&[
+                failed("the nodes", &format!("list nodes: {down}")),
+                failed("the counts", &format!("the cluster did not answer: {down}")),
+                failed("the pods", down),
+            ]),
+            [
+                failed(
+                    "The nodes and the pods could not be read.",
+                    &format!("list nodes: {down}")
+                ),
+                failed(
+                    "The counts could not be read.",
+                    &format!("the cluster did not answer: {down}")
+                ),
+            ]
+        );
+        assert_eq!(
+            unread(&[
+                failed("the counts", &format!("the cluster did not answer: {down}")),
+                failed("the pods", down),
+                failed("the nodes", "nodes is forbidden"),
+            ]),
+            [
+                failed(
+                    "The counts and the pods could not be read.",
+                    &format!("the cluster did not answer: {down}")
+                ),
+                failed("The nodes could not be read.", "nodes is forbidden"),
+            ]
+        );
+        assert_eq!(
+            unread(&[failed("the nodes", "connection refused")]),
+            [failed("The nodes could not be read.", "connection refused")]
+        );
+        assert_eq!(
+            unread(&[
+                failed("the server's version", "connection refused"),
+                failed("the nodes", "connection refused"),
+                failed("the count of Services", "services is forbidden"),
+                failed("the pods", "connection refused"),
+            ]),
+            [
+                failed(
+                    "The server's version, the nodes and the pods could not be read.",
+                    "connection refused"
+                ),
+                failed(
+                    "The count of Services could not be read.",
+                    "services is forbidden"
+                ),
+            ]
+        );
     }
 
     #[gpui_kit::test]

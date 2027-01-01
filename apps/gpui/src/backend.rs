@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use srelens_capability::{CapabilityError, Registry};
 use srelens_kube::contexts::{ContextDto, ListContextsOut};
 
-use crate::kinds::Kind;
+use crate::kinds::{self, Kind};
 
 /// What a read of a list came back with.
 #[derive(Debug, Default, PartialEq)]
@@ -29,6 +29,10 @@ pub struct Listed {
     /// more left in the cluster: the rows are then some of them, and which
     /// is not for a reader to guess.
     pub cut: bool,
+    /// For rows worked out from several reads: what of those could not be
+    /// read, each as a reader names it ("the nodes", "the pods in payments")
+    /// with why. The rows are what the rest says.
+    pub gaps: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -125,7 +129,41 @@ impl Backend {
     /// `cluster` is the pinned ID [`Backend::clusters`] listed it with, which
     /// names that cluster and no other; the name it is listed under also
     /// reads, but can come to mean another cluster.
+    ///
+    /// A list worked out from others ([`crate::kinds::Derived`]) is each of
+    /// those read so, and what they add up to.
     pub fn list(
+        &self,
+        kind: &'static Kind,
+        cluster: &str,
+        namespaces: &[String],
+    ) -> impl Future<Output = Result<Listed, String>> + Send + 'static {
+        let derived = kind.derived.as_ref();
+        let from = |screen: &&str| kinds::of(screen).expect("a list is worked out from kinds");
+        // Every read is on its way before the first is waited for.
+        let reads: Vec<_> = match derived {
+            Some(derived) => {
+                let parts = derived.from.iter().map(from);
+                parts
+                    .map(|part| self.read(part, cluster, namespaces))
+                    .collect()
+            }
+            None => vec![self.read(kind, cluster, namespaces)],
+        };
+        async move {
+            let mut parts = Vec::with_capacity(reads.len());
+            for read in reads {
+                parts.push(read.await);
+            }
+            match derived {
+                Some(derived) => (derived.read)(parts),
+                None => parts.remove(0),
+            }
+        }
+    }
+
+    /// The rows of one kind that a capability lists.
+    fn read(
         &self,
         kind: &'static Kind,
         cluster: &str,
@@ -415,6 +453,71 @@ users:
 
     fn pods_kind() -> &'static Kind {
         kinds::of("pods").unwrap()
+    }
+
+    /// Problems are no capability's answer: they are what the pods, the
+    /// nodes and the events add up to, each read as a list of its own.
+    #[test]
+    fn a_list_worked_out_from_others_reads_each_of_them_for_what_was_chosen() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let backend = backend_listing_kinds(move |kind, input| {
+            let namespace = input.get("namespace").and_then(|one| one.as_str());
+            seen.lock()
+                .unwrap()
+                .push((kind.screen, namespace.map(String::from)));
+            match kind.screen {
+                "pods" => Ok(pods(&[pod(
+                    namespace.unwrap(),
+                    "web",
+                    "Running",
+                    "CrashLoopBackOff",
+                )])),
+                "nodes" => Ok(json!({ "nodes": [] })),
+                "events" => Err("events is forbidden".to_string()),
+                other => panic!("{other} was read"),
+            }
+        });
+        let problems = kinds::of("problems").expect("problems are a kind");
+        let both = chosen(&["checkout", "payments"]);
+        let listed = read(&backend, |b| b.list(problems, "kind-demo", &both)).unwrap();
+
+        let said = |row: &serde_json::Value| {
+            format!("{} {} in {}", row["reason"], row["name"], row["namespace"])
+        };
+        assert_eq!(
+            listed.rows.iter().map(said).collect::<Vec<_>>(),
+            [
+                "\"CrashLoopBackOff\" \"Pod/web\" in \"checkout\"",
+                "\"CrashLoopBackOff\" \"Pod/web\" in \"payments\"",
+            ]
+        );
+        // The events of neither namespace: a gap, beside what was read.
+        assert_eq!(
+            listed.gaps,
+            [("the events".to_string(), "events is forbidden".to_string())]
+        );
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        let of =
+            |screen: &'static str, namespace: Option<&str>| (screen, namespace.map(String::from));
+        assert_eq!(
+            asked,
+            [
+                of("events", Some("checkout")),
+                of("events", Some("payments")),
+                // Nodes are the cluster's, whatever namespaces were chosen.
+                of("nodes", None),
+                of("pods", Some("checkout")),
+                of("pods", Some("payments")),
+            ]
+        );
+        // Not one of the three read: the list failed, for the first reason.
+        let refusing = backend_listing_kinds(|kind, _| Err(format!("{} is forbidden", kind.many)));
+        assert_eq!(
+            read(&refusing, |b| b.list(problems, "kind-demo", &[])),
+            Err("pods is forbidden".to_string())
+        );
     }
 
     fn chosen(namespaces: &[&str]) -> Vec<String> {

@@ -69,6 +69,7 @@ use std::hash::{Hash as _, Hasher as _};
 use crate::backend::{Backend, Listed};
 use crate::components::{
     Chosen, ErrorNotice, Facts, NamespacePicker, ReadFailure, SidePane, StateLine, StatusMark,
+    Unread,
 };
 use crate::kinds::{self, Kind, Order};
 use crate::status::Tone;
@@ -165,6 +166,8 @@ pub struct Rows {
     /// " in" and the chosen namespaces, or nothing when all are shown.
     within: String,
     reading: bool,
+    /// Whether the read left something out, so that no rows is not none.
+    partial: bool,
 }
 
 impl Rows {
@@ -291,6 +294,7 @@ impl TableDelegate for Rows {
         let empty = match (self.read.is_empty(), self.kind.namespaced) {
             // The cluster has some, and the filter keeps none of them.
             (false, _) => format!("No {many}{within} match \"{}\".", self.filter),
+            (true, _) if self.partial => format!("No {many} in what could be read of {cluster}."),
             (true, true) if all => format!("No {many} in any namespace of {cluster}."),
             (true, true) => format!("No {many}{within} of {cluster}."),
             (true, false) => format!("No {many} in {cluster}."),
@@ -319,6 +323,8 @@ pub struct ResourceList {
     unread: Vec<(String, String)>,
     /// Whether the read stopped at the most rows it returns, with more left.
     cut: bool,
+    /// What a list worked out from others could not read of them, with why.
+    gaps: Vec<(String, String)>,
     table: Entity<TableState<Rows>>,
     /// The row the reader picked, which the pane beside the list is about.
     /// It is the screen's and not the table's: the table has no rows while
@@ -394,6 +400,7 @@ impl ResourceList {
             filter: String::new(),
             within: within(chosen),
             reading: true,
+            partial: false,
         };
         let picker = kind.namespaced.then(|| {
             let picker = cx.new(|cx| NamespacePicker::new(chosen, window, cx));
@@ -434,6 +441,7 @@ impl ResourceList {
             asked: 0,
             unread: Vec::new(),
             cut: false,
+            gaps: Vec::new(),
             picker,
             read: Read::Reading,
             table,
@@ -561,9 +569,12 @@ impl ResourceList {
         self.read = read;
         self.unread = listed.unread;
         self.cut = listed.cut;
+        self.gaps = listed.gaps;
+        let partial = !self.gaps.is_empty();
         self.rearrange(cx, |shown| {
             shown.read = rows;
             shown.reading = reading;
+            shown.partial = partial;
         });
     }
 
@@ -574,10 +585,12 @@ impl ResourceList {
     /// The pane is about that row as the last read has it. It stays while
     /// the rows are read and under a filter that hides its row, and goes
     /// when a read comes back without the resource. A read that could not
-    /// reach the resource's namespace says nothing of it either way.
+    /// reach the resource's namespace says nothing of it either way, and
+    /// nor does one that left out any of what its rows are worked out from.
     fn rearrange(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Rows)) {
-        let reached =
-            |picked: &Picked| !self.unread.iter().any(|(one, _)| *one == picked.namespace);
+        let reached = |picked: &Picked| {
+            self.gaps.is_empty() && !self.unread.iter().any(|(one, _)| *one == picked.namespace)
+        };
         let done = matches!(self.read, Read::Done) && self.picked.as_ref().is_some_and(reached);
         let picked = &mut self.picked;
         self.table.update(cx, |table, cx| {
@@ -657,9 +670,19 @@ impl Render for ResourceList {
         let rows = self.table.read(cx).delegate();
         let (read, shown) = (rows.read.len(), rows.shown.len());
         let noun = if read == 1 { kind.one } else { kind.many };
-        let count = match rows.filter.is_empty() || read == 0 {
-            true => format!("{read} {noun}"),
-            false => format!("{shown} of {read} {noun}"),
+        let all = rows.filter.is_empty() || read == 0;
+        let count = match &kind.derived {
+            // Counted its own way, and no further than was read.
+            Some(derived) => {
+                let read: Vec<&Value> = rows.read.iter().map(|row| &row.resource).collect();
+                let count = (derived.counted)(&read, self.gaps.is_empty());
+                match all {
+                    true => count,
+                    false => format!("{count} · {shown} shown"),
+                }
+            }
+            None if all => format!("{read} {noun}"),
+            None => format!("{shown} of {read} {noun}"),
         };
 
         let head = h_flex()
@@ -670,7 +693,12 @@ impl Render for ResourceList {
             .mt_4()
             .gap_3()
             .child(Label::new(kind.title).text_xl().font_semibold())
-            .children(listed.then(|| StateLine::new("list-count", count)))
+            // A count in a few words. One that is a sentence has a line of
+            // its own below.
+            .children(
+                (listed && kind.derived.is_none())
+                    .then(|| StateLine::new("list-count", count.clone())),
+            )
             .child(div().flex_1())
             .children(
                 self.picker
@@ -732,6 +760,17 @@ impl Render for ResourceList {
                         ),
                     ))
                 }))
+                .children((listed && kind.derived.is_some()).then(|| {
+                    div()
+                        .flex_none()
+                        .px_5()
+                        .child(StateLine::new("list-count", count))
+                }))
+                .children(
+                    Unread::each("list-gap", &self.gaps)
+                        .into_iter()
+                        .map(|gap| div().flex_none().px_5().child(gap)),
+                )
                 // Or the newest of these reads as the newest there is, and a
                 // filter that finds nothing as nothing to find. On a line of
                 // its own: the heading's row has no room for a sentence.
@@ -1674,7 +1713,7 @@ mod tests {
         let partly = Listed {
             rows: vec![deployment("payments", "api", "2/2")],
             unread: vec![refused("checkout"), refused("batch")],
-            cut: false,
+            ..Listed::default()
         };
         show(cx, &opened, Ok(partly));
 
@@ -1935,6 +1974,181 @@ mod tests {
         see(cx, opened, |window, _| label(window, "peek"))
     }
 
+    /// A problem as [`crate::problems::derive`] gives one.
+    fn problem(severity: &str, kind: &str, namespace: &str, object: &str, reason: &str) -> Value {
+        json!({
+            "name": format!("{kind}/{object}"), "namespace": namespace, "severity": severity,
+            "kind": kind, "group": "", "object": object, "reason": reason,
+            "detail": "0/1 ready · 14 restarts", "age": "3m", "created": "2026-12-27T08:00:00Z",
+        })
+    }
+
+    fn three_problems() -> Vec<Value> {
+        vec![
+            problem("critical", "Pod", "checkout", "web", "CrashLoopBackOff"),
+            problem("warning", "Node", "", "worker", "Ready,SchedulingDisabled"),
+            problem("past", "Pod", "payments", "ledger", "BackOff"),
+        ]
+    }
+
+    fn gap(what: &str, why: &str) -> (String, String) {
+        (what.to_string(), why.to_string())
+    }
+
+    /// Problems are worked out from three lists. One of them missing is not
+    /// a list with fewer problems: the page says what it could not read,
+    /// and counts no further than it read.
+    #[gpui_kit::test]
+    fn problems_are_counted_as_far_as_was_read_and_what_was_not_read_is_said(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "problems", Ok(three_problems()));
+        assert_eq!(
+            count(cx, &opened).as_deref(),
+            Some("2 current problems, 1 earlier warning")
+        );
+        see(cx, &opened, |window, _| {
+            // Worst first, as they were worked out: no column leads.
+            let reasons: Vec<_> = rows(window)
+                .iter()
+                .map(|row| row.split(", ").next().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                reasons,
+                ["CrashLoopBackOff", "Ready,SchedulingDisabled", "BackOff"]
+            );
+            assert!(window.try_find("list-gap-0").is_none());
+        });
+
+        let partly = Listed {
+            rows: three_problems(),
+            gaps: vec![
+                gap("the events in payments", "events is forbidden"),
+                gap(
+                    "the pods past the first 2000",
+                    "A read returns no more than 2000 rows.",
+                ),
+                gap("the events in batch", "events is forbidden"),
+            ],
+            ..Listed::default()
+        };
+        show(cx, &opened, Ok(partly));
+        assert_eq!(
+            count(cx, &opened).as_deref(),
+            Some("At least 2 current problems, 1 earlier warning")
+        );
+        see(cx, &opened, |window, _| {
+            // One notice for each reason, naming everything it kept back.
+            assert_eq!(
+                label(window, "list-gap-0").as_deref(),
+                Some("The events in payments and the events in batch could not be read.")
+            );
+            assert_eq!(
+                label(window, "list-gap-0-reason").as_deref(),
+                Some("events is forbidden")
+            );
+            assert_eq!(
+                label(window, "list-gap-1").as_deref(),
+                Some("The pods past the first 2000 could not be read.")
+            );
+            assert!(window.try_find("list-gap-2").is_none());
+            assert_eq!(rows(window).len(), 3);
+        });
+
+        // Under a filter the count stays the cluster's, and says how many
+        // of them are shown.
+        filter(cx, &opened, "backoff");
+        assert_eq!(
+            count(cx, &opened).as_deref(),
+            Some("At least 2 current problems, 1 earlier warning · 2 shown")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn no_problems_is_said_of_the_cluster_only_when_all_of_it_was_read(cx: &mut TestAppContext) {
+        let opened = showing(cx, "problems", Ok(vec![]));
+        let state =
+            |cx: &mut TestAppContext| see(cx, &opened, |window, _| label(window, "page-state"));
+        assert_eq!(count(cx, &opened).as_deref(), Some("No current problems"));
+        assert_eq!(
+            state(cx).as_deref(),
+            Some("No problems in any namespace of kind-demo.")
+        );
+
+        let partly = Listed {
+            gaps: vec![gap("the nodes", "nodes is forbidden")],
+            ..Listed::default()
+        };
+        show(cx, &opened, Ok(partly));
+        assert_eq!(
+            count(cx, &opened).as_deref(),
+            Some("No problems found in what was read")
+        );
+        assert_eq!(
+            state(cx).as_deref(),
+            Some("No problems in what could be read of kind-demo.")
+        );
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                label(window, "list-gap-0").as_deref(),
+                Some("The nodes could not be read.")
+            )
+        });
+    }
+
+    /// The pane is about what the problem is about. A read that left
+    /// something out says nothing of a problem it does not list.
+    #[gpui_kit::test]
+    fn a_problems_pane_names_what_it_is_about_and_outlasts_a_read_with_a_gap(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = showing(cx, "problems", Ok(three_problems()));
+        pick(cx, &opened, "CrashLoopBackOff");
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("CrashLoopBackOff, Pod · checkout")
+        );
+        assert_eq!(
+            peek(cx, &opened),
+            [
+                "CrashLoopBackOff",
+                "Pod · checkout",
+                "0/1 ready · 14 restarts",
+                "Severity",
+                "Critical",
+                "Resource",
+                "Pod web",
+                "Age",
+                "3m",
+                "Warnings",
+                "—",
+            ]
+        );
+        pick(cx, &opened, "Ready,SchedulingDisabled");
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("Ready,SchedulingDisabled, Node")
+        );
+
+        let without = |gaps: Vec<(String, String)>| Listed {
+            rows: three_problems().split_off(2),
+            gaps,
+            ..Listed::default()
+        };
+        show(
+            cx,
+            &opened,
+            Ok(without(vec![gap("the nodes", "nodes is forbidden")])),
+        );
+        assert_eq!(
+            about(cx, &opened).as_deref(),
+            Some("Ready,SchedulingDisabled, Node")
+        );
+        // Read whole, and the node is no problem any more.
+        show(cx, &opened, Ok(without(vec![])));
+        assert_eq!(about(cx, &opened), None);
+    }
+
     fn two_pods() -> Vec<Value> {
         vec![
             pod("checkout", "cart", "Running", "Running"),
@@ -2127,7 +2341,7 @@ mod tests {
         let partly = |unread: &str| Listed {
             rows: cart(),
             unread: vec![(unread.to_string(), "pods is forbidden".to_string())],
-            cut: false,
+            ..Listed::default()
         };
 
         show(cx, &opened, Ok(partly("payments")));

@@ -38,6 +38,8 @@ use srelens_kube::k8s_openapi::jiff::Timestamp;
 
 use srelens_kube::format_age;
 
+use crate::backend::Listed;
+use crate::problems;
 use crate::status::{
     cronjob_status, helm_status, job_status, node_status, phase_tone, pod_status, Tone,
 };
@@ -57,6 +59,9 @@ pub struct Kind {
     /// Whether it lives in a namespace. One that does not is asked for
     /// without one, and is never said to be in any.
     pub namespaced: bool,
+    /// For a list no capability answers: how it is worked out from the
+    /// lists of other kinds. Its `capability` and `answer` are then empty.
+    pub derived: Option<Derived>,
     pub columns: &'static [Column],
     /// What a row carries that the table has no room for, said where there
     /// is room: beside the list, about the one row a reader picked. A
@@ -69,10 +74,15 @@ impl Kind {
     /// "Pod · payments", or "Node" for one that lives in no namespace.
     pub fn about(&self, row: &Value) -> String {
         let mut letters = self.one.chars();
-        let one: String = letters
-            .next()
-            .map(|first| first.to_uppercase().chain(letters).collect())
-            .unwrap_or_default();
+        let one: String = match self.derived {
+            // A row worked out from other lists is about a thing of some
+            // kind, which the row names.
+            Some(_) => text(row, "kind").to_string(),
+            None => letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+                .unwrap_or_default(),
+        };
         match text(row, "namespace") {
             namespace if self.namespaced && !namespace.is_empty() => format!("{one} · {namespace}"),
             _ => one,
@@ -118,6 +128,21 @@ impl Kind {
             .map(|column| (column.heading, column.show(row).0))
             .collect()
     }
+}
+
+/// What a read of a list came back with, or why it did not.
+pub type Read = Result<Listed, String>;
+
+/// How a list is worked out from the lists of other kinds.
+pub struct Derived {
+    /// The screens of the kinds it is worked out from. Each is read for the
+    /// cluster and the namespaces this list is asked for.
+    pub from: &'static [&'static str],
+    /// What those reads add up to, given in the order of `from`.
+    pub read: fn(Vec<Read>) -> Read,
+    /// How many rows there are, as this list says it: the rows of the last
+    /// read, and whether that read was whole.
+    pub counted: fn(&[&Value], bool) -> String,
 }
 
 pub struct Column {
@@ -543,7 +568,8 @@ pub fn of(screen: &str) -> Option<&'static Kind> {
 /// The kinds `screen` stands for, in the order a reader switches between
 /// them. Nearly every screen stands for one.
 pub fn on(screen: &str) -> impl Iterator<Item = &'static Kind> + '_ {
-    KINDS.iter().filter(move |kind| kind.screen == screen)
+    let all = KINDS.iter().chain(std::iter::once(&PROBLEMS));
+    all.filter(move |kind| kind.screen == screen)
 }
 
 /// A storage quantity as a reader says it (`formatStorageSize` in
@@ -596,6 +622,95 @@ fn bytes_of(quantity: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|number| number * factor)
 }
 
+/// What is wrong in the cluster: no capability's answer, but what the pods,
+/// the nodes and the events add up to ([`crate::problems`]), shown as a list
+/// like any other. Worst first, which is the order it is worked out in.
+///
+/// The reason stands first, as an event's does, in the tone of how bad it
+/// is; the next column says that in a word, for a reader who cannot tell
+/// the tones apart.
+pub static PROBLEMS: Kind = Kind {
+    screen: "problems",
+    title: "Problems",
+    one: "problem",
+    many: "problems",
+    capability: "",
+    answer: "",
+    // The pods and the events are of the chosen namespaces; the nodes are
+    // the cluster's.
+    namespaced: true,
+    derived: Some(Derived {
+        from: &problems::FROM,
+        read: problems::read_now,
+        counted: problems::counted,
+    }),
+    columns: &[
+        worded("reason", "Problem", 240., problem),
+        // No order of its own: its words do not sort from worst to least.
+        worded("severity", "Severity", 100., severity).fixed(),
+        worded("object", "Resource", 280., problem_of),
+        worded("namespace", "Namespace", 150., problem_in),
+        plain("detail", "Details", 280.).sentence(),
+        AGE,
+    ],
+    facts: &[worded("warning", "Warnings", 0., warned)],
+};
+
+/// A problem's reason, in the tone of how bad it is.
+fn problem(row: &Value) -> (String, Option<Tone>) {
+    let tone = match text(row, "severity") {
+        "critical" => Tone::Danger,
+        "warning" => Tone::Warning,
+        _ => Tone::Neutral,
+    };
+    status(text(row, "reason"), tone)
+}
+
+/// How bad a problem is, in a word. A warning about what is fine now, or
+/// gone, is an earlier one.
+fn severity(row: &Value) -> (String, Option<Tone>) {
+    let word = match text(row, "severity") {
+        "critical" => "Critical",
+        "warning" => "Warning",
+        "unknown" => "Unknown",
+        "past" => "Earlier",
+        _ => NOTHING,
+    };
+    (word.to_string(), None)
+}
+
+/// What a problem is about: its kind and its name, and whose kind it is
+/// when it is not Kubernetes' own.
+fn problem_of(row: &Value) -> (String, Option<Tone>) {
+    let (kind, name) = (text(row, "kind"), text(row, "object"));
+    let said = match text(row, "group") {
+        "" => format!("{kind} {name}"),
+        group => format!("{kind} {name} ({group})"),
+    };
+    (said, None)
+}
+
+/// Where a problem is. A node's is in no namespace, as the current app
+/// says it.
+fn problem_in(row: &Value) -> (String, Option<Tone>) {
+    let said = match text(row, "namespace") {
+        "" => "Cluster-scoped",
+        namespace => namespace,
+    };
+    (said.to_string(), None)
+}
+
+/// The recent warnings about a pod or node that has a problem of its own,
+/// and how often they were given.
+fn warned(row: &Value) -> (String, Option<Tone>) {
+    let said = match (text(row, "warning"), row["count"].as_i64().unwrap_or(1)) {
+        ("", _) => NOTHING.to_string(),
+        (warning, ..=1) => format!("{warning}, once"),
+        (warning, times) => format!("{warning}, {times} times"),
+    };
+    (said, None)
+}
+
 /// In the order the navigation lists them.
 pub const KINDS: &[Kind] = &[
     Kind {
@@ -606,6 +721,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listNodes",
         answer: "nodes",
         namespaced: false,
+        derived: None,
         columns: &[
             NAME,
             worded("status", "Status", 220., node),
@@ -624,6 +740,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listNamespaces",
         answer: "summaries",
         namespaced: false,
+        derived: None,
         columns: &[
             NAME,
             worded("phase", "Status", 140., phase),
@@ -643,6 +760,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listEvents",
         answer: "events",
         namespaced: true,
+        derived: None,
         columns: &[
             // Narrow enough that all seven are in view in the window the
             // app opens with, with the message at more than its least.
@@ -672,6 +790,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listPods",
         answer: "pods",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -694,6 +813,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listDeployments",
         answer: "deployments",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -712,6 +832,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listStatefulSets",
         answer: "statefulsets",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -730,6 +851,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listDaemonSets",
         answer: "daemonsets",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -753,6 +875,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listJobs",
         answer: "jobs",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -772,6 +895,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listCronJobs",
         answer: "cronjobs",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -791,6 +915,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listConfigMaps",
         answer: "configmaps",
         namespaced: true,
+        derived: None,
         columns: &[NAME, NAMESPACE, plain("keys", "Keys", 80.), AGE],
         facts: &[],
     },
@@ -802,6 +927,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listSecrets",
         answer: "secrets",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -819,6 +945,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listServices",
         answer: "services",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -838,6 +965,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listIngresses",
         answer: "ingresses",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -857,6 +985,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listEndpointSlices",
         answer: "endpointslices",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -876,6 +1005,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listNetworkPolicies",
         answer: "networkpolicies",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -895,6 +1025,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listPersistentVolumeClaims",
         answer: "persistentvolumeclaims",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -918,6 +1049,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listPersistentVolumes",
         answer: "persistentvolumes",
         namespaced: false,
+        derived: None,
         columns: &[
             NAME,
             Column {
@@ -941,6 +1073,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listStorageClasses",
         answer: "storageclasses",
         namespaced: false,
+        derived: None,
         columns: &[
             NAME,
             plain("provisioner", "Provisioner", 260.),
@@ -959,6 +1092,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listServiceAccounts",
         answer: "serviceaccounts",
         namespaced: true,
+        derived: None,
         columns: &[NAME, NAMESPACE, plain("secrets", "Secrets", 80.), AGE],
         facts: &[],
     },
@@ -970,6 +1104,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listRoles",
         answer: "roles",
         namespaced: true,
+        derived: None,
         columns: &[NAME, NAMESPACE, plain("rules", "Rules", 80.), AGE],
         facts: &[],
     },
@@ -981,6 +1116,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listRoleBindings",
         answer: "rolebindings",
         namespaced: true,
+        derived: None,
         columns: &[
             NAME,
             NAMESPACE,
@@ -998,6 +1134,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listClusterRoles",
         answer: "clusterroles",
         namespaced: false,
+        derived: None,
         columns: &[NAME, plain("rules", "Rules", 80.), AGE],
         facts: &[],
     },
@@ -1009,6 +1146,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listClusterRoleBindings",
         answer: "clusterrolebindings",
         namespaced: false,
+        derived: None,
         columns: &[
             NAME,
             plain("role", "Role", 260.),
@@ -1029,6 +1167,7 @@ pub const KINDS: &[Kind] = &[
         capability: "k8s.listHelmReleases",
         answer: "releases",
         namespaced: true,
+        derived: None,
         columns: &[
             Column {
                 heading: "Release",
@@ -1066,7 +1205,6 @@ mod tests {
     /// each is, or will be, a screen of its own.
     const OWN: &[&str] = &[
         "overview",
-        "problems",
         "incidents",
         "topology",
         "access",
@@ -1708,6 +1846,129 @@ mod tests {
         asked.sort_unstable();
         asked.dedup();
         assert_eq!(asked.len(), KINDS.len());
+    }
+
+    /// Problems are a list no capability answers, so they are not a row of
+    /// the table of kinds; a screen finds them as it finds any kind.
+    #[test]
+    fn problems_are_a_kind_of_their_own_worked_out_from_pods_nodes_and_events() {
+        let problems = of("problems").expect("problems are a kind");
+        let derived = problems
+            .derived
+            .as_ref()
+            .expect("worked out from other lists");
+        assert_eq!(derived.from, ["pods", "nodes", "events"]);
+        for screen in derived.from {
+            assert!(KINDS.iter().any(|kind| kind.screen == *screen), "{screen}");
+        }
+        assert!(KINDS.iter().all(|kind| kind.derived.is_none()));
+        assert_eq!(on("problems").count(), 1);
+
+        let headings: Vec<_> = problems.columns.iter().map(|c| c.heading).collect();
+        assert_eq!(
+            headings,
+            [
+                "Problem",
+                "Severity",
+                "Resource",
+                "Namespace",
+                "Details",
+                "Age"
+            ]
+        );
+        let row = |severity: &str, kind: &str, namespace: &str, object: &str, reason: &str| {
+            json!({
+                "name": format!("{kind}/{object}"), "namespace": namespace, "severity": severity,
+                "kind": kind, "group": "", "object": object, "reason": reason,
+                "detail": "0/1 ready · 14 restarts", "age": "3m",
+                "created": "2026-12-27T08:00:00Z",
+            })
+        };
+        let shown =
+            |row: &Value| -> Vec<_> { problems.columns.iter().map(|c| c.show(row)).collect() };
+        let said = |text: &str| (text.to_string(), None);
+        // The reason in the tone of how bad it is, which the next column
+        // says in a word.
+        let crash = row("critical", "Pod", "checkout", "web", "CrashLoopBackOff");
+        assert_eq!(
+            shown(&crash),
+            [
+                ("CrashLoopBackOff".to_string(), Some(Tone::Danger)),
+                said("Critical"),
+                said("Pod web"),
+                said("checkout"),
+                said("0/1 ready · 14 restarts"),
+                said("3m"),
+            ]
+        );
+        let cordoned = row("warning", "Node", "", "worker", "Ready,SchedulingDisabled");
+        assert_eq!(
+            shown(&cordoned)[..4],
+            [
+                ("Ready,SchedulingDisabled".to_string(), Some(Tone::Warning)),
+                said("Warning"),
+                said("Node worker"),
+                // A node lives in no namespace, and says so.
+                said("Cluster-scoped"),
+            ]
+        );
+        let odd = row("unknown", "Pod", "checkout", "web", "BrandNewState");
+        assert_eq!(
+            shown(&odd)[..2],
+            [
+                ("BrandNewState".to_string(), Some(Tone::Neutral)),
+                said("Unknown")
+            ]
+        );
+        let earlier = row("past", "Pod", "checkout", "web", "BackOff");
+        assert_eq!(
+            shown(&earlier)[..2],
+            [
+                ("BackOff".to_string(), Some(Tone::Neutral)),
+                said("Earlier")
+            ]
+        );
+        // A kind that is not Kubernetes' own says whose it is.
+        let mut custom = row(
+            "warning",
+            "Deployment",
+            "checkout",
+            "api",
+            "ReconcileFailed",
+        );
+        custom["group"] = json!("acme.io");
+        assert_eq!(shown(&custom)[2], said("Deployment api (acme.io)"));
+
+        // Beside the list: the problem, what it is about and where, the
+        // detail whole, and the warnings on a row of its own.
+        assert_eq!(problems.name(&crash), "CrashLoopBackOff");
+        assert_eq!(problems.about(&crash), "Pod · checkout");
+        assert_eq!(problems.about(&cordoned), "Node");
+        assert_eq!(
+            problems.note(&crash).as_deref(),
+            Some("0/1 ready · 14 restarts")
+        );
+        let mut warned = crash.clone();
+        warned["warning"] = json!("BackOff + 1 other warning");
+        warned["count"] = json!(6);
+        assert_eq!(
+            problems.says(&warned),
+            [
+                ("Severity", "Critical".to_string()),
+                ("Resource", "Pod web".to_string()),
+                ("Age", "3m".to_string()),
+                ("Warnings", "BackOff + 1 other warning, 6 times".to_string()),
+            ]
+        );
+        let mut once = crash.clone();
+        once["warning"] = json!("BackOff");
+        once["count"] = json!(1);
+        assert_eq!(problems.says(&once)[3].1, "BackOff, once");
+        assert_eq!(problems.says(&crash)[3].1, "—");
+        // The severity has no order of its own to give: worst first is how
+        // the list starts.
+        let sorts: Vec<_> = problems.columns.iter().map(|c| c.sorts()).collect();
+        assert_eq!(sorts, [true, false, true, true, false, true]);
     }
 
     #[test]

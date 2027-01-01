@@ -10,6 +10,7 @@ pub mod kinds;
 pub mod marks;
 pub mod nav;
 pub mod overview;
+pub mod problems;
 pub mod resources;
 pub mod settings;
 pub mod shell;
