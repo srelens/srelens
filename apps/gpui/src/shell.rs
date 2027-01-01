@@ -37,11 +37,12 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -119,6 +120,9 @@ pub struct Shell {
     /// was asked from until they go back or turn elsewhere: a manifest, or
     /// what a subject is granted.
     over: Option<AnyView>,
+    /// "Filter kinds" over the navigation, made when the window first
+    /// draws, as the title bar's search is.
+    nav_filter: Option<Entity<InputState>>,
     /// The title bar's search, made when the window first draws: it needs
     /// the window. It is offered the screens, then the clusters read.
     go_to: Option<Entity<GoTo>>,
@@ -177,6 +181,7 @@ impl Shell {
             reading: HashMap::new(),
             logs: None,
             over: None,
+            nav_filter: None,
             go_to: None,
             tabs: vec![Page::default()],
             at: 0,
@@ -357,6 +362,20 @@ impl Shell {
             self.at -= 1;
         }
         cx.notify();
+    }
+
+    /// The navigation's filter field.
+    fn keep_nav_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav_filter.is_none() {
+            let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter kinds"));
+            cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.nav_filter = Some(filter);
+        }
     }
 
     /// A cluster as the title bar's search offers it, apart from a screen
@@ -646,17 +665,33 @@ impl Shell {
         });
         // A cluster's screens are offered once there is a cluster to show.
         let shown = title.is_some();
+        let typed = self
+            .nav_filter
+            .as_ref()
+            .map(|filter| filter.read(cx).value());
+        let typed = typed
+            .map(|typed| typed.trim().to_string())
+            .unwrap_or_default();
+        let wanted = typed.to_lowercase();
+        let named = |screen: &&Screen| screen.label.to_lowercase().contains(&wanted);
         let mut rows = Vec::new();
         for group in nav::GROUPS.iter().filter(|_| shown) {
-            let open = !self.closed.contains(group.label);
+            let matching = group.screens.iter().filter(named).count();
+            // Filtered, a group is the screens it has of that name, shown
+            // whether it was open or not, and no group at all without one.
+            if matching == 0 {
+                continue;
+            }
+            let open = !wanted.is_empty() || !self.closed.contains(group.label);
             rows.push(
-                nav_heading(group.label, group.icon, open, group.screens.len())
+                nav_heading(group.label, group.icon, open, matching)
                     .id(SharedString::from(format!("nav-group-{}", group.label)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(group.label, cx))),
             );
             // A closed group keeps its screens to itself, the one in the
             // page included: its tab still names it.
-            rows.extend(group.screens.iter().filter(|_| open).map(|screen| {
+            let screens = group.screens.iter().filter(named);
+            rows.extend(screens.filter(|_| open).map(|screen| {
                 nav_row(screen.label)
                     .id(SharedString::from(format!("nav-{}", screen.id)))
                     .active(self.screen == Some(screen))
@@ -670,6 +705,22 @@ impl Shell {
             .flex_none()
             .h_full()
             .children(title.map(|title| div().flex_none().px_2().pt_0p5().pb_2().child(title)))
+            .children(self.nav_filter.as_ref().filter(|_| shown).map(|filter| {
+                div().flex_none().pl_2().pr_2().pb_1().child(
+                    Input::new(filter)
+                        .id("nav-filter")
+                        .aria_label("Filter kinds")
+                        .small()
+                        .prefix(Icon::new(IconName::Search))
+                        .cleanable(true),
+                )
+            }))
+            .children((shown && rows.is_empty()).then(|| {
+                div().px_4().py_2().child(StateLine::new(
+                    "nav-none",
+                    format!("No screen is named \"{typed}\"."),
+                ))
+            }))
             // The rows scroll under the title when a window is too short
             // for them.
             .child(div().flex_1().min_h_0().pr_2().pb_2p5().child(NavList::new(
@@ -907,6 +958,7 @@ impl Render for Shell {
         // the window, and this is the one place every such change passes.
         self.keep_page(window, cx);
         let go_to = self.keep_go_to(window, cx);
+        self.keep_nav_filter(window, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().title_bar)
@@ -1222,7 +1274,8 @@ mod tests {
                     .find(|element| element.focused() == Some(true))
                     .unwrap();
                 (
-                    focused.role().unwrap(),
+                    // The kit's text field says its name and no role.
+                    focused.role().unwrap_or(Role::TextInput),
                     focused.label().unwrap_or_default().to_string(),
                 )
             };
@@ -1247,6 +1300,9 @@ mod tests {
                     button("alpha"),
                     button("beta"),
                     button("Home"),
+                    // The filter over the navigation: the part of the kit's
+                    // text field that holds the keyboard carries no name.
+                    (Role::TextInput, String::new()),
                     // One stop for all the screens: the arrow keys move among them.
                     (Role::Tree, String::new()),
                     (Role::Tab, "Home".to_string()),
@@ -1794,9 +1850,9 @@ mod tests {
                 window.dispatch_keystroke(key, cx);
             })
         };
-        // Past the title bar's two stops, both clusters and Home to the
-        // navigation, which is one stop.
-        for _ in 0..6 {
+        // Past the title bar's two stops, both clusters, Home and the
+        // filter to the navigation, which is one stop.
+        for _ in 0..7 {
             key("tab");
         }
         key("home");
@@ -2999,6 +3055,40 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(tabs(window), ["Problems"]);
             assert_eq!(screen(window, "Problems").selected(), Some(true));
+        });
+    }
+
+    /// A reader who knows the kind's name need not know its group, nor
+    /// open it: typing narrows the navigation to the screens so named.
+    #[gpui_kit::test]
+    fn filter_kinds_narrows_the_navigation_to_the_screens_named_in_any_group(
+        cx: &mut TestAppContext,
+    ) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| {
+            // Network is closed: its screens are not in the navigation.
+            assert!(!screens(window).contains(&"Services".to_string()));
+            assert_eq!(window.find("nav-filter").label(), Some("Filter kinds"));
+            window.click("nav-filter", cx);
+            window.input("serv", cx);
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(screens(window), ["Services", "ServiceAccounts"]);
+            assert_eq!(
+                headings(window),
+                ["Network, open", "Access control, open"],
+                "only the groups that hold one, open whatever they were"
+            );
+        });
+        // What is typed is matched whatever its case, and a name no screen
+        // has leaves nothing, said as that.
+        see(cx, &opened, |window, cx| window.input("XYZ", cx));
+        see(cx, &opened, |window, _| {
+            assert!(screens(window).is_empty());
+            assert_eq!(
+                window.find("nav-none").label(),
+                Some("No screen is named \"servXYZ\".")
+            );
         });
     }
 
