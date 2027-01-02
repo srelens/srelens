@@ -715,6 +715,13 @@ impl ResourceList {
     }
 
     /// The kind this list is of.
+    /// Every subject among the rows read, as this list would ask about it.
+    pub fn subjects(&self, cx: &App) -> Vec<Subject> {
+        let rows = &self.table.read(cx).delegate().read;
+        let subject = |row: &Row| Subject::row(&self.asks, &self.cluster, &row.resource);
+        rows.iter().filter_map(subject).collect()
+    }
+
     pub fn kind(&self) -> &'static Kind {
         self.kind
     }

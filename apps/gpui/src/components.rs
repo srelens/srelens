@@ -1102,6 +1102,10 @@ pub struct GoTo {
     /// What is offered now. Offering it again is nothing: the kit starts a
     /// search over when it is given its rows, whatever a reader had typed.
     offered: Vec<String>,
+    /// What it is called, what it says while nothing is typed, and what
+    /// its search asks for.
+    called: [SharedString; 3],
+    id: &'static str,
 }
 
 impl EventEmitter<Went> for GoTo {}
@@ -1131,7 +1135,21 @@ impl GoTo {
         Self {
             list,
             offered: Vec::new(),
+            called: [
+                "Go to anything by name".into(),
+                "Go to anything by name".into(),
+                "Search screens and clusters".into(),
+            ],
+            id: "go-to",
         }
+    }
+
+    /// The same list over other names: called `name`, saying `empty`
+    /// while nothing is typed, and asking for `search`.
+    pub fn called(mut self, id: &'static str, name: &str, empty: &str, search: &str) -> Self {
+        self.id = id;
+        self.called = [name, empty, search].map(SharedString::new);
+        self
     }
 
     /// Everything there is to go to, in the order to offer it.
@@ -1149,15 +1167,16 @@ impl GoTo {
 
 impl Render for GoTo {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let [name, empty, search] = self.called.clone();
         div()
-            .id("go-to")
+            .id(self.id)
             .test_support()
             .role(Role::Group)
-            .aria_label("Go to anything by name")
+            .aria_label(name)
             .child(
                 Combobox::new(&self.list)
-                    .placeholder("Go to anything by name")
-                    .search_placeholder("Search screens and clusters"),
+                    .placeholder(empty)
+                    .search_placeholder(search),
             )
     }
 }

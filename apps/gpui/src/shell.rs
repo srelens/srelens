@@ -282,6 +282,28 @@ impl Shell {
         cx.notify();
     }
 
+    /// Show what `subject` is granted in place of the subjects, with the
+    /// others to go on to from there.
+    fn ask_about(&mut self, subject: &Subject, window: &mut Window, cx: &mut Context<Self>) {
+        let others = self
+            .list
+            .as_ref()
+            .map(|(_, list)| list.read(cx).subjects(cx));
+        let access = cx.new(|cx| {
+            let mut access = Access::new(subject.clone(), window, cx);
+            access.among(others.unwrap_or_default(), window, cx);
+            access.load(cx);
+            // What was pressed goes with what it was on.
+            access.focus(window, cx);
+            access
+        });
+        cx.subscribe_in(&access, window, |this, _, other: &Subject, window, cx| {
+            this.ask_about(other, window, cx)
+        })
+        .detach();
+        self.cover(access, window, cx);
+    }
+
     /// Show `view` in place of the list until the reader goes back.
     fn cover<V>(&mut self, view: Entity<V>, window: &mut Window, cx: &mut Context<Self>)
     where
@@ -494,14 +516,7 @@ impl Shell {
                 .detach();
                 // Permissions, pressed in the pane about a subject.
                 cx.subscribe_in(&list, window, |this, _, subject: &Subject, window, cx| {
-                    let access = cx.new(|cx| {
-                        let mut access = Access::new(subject.clone(), window, cx);
-                        access.load(cx);
-                        // The button pressed goes with the list.
-                        access.focus(window, cx);
-                        access
-                    });
-                    this.cover(access, window, cx);
+                    this.ask_about(subject, window, cx)
                 })
                 .detach();
                 // Logs, pressed in the pane about a pod.
@@ -3519,6 +3534,80 @@ mod tests {
             open_screen(window, "Access explorer", cx)
         });
         until(cx, opened, |window| pod_rows(window).len() == 2);
+    }
+
+    /// The design's subject picker: from one subject's page to another's
+    /// without going back to the list.
+    #[gpui_kit::test]
+    fn another_subject_is_chosen_from_the_page_of_one(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        let asked = a_cluster_with_subjects(cx, "alice", |name| match name {
+            "alice" => may("list"),
+            _ => may("get"),
+        });
+        open_the_access_explorer(cx, &opened);
+        press_in_its_pane(cx, &opened, "pane-access");
+        until(cx, &opened, |window| {
+            called(window, "access-name").as_deref() == Some("builder")
+        });
+        let press = |cx: &mut TestAppContext, label: Option<&str>| {
+            see(cx, &opened, |window, cx| {
+                let at = match label {
+                    Some(label) => window.find_by_label(label),
+                    None => {
+                        let picker = window.within("access-subject");
+                        picker.find_all_by_role(Role::ComboBox).remove(0)
+                    }
+                }
+                .bounds()
+                .center();
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+            });
+        };
+        see(cx, &opened, |window, _| {
+            assert_eq!(window.find("access-subject").label(), Some("Subject"));
+        });
+        press(cx, None);
+        // Every subject the list read, each told from any other of its name.
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                labels(window.find_all_by_role(Role::ListItem)),
+                ["User alice", "ServiceAccount payments/builder"]
+            );
+        });
+        press(cx, Some("User alice"));
+        until(cx, &opened, |window| {
+            pod_rows(window) == ["pods, Whole cluster, —, —, list, —, —, —, —, ClusterRole view"]
+        });
+        see(cx, &opened, |window, _| {
+            assert_eq!(called(window, "access-name").as_deref(), Some("alice"));
+        });
+        // Asked of the cluster the subjects were read from, which were not
+        // read again.
+        {
+            let asked = asked.lock().unwrap();
+            let mut access = asked.iter().filter(|(one, _)| *one == "k8s.subjectAccess");
+            let (first, second) = (&access.next().unwrap().1, &access.next().unwrap().1);
+            assert_eq!(
+                *second,
+                json!({
+                    "context": first["context"], "kind": "User", "name": "alice",
+                })
+            );
+        }
+        assert_eq!(how_often(&asked, "k8s.rbacSubjects"), 1);
+        // And from there too, and back to the list as it was.
+        press(cx, None);
+        press(cx, Some("ServiceAccount payments/builder"));
+        until(cx, &opened, |window| {
+            called(window, "access-name").as_deref() == Some("builder")
+        });
+        see(cx, &opened, |window, cx| window.click("access-back", cx));
+        see(cx, &opened, |window, _| {
+            assert_eq!(pod_rows(window).len(), 2)
+        });
+        assert_eq!(how_often(&asked, "k8s.rbacSubjects"), 1);
     }
 
     #[gpui_kit::test]

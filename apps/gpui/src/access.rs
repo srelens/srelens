@@ -15,7 +15,7 @@ use gpui_kit::{div, px, Context, Entity, EventEmitter, Window};
 use serde_json::{json, Value};
 
 use crate::backend::{gaps, Backend, Listed};
-use crate::components::StateLine;
+use crate::components::{GoTo, StateLine, Went};
 use crate::kinds::{BINDINGS, PERMISSIONS};
 use crate::manifest::Back;
 use crate::resources::{Reload, ResourceList};
@@ -30,9 +30,15 @@ pub struct Access {
     lists: [Entity<ResourceList>; 2],
     /// Which of the two is shown.
     shows: usize,
+    /// The design's subject picker: the other subjects there are to ask
+    /// about, by what each is called in it.
+    picker: Entity<GoTo>,
+    others: Vec<Subject>,
 }
 
 impl EventEmitter<Back> for Access {}
+/// Another subject, chosen from this one's page.
+impl EventEmitter<Subject> for Access {}
 
 impl Access {
     pub fn new(subject: Subject, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -43,12 +49,37 @@ impl Access {
                 .detach();
             list
         });
+        let picker = cx.new(|cx| {
+            GoTo::new(window, cx).called(
+                "access-subject",
+                "Subject",
+                "Another subject",
+                "Search users, groups and service accounts",
+            )
+        });
+        cx.subscribe(&picker, |this, _, went: &Went, cx| {
+            let chosen = this.others.iter().find(|other| other.label() == went.0);
+            if let Some(chosen) = chosen.cloned() {
+                cx.emit(chosen);
+            }
+        })
+        .detach();
         Self {
             subject,
             asked: 0,
             lists,
             shows: 0,
+            picker,
+            others: Vec::new(),
         }
+    }
+
+    /// The subjects a reader can go on to from here.
+    pub fn among(&mut self, others: Vec<Subject>, window: &mut Window, cx: &mut Context<Self>) {
+        let names = others.iter().map(Subject::label).collect();
+        self.others = others;
+        self.picker
+            .update(cx, |picker, cx| picker.offer(names, window, cx));
     }
 
     /// Read what the subject is granted, as an answer to this time of
@@ -146,6 +177,15 @@ impl Render for Access {
             )
             .child(StateLine::new("access-of", of).one_line())
             .child(div().flex_1())
+            // The design's subject picker, where there is another to go to.
+            // It gives way before the name does.
+            .children((!self.others.is_empty()).then(|| {
+                div()
+                    .w(px(240.))
+                    .min_w(px(120.))
+                    .flex_shrink(8.)
+                    .child(self.picker.clone())
+            }))
             .child(
                 h_flex()
                     .id("access-shows")
@@ -198,6 +238,21 @@ pub struct Subject {
 }
 
 impl Subject {
+    /// What tells it from every other subject: its kind, and where an
+    /// account is.
+    pub fn label(&self) -> String {
+        let Self {
+            kind,
+            namespace,
+            name,
+            ..
+        } = self;
+        match namespace.is_empty() {
+            true => format!("{kind} {name}"),
+            false => format!("{kind} {namespace}/{name}"),
+        }
+    }
+
     /// The subject a row of the subjects list names, if it names one that
     /// can be asked about.
     pub fn row(asks: &str, cluster: &str, row: &Value) -> Option<Self> {
