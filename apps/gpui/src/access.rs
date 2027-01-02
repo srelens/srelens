@@ -593,8 +593,8 @@ mod tests {
                     "—",
                     "—",
                     "—",
-                    "ClusterRole view",
                     "—",
+                    "ClusterRole view",
                     "ClusterRoleBinding view-all, ClusterRole view: get"
                 ],
                 [
@@ -607,8 +607,8 @@ mod tests {
                     "—",
                     "—",
                     "—",
-                    "ClusterRole view",
                     "—",
+                    "ClusterRole view",
                     "ClusterRoleBinding view-all, ClusterRole view: get, list"
                 ],
                 [
@@ -621,8 +621,8 @@ mod tests {
                     "—",
                     "update",
                     "—",
-                    "Role editor",
                     "—",
+                    "Role editor",
                     "RoleBinding edit-here, Role editor: get, update"
                 ],
             ]
@@ -696,6 +696,7 @@ mod tests {
                 permission("", "", Some("/metrics"), &["get"]),
                 permission("*", "*", None, &["deletecollection", "delete"]),
                 permission("", "*", None, &["get"]),
+                permission("", "users", None, &["impersonate"]),
             ],
             "unread": [],
         });
@@ -743,15 +744,27 @@ mod tests {
                 ["*.*", "—", "—", "—", "—", "—", "delete"],
                 // Every resource of the core group is not every resource.
                 ["* (core)", "get", "—", "—", "—", "—", "—"],
+                // Allowed nothing that has a column: what it is allowed is
+                // on the row all the same, and not six marks for "nothing".
+                ["users", "—", "—", "—", "—", "—", "—"],
             ]
         );
         // The roles that grant it, once each, as the design's last column,
         // and beside the list the verbs that have no column.
-        assert_eq!(rows[0][9..11], ["Role ledger-worker", "—"]);
-        let other: Vec<&str> = rows.iter().map(|row| row[10].as_str()).collect();
+        assert_eq!(rows[0][9..11], ["—", "Role ledger-worker"]);
+        let other: Vec<&str> = rows.iter().map(|row| row[9].as_str()).collect();
         assert_eq!(
             other,
-            ["—", "patch", "—", "*", "—", "deletecollection", "—"]
+            [
+                "—",
+                "patch",
+                "—",
+                "*",
+                "—",
+                "deletecollection",
+                "—",
+                "impersonate"
+            ]
         );
         let headings: Vec<&str> = PERMISSIONS.columns.iter().map(|c| c.heading).collect();
         // What limits a verb, a place or a few names, is read before it.
@@ -767,6 +780,7 @@ mod tests {
                 "create",
                 "update",
                 "delete",
+                "Other",
                 "Granted by"
             ]
         );
@@ -928,7 +942,7 @@ mod tests {
             );
             assert_eq!(
                 rows(window),
-                ["pods, Whole cluster, —, get, list, —, —, —, —, ClusterRole view"]
+                ["pods, Whole cluster, —, get, list, —, —, —, —, —, ClusterRole view"]
             );
             // Said as the verb, and drawn as the design's mark under the
             // verb's heading: two allowed, four not.
@@ -972,7 +986,7 @@ mod tests {
         until(cx, &opened, |_| asked.lock().unwrap().len() == 2);
         turn_to(cx, &opened, "Permissions");
         until(cx, &opened, |window| {
-            rows(window) == ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"]
+            rows(window) == ["pods, Whole cluster, —, get, —, —, —, —, —, —, ClusterRole view"]
         });
         assert_eq!(asked.lock().unwrap().len(), 2);
     }
@@ -1071,7 +1085,7 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 rows(window),
-                ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"]
+                ["pods, Whole cluster, —, get, —, —, —, —, —, —, ClusterRole view"]
             )
         });
         // The answer to a time of asking that is not the last.
@@ -1084,7 +1098,7 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 rows(window),
-                ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"]
+                ["pods, Whole cluster, —, get, —, —, —, —, —, —, ClusterRole view"]
             )
         });
 
@@ -1102,7 +1116,7 @@ mod tests {
             window.click("retry", cx);
         });
         until(cx, &opened, |window| {
-            rows(window) == ["pods, Whole cluster, —, —, list, —, —, —, —, ClusterRole view"]
+            rows(window) == ["pods, Whole cluster, —, —, list, —, —, —, —, —, ClusterRole view"]
         });
         assert_eq!(asked.lock().unwrap().len(), 3);
     }
@@ -1145,7 +1159,7 @@ mod tests {
             [
                 // Every verb is each of the matrix's, and named beside them.
                 "*.*", "payments", "api", "get", "list", "watch", "create", "update", "delete",
-                "ClusterRole admin", "*",
+                "*", "ClusterRole admin",
                 "ClusterRoleBinding one, ClusterRole admin: get, *; ClusterRoleBinding two, ClusterRole admin: *"
             ]
         );

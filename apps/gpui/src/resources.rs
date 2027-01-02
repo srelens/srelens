@@ -2520,9 +2520,9 @@ mod tests {
         assert_eq!(count(cx, &opened).as_deref(), Some("2 permissions"));
         see(cx, &opened, |window, cx| {
             let rows = window.find_all_by_role(Role::Row);
-            let second = rows
-                .iter()
-                .find(|row| row.label() == Some("pods, payments, api, get, —, —, —, —, —, Role r"));
+            let second = rows.iter().find(|row| {
+                row.label() == Some("pods, payments, api, get, —, —, —, —, —, —, Role r")
+            });
             let at = second.expect("a row for the namespace").bounds().center();
             window.pointer_down(at, MouseButton::Left, cx);
             window.pointer_up(at, MouseButton::Left, cx);

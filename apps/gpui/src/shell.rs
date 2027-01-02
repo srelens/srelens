@@ -933,11 +933,18 @@ impl Shell {
             // Kept by what the cluster is asked by.
             let asks = cluster.pinned_id.as_ref().unwrap_or(&cluster.name);
             let chosen = self.scopes.get(asks).map(Vec::as_slice);
-            let of = match chosen.unwrap_or_default() {
-                [] => "all".to_string(),
-                chosen => crate::backend::phrase(chosen),
-            };
-            bar = bar.left(quiet(format!("Namespaces: {of}").into()));
+            // Said only of a choice: with none, a list is of every
+            // namespace or of the one the kubeconfig declares, and which
+            // is the list's to say.
+            let named = chosen.unwrap_or_default();
+            if let Some(few) = named.chunks(3).next() {
+                let more = match named.len() - few.len() {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let of = format!("Namespaces: {}{more}", few.join(", "));
+                bar = bar.left(quiet(of.into()));
+            }
         }
         if let Some(reason) = &self.settings_problem {
             let text = SharedString::from(format!(
@@ -2106,30 +2113,37 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 drawn(window, "status"),
-                ["beta", "Namespaces: all", "2 clusters in the kubeconfigs"]
+                // No word on namespaces where none was chosen: a list may
+                // be of all of them, or of the one the kubeconfig declares.
+                ["beta", "2 clusters in the kubeconfigs"]
             );
         });
         // The namespaces a reader chose for the cluster, which every list
-        // of it is of.
-        cx.update(|cx| {
-            opened.1.update(cx, |shell, cx| {
-                let asks = shell.current().unwrap().name.clone();
-                let chosen = ["payments", "checkout"].map(String::from);
-                shell.scopes.insert(asks, chosen.to_vec());
-                cx.notify();
-            })
-        });
-        see(cx, &opened, |window, _| {
-            assert_eq!(
-                drawn(window, "status")[1],
-                "Namespaces: payments and checkout"
-            );
-        });
+        // of it is of: a few by name, and how many more.
+        let mut choose = |chosen: &[&str]| {
+            cx.update(|cx| {
+                opened.1.update(cx, |shell, cx| {
+                    let asks = shell.current().unwrap().name.clone();
+                    let chosen = chosen.iter().map(|one| one.to_string()).collect();
+                    shell.scopes.insert(asks, chosen);
+                    cx.notify();
+                })
+            });
+            see(cx, &opened, |window, _| drawn(window, "status")[1].clone())
+        };
+        assert_eq!(
+            choose(&["payments", "checkout"]),
+            "Namespaces: payments, checkout"
+        );
+        assert_eq!(
+            choose(&["a", "b", "c", "d", "e"]),
+            "Namespaces: a, b, c and 2 more"
+        );
         let one = opened_with(cx, Map::new(), Ok(vec![cluster("/k/config", "alpha")]));
         see(cx, &one, |window, _| {
             assert_eq!(
                 drawn(window, "status"),
-                ["alpha", "Namespaces: all", "1 cluster in the kubeconfigs"]
+                ["alpha", "1 cluster in the kubeconfigs"]
             );
         });
     }
@@ -3578,7 +3592,7 @@ mod tests {
         });
         press(cx, Some("User alice"));
         until(cx, &opened, |window| {
-            pod_rows(window) == ["pods, Whole cluster, —, —, list, —, —, —, —, ClusterRole view"]
+            pod_rows(window) == ["pods, Whole cluster, —, —, list, —, —, —, —, —, ClusterRole view"]
         });
         see(cx, &opened, |window, _| {
             assert_eq!(called(window, "access-name").as_deref(), Some("alice"));
@@ -3620,7 +3634,7 @@ mod tests {
         // The account is the last row.
         press_in_its_pane(cx, &opened, "pane-access");
         until(cx, &opened, |window| {
-            pod_rows(window) == ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"]
+            pod_rows(window) == ["pods, Whole cluster, —, get, —, —, —, —, —, —, ClusterRole view"]
         });
         see(cx, &opened, |window, _| {
             assert_eq!(called(window, "access-name").as_deref(), Some("builder"));
@@ -3720,7 +3734,7 @@ mod tests {
             window.pointer_up(at, MouseButton::Left, cx);
         });
         see(cx, &opened, |window, cx| window.click("pane-access", cx));
-        let hers = ["pods, Whole cluster, —, get, —, —, —, —, —, ClusterRole view"];
+        let hers = ["pods, Whole cluster, —, get, —, —, —, —, —, —, ClusterRole view"];
         until(cx, &opened, |window| pod_rows(window) == hers);
         // The account's answer arrives now.
         *gate.0.lock().unwrap() = true;

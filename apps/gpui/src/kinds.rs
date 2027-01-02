@@ -689,22 +689,22 @@ pub static PERMISSIONS: Kind = Kind {
     derived: None,
     manifest: None,
     columns: &[
-        plain("name", "Resource", 220.),
+        plain("name", "Resource", 200.),
         // What limits a verb is read before it.
-        plain("scope", "Scope", 130.),
-        plain("names", "Only named", 130.),
+        plain("scope", "Scope", 120.),
+        plain("names", "Only named", 110.),
         mark("get", 64.),
         mark("list", 64.),
         mark("watch", 72.),
         mark("create", 72.),
         mark("update", 72.),
         mark("delete", 72.),
-        plain("by", "Granted by", 240.),
+        // On the row: a rule for a verb with no column, impersonate or
+        // patch, is not a rule for nothing, and a filter finds it.
+        plain("other", "Other", 110.),
+        plain("by", "Granted by", 200.),
     ],
-    facts: &[
-        plain("other", "Other verbs", 0.),
-        plain("via", "Granted by", 0.),
-    ],
+    facts: &[plain("via", "Granted by", 0.)],
 };
 
 /// The bindings that name a subject, or a group it is in
