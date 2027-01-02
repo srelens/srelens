@@ -171,6 +171,7 @@ impl Render for Access {
                     .child(
                         Label::new(name.clone())
                             .text_xl()
+                            .line_height(px(28.))
                             .font_semibold()
                             .truncate(),
                     ),
@@ -248,8 +249,9 @@ impl Subject {
             ..
         } = self;
         match namespace.is_empty() {
-            true => format!("{kind} {name}"),
-            false => format!("{kind} {namespace}/{name}"),
+            // The name first: a narrow list cuts a line at its end.
+            true => format!("{name} · {kind}"),
+            false => format!("{namespace}/{name} · {kind}"),
         }
     }
 
@@ -930,6 +932,8 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), [asks(&builder)]);
         see(cx, &opened, |window, _| {
             assert_eq!(called(window, "access-name").as_deref(), Some("builder"));
+            // A line as tall as its letters: a "g" is not cut at the foot.
+            assert!(window.find("access-name").bounds().size.height >= px(26.));
             assert_eq!(
                 called(window, "access-of").as_deref(),
                 Some("ServiceAccount · payments · demo")

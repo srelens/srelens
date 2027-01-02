@@ -3623,10 +3623,10 @@ mod tests {
         see(cx, &opened, |window, _| {
             assert_eq!(
                 labels(window.find_all_by_role(Role::ListItem)),
-                ["User alice", "ServiceAccount payments/builder"]
+                ["alice · User", "payments/builder · ServiceAccount"]
             );
         });
-        press(cx, Some("User alice"));
+        press(cx, Some("alice · User"));
         until(cx, &opened, |window| {
             pod_rows(window) == ["pods, Whole cluster, —, —, list, —, —, —, —, —, ClusterRole view"]
         });
@@ -3649,7 +3649,7 @@ mod tests {
         assert_eq!(how_often(&asked, "k8s.rbacSubjects"), 1);
         // And from there too, and back to the list as it was.
         press(cx, None);
-        press(cx, Some("ServiceAccount payments/builder"));
+        press(cx, Some("payments/builder · ServiceAccount"));
         until(cx, &opened, |window| {
             called(window, "access-name").as_deref() == Some("builder")
         });
