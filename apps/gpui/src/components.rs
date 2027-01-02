@@ -20,6 +20,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::sidebar::{SidebarItem as _, SidebarMenu, SidebarMenuItem};
@@ -554,6 +555,7 @@ pub struct Stat {
     counts: SharedString,
     figure: SharedString,
     stands: Option<(SharedString, Tone)>,
+    share: Option<u8>,
 }
 
 impl Stat {
@@ -567,7 +569,15 @@ impl Stat {
             counts: counts.into(),
             figure: figure.into(),
             stands: None,
+            share: None,
         }
+    }
+
+    /// The figure is `share` in a hundred of something: draw the design's
+    /// meter and say the share, in place of how it stands.
+    pub fn meter(mut self, share: u8) -> Self {
+        self.share = Some(share);
+        self
     }
 
     /// How the figure stands, such as "All ready".
@@ -579,10 +589,35 @@ impl Stat {
 
 impl RenderOnce for Stat {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let said = match &self.stands {
-            Some((stands, _)) => format!("{}: {}, {stands}", self.counts, self.figure),
-            None => format!("{}: {}", self.counts, self.figure),
+        let said = match (&self.stands, self.share) {
+            (_, Some(share)) => format!("{}: {}, {share}%", self.counts, self.figure),
+            (Some((stands, _)), None) => format!("{}: {}, {stands}", self.counts, self.figure),
+            (None, None) => format!("{}: {}", self.counts, self.figure),
         };
+        let muted = cx.theme().muted_foreground;
+        // The design's meter: a bar of 72 by 4 filled by the share, and the
+        // share after it.
+        let meter = self.share.map(|share| {
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .id("stat-meter")
+                        .test_support()
+                        .flex_none()
+                        .w(px(72.))
+                        .child(
+                            Progress::new("stat-meter-bar")
+                                .value(share.into())
+                                .h(px(4.)),
+                        ),
+                )
+                .child(
+                    Label::new(format!("{share}%"))
+                        .text_size(px(11.))
+                        .text_color(muted),
+                )
+        });
         v_flex()
             .id(self.id)
             .test_support()
@@ -608,8 +643,10 @@ impl RenderOnce for Stat {
             )
             .children(
                 self.stands
+                    .filter(|_| meter.is_none())
                     .map(|(stands, tone)| StatusMark::new(stands, tone).wraps()),
             )
+            .children(meter)
     }
 }
 
@@ -1718,6 +1755,33 @@ mod tests {
             assert!(long_value.bounds().size.width > px(300.));
             assert_eq!(long_name.bounds().top(), long_value.bounds().top());
             assert!(window.find("facts").bounds().size.width <= px(300.));
+        });
+    }
+
+    /// A figure that is a share of something draws the design's meter, a
+    /// bar filled by the share, and says the share after it.
+    #[gpui_kit::test]
+    fn a_figure_that_is_a_share_draws_a_meter_and_says_the_share(cx: &mut TestAppContext) {
+        let window = alone(cx, || {
+            div()
+                .w(px(300.))
+                .child(Stat::new("cpu", "CPU in use", "4.1 of 72 cores").meter(6))
+                .into_any_element()
+        });
+        see(cx, window, |window, _| {
+            assert_eq!(drawn(window), ["CPU IN USE", "4.1 of 72 cores", "6%"]);
+            let tile = window.find("cpu");
+            assert_eq!(tile.label(), Some("CPU in use: 4.1 of 72 cores, 6%"));
+            let (meter, share) = (
+                window.find("stat-meter").bounds(),
+                texts(window)[2].bounds(),
+            );
+            // The bar, then the share beside it, under the figure.
+            assert!(meter.size.width >= px(60.) && meter.size.height <= px(8.));
+            assert!(meter.right() <= share.left());
+            assert!((meter.center().y - share.center().y).abs() <= px(1.));
+            assert!(meter.top() >= texts(window)[1].bounds().bottom());
+            assert!(tile.bounds().contains(&meter.origin));
         });
     }
 

@@ -130,11 +130,12 @@ pub fn pods(pods: &[Value]) -> Value {
 }
 
 /// What the overview, the logs and a manifest read besides lists.
-const OVERVIEW_READS: [&str; 9] = [
+const OVERVIEW_READS: [&str; 10] = [
     "k8s.clusterInfo",
     "k8s.clusterFacts",
     "k8s.podOverview",
     "k8s.nodeCapacityOverview",
+    "k8s.nodeMetrics",
     "k8s.countResources",
     "k8s.podLogs",
     "k8s.getManifest",
@@ -209,10 +210,16 @@ pub fn a_cluster(capability: &'static str, asked: &Value) -> Result<Value, Strin
             let node = |name: &str, memory: i64| {
                 json!({ "name": name, "status": "Ready",
                     "allocatableCpuMillicores": 2000, "requestedCpuMillicores": 500,
-                    "allocatableMemoryMiB": 4000, "requestedMemoryMiB": memory,
+                    "allocatableMemoryMiB": 4096, "requestedMemoryMiB": memory,
                     "podCount": 14, "allocatablePods": 110 })
             };
-            json!({ "nodes": [node("worker", 3000), node("worker2", 1880)] })
+            json!({ "nodes": [node("worker", 3000), node("worker2", 1998)] })
+        }
+        // In use: half a core of their four, 2 Gi of their 8.
+        "k8s.nodeMetrics" => {
+            let node =
+                |name: &str| json!({ "name": name, "cpuMillicores": 250, "memoryMiB": 1024 });
+            json!({ "metrics": [node("worker"), node("worker2")] })
         }
         "k8s.listNodes" => {
             let node = |name: &str| json!({ "name": name, "status": "Ready", "age": "9d" });

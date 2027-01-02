@@ -2738,7 +2738,7 @@ mod tests {
             assert_eq!(tabs(window), ["Overview"]);
             assert_eq!(screen(window, "Overview").selected(), Some(true));
         });
-        // Six reads, each of the cluster by its pinned ID.
+        // Seven reads, each of the cluster by its pinned ID.
         let contexts = |asked: &Answered| -> Vec<String> {
             let asked = asked.lock().unwrap();
             let contexts = asked.iter().map(|(_, input)| input["context"].as_str());
@@ -2746,7 +2746,7 @@ mod tests {
                 .map(|context| context.unwrap().to_string())
                 .collect()
         };
-        assert_eq!(contexts(&asked), ["srelens-context:/k/config#beta"; 6]);
+        assert_eq!(contexts(&asked), ["srelens-context:/k/config#beta"; 7]);
 
         // Another cluster is chosen: the overview is read again, of it. It
         // has no pinned ID, so it is asked by name.
@@ -2755,7 +2755,7 @@ mod tests {
             overview_read(window)
                 && called(window, "overview-of").as_deref() == Some("alpha · kind · v1.36.1")
         });
-        assert_eq!(contexts(&asked)[6..], ["alpha"; 6]);
+        assert_eq!(contexts(&asked)[7..], ["alpha"; 7]);
     }
 
     #[gpui_kit::test]
@@ -2892,9 +2892,11 @@ mod tests {
                         one.left() >= tile.left() && one.right() <= tile.right(),
                         "{wide}: {text:?} at {one:?} outside {tile:?}"
                     );
-                    // Where there is room, on one line.
+                    // The design's five tiles are a fifth of the row each:
+                    // the most a figure can say wraps in its own, and no
+                    // further than three lines where there is room.
                     assert!(
-                        wide < 1440. || one.size.height <= px(28.),
+                        wide < 1440. || one.size.height <= px(60.),
                         "{wide}: {text:?} wraps: {one:?}"
                     );
                 };
@@ -2947,7 +2949,7 @@ mod tests {
                 assert!(of.bounds().right() <= refresh.bounds().left());
                 assert_eq!(of.bounds().size.height, px(20.));
                 // Each part's own reason, none wider than the page.
-                for at in 0..6 {
+                for at in 0..7 {
                     let id: &'static str = format!("unread-{at}-reason").leak();
                     let why = inside.find(id).bounds();
                     assert!(
@@ -2955,7 +2957,7 @@ mod tests {
                         "{wide}: {why:?} outside {page:?}"
                     );
                 }
-                assert!(inside.try_find("unread-6").is_none());
+                assert!(inside.try_find("unread-7").is_none());
                 let tile = inside.find("stat-pods").bounds();
                 assert!(tile.left() >= page.left() && tile.right() <= page.right());
 

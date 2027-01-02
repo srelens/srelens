@@ -224,6 +224,45 @@ fn promised(answer: &Value) -> Result<(String, Stands), String> {
     Ok((format!("{}%", cpu.max(memory)), stands))
 }
 
+/// The CPU in millicores and the memory in MiB the nodes use, from
+/// `k8s.nodeMetrics`.
+fn in_use(answer: &Value) -> Result<[i64; 2], String> {
+    let nodes = answer["metrics"]
+        .as_array()
+        .filter(|nodes| !nodes.is_empty());
+    let nodes = nodes.ok_or("k8s.nodeMetrics measured no node")?;
+    let sum = |field: &str| nodes.iter().filter_map(|node| node[field].as_i64()).sum();
+    Ok([sum("cpuMillicores"), sum("memoryMiB")])
+}
+
+/// The CPU in millicores and the memory in MiB the nodes can give, from
+/// `k8s.nodeCapacityOverview`; nothing where it did not say.
+fn gives(answer: &Value) -> Option<[i64; 2]> {
+    let nodes = answer["nodes"].as_array()?;
+    let sum = |field: &str| nodes.iter().filter_map(|node| node[field].as_i64()).sum();
+    Some([sum("allocatableCpuMillicores"), sum("allocatableMemoryMiB")])
+}
+
+/// What is in use of what the nodes give, as a tile says it, and the share
+/// where what they give is known: `per` of the read's unit to one of `unit`.
+fn used(used: i64, gives: Option<i64>, per: f64, unit: &str) -> (String, Option<u8>) {
+    // To one place, and a whole number without its ".0".
+    let in_unit = |amount: i64| {
+        let said = format!("{:.1}", amount as f64 / per);
+        said.strip_suffix(".0").map(str::to_string).unwrap_or(said)
+    };
+    match gives.filter(|gives| *gives > 0) {
+        Some(gives) => {
+            let share = ((used * 100 + gives / 2) / gives).clamp(0, 100) as u8;
+            (
+                format!("{} of {} {unit}", in_unit(used), in_unit(gives)),
+                Some(share),
+            )
+        }
+        None => (format!("{} {unit}", in_unit(used)), None),
+    }
+}
+
 /// The count of each of [`COUNTED`], or why that one could not be counted,
 /// from `k8s.countResources`.
 fn counts(answer: &Value) -> Result<Vec<Result<i64, String>>, String> {
@@ -277,7 +316,9 @@ enum Arrived {
     Plane(Result<ControlPlane, String>),
     Nodes(Result<(String, Stands), String>),
     Pods(Result<(i64, Stands), String>),
-    Promised(Result<(String, Stands), String>),
+    /// With what the nodes can give, where the same answer said.
+    Promised(Result<(String, Stands), String>, Option<[i64; 2]>),
+    Uses(Result<[i64; 2], String>),
     Counts(Result<Vec<Result<i64, String>>, String>),
 }
 
@@ -298,6 +339,9 @@ pub struct Overview {
     pods: Part<(i64, Stands)>,
     /// How much of what the nodes can give is asked for.
     promised: Part<(String, Stands)>,
+    /// The CPU and memory the nodes can give, and what they use of it.
+    gives: Option<[i64; 2]>,
+    uses: Part<[i64; 2]>,
     counts: Part<Vec<Result<i64, String>>>,
 }
 
@@ -314,6 +358,8 @@ impl Overview {
             nodes: Part::Reading,
             pods: Part::Reading,
             promised: Part::Reading,
+            gives: None,
+            uses: Part::Reading,
             counts: Part::Reading,
         }
     }
@@ -332,6 +378,7 @@ impl Overview {
         let info = ask("k8s.clusterInfo", cluster.clone());
         let facts = ask("k8s.clusterFacts", cluster.clone());
         let capacity = ask("k8s.nodeCapacityOverview", cluster.clone());
+        let metrics = ask("k8s.nodeMetrics", cluster.clone());
         let overview = ask("k8s.podOverview", cluster);
         let counted = ask("k8s.countResources", count_input(&self.asks));
         let listed = kinds::of("nodes").expect("nodes are a kind");
@@ -350,7 +397,12 @@ impl Overview {
             Arrived::Pods(overview.await.and_then(|answer| pods(&answer)))
         });
         self.when(cx, async {
-            Arrived::Promised(capacity.await.and_then(|answer| promised(&answer)))
+            let capacity = capacity.await;
+            let gives = capacity.as_ref().ok().and_then(gives);
+            Arrived::Promised(capacity.and_then(|answer| promised(&answer)), gives)
+        });
+        self.when(cx, async {
+            Arrived::Uses(metrics.await.and_then(|answer| in_use(&answer)))
         });
         self.when(cx, async {
             Arrived::Counts(counted.await.and_then(|answer| counts(&answer)))
@@ -382,7 +434,11 @@ impl Overview {
             Arrived::Plane(read) => self.plane = read.into(),
             Arrived::Nodes(read) => self.nodes = read.into(),
             Arrived::Pods(read) => self.pods = read.into(),
-            Arrived::Promised(read) => self.promised = read.into(),
+            Arrived::Promised(read, gives) => {
+                self.promised = read.into();
+                self.gives = gives;
+            }
+            Arrived::Uses(read) => self.uses = read.into(),
             Arrived::Counts(read) => self.counts = read.into(),
         }
         cx.notify();
@@ -415,6 +471,11 @@ impl Overview {
             ("the nodes", why(&self.nodes)),
             ("the pods", why(&self.pods)),
             ("what the pods ask of the nodes", why(&self.promised)),
+            // A cluster that serves no metrics has none to read.
+            (
+                "what the nodes use",
+                why(&self.uses).filter(|_| !self.unmeasured()),
+            ),
             ("the counts", why(&self.counts)),
         ];
         let mut failed: Vec<(String, String)> = parts
@@ -429,6 +490,37 @@ impl Overview {
             }
         }
         failed
+    }
+
+    /// The cluster said it serves no metrics.
+    fn unmeasured(&self) -> bool {
+        matches!(&self.plane, Part::Done(plane) if plane.metrics == Metrics::NotServed)
+    }
+
+    /// The tile for what the nodes use of their CPU (`of` 0) or memory (1).
+    fn in_use(
+        &self,
+        id: &'static str,
+        counts: &'static str,
+        of: usize,
+        per: f64,
+        unit: &str,
+    ) -> Stat {
+        let none = Stat::new(id, counts, NO_FIGURE);
+        match &self.uses {
+            Part::Reading => none.stands("Reading", Tone::Neutral),
+            Part::Failed(_) if self.unmeasured() => none.stands("No metrics-server", Tone::Neutral),
+            Part::Failed(_) => none.stands("Not read", Tone::Danger),
+            Part::Done(uses) => {
+                let gives = self.gives.map(|gives| gives[of]);
+                let (figure, share) = used(uses[of], gives, per, unit);
+                let stat = Stat::new(id, counts, figure);
+                match share {
+                    Some(share) => stat.meter(share),
+                    None => stat,
+                }
+            }
+        }
     }
 
     fn figure<N: ToString>(
@@ -552,6 +644,8 @@ impl Render for Overview {
             [
                 Self::figure("stat-nodes", "Nodes", &self.nodes),
                 Self::figure("stat-pods", "Pods", &self.pods),
+                self.in_use("stat-cpu", "CPU in use", 0, 1000., "cores"),
+                self.in_use("stat-memory", "Memory in use", 1, 1024., "Gi"),
                 Self::figure("stat-promised", "Requests promised", &self.promised),
             ],
         );
@@ -598,8 +692,8 @@ mod tests {
     use srelens_kube::test_support::{fake_api, Seen};
 
     use super::{
-        control_plane, count_input, counts, nodes, pods, promised, version, Arrived, ControlPlane,
-        Metrics, Open, Overview,
+        control_plane, count_input, counts, in_use, nodes, pods, promised, used, version, Arrived,
+        ControlPlane, Metrics, Open, Overview,
     };
     use crate::backend::{Backend, Listed};
     use crate::fixtures::{a_cluster, backend_answering};
@@ -680,10 +774,16 @@ mod tests {
 
     /// The figures, then the facts, then the counts, as a reader meets them.
     fn said(window: &mut Window) -> Vec<String> {
-        let mut said: Vec<String> = ["stat-nodes", "stat-pods", "stat-promised"]
-            .into_iter()
-            .filter_map(|id| label(window, id))
-            .collect();
+        let mut said: Vec<String> = [
+            "stat-nodes",
+            "stat-pods",
+            "stat-cpu",
+            "stat-memory",
+            "stat-promised",
+        ]
+        .into_iter()
+        .filter_map(|id| label(window, id))
+        .collect();
         said.extend(facts(window));
         said.extend(rows(window));
         said
@@ -709,9 +809,11 @@ mod tests {
             .collect()
     }
 
-    const READ: [&str; 10] = [
+    const READ: [&str; 12] = [
         "Nodes: 3, All ready",
         "Pods: 38, 2 not ready",
+        "CPU in use: 0.5 of 4 cores, 13%",
+        "Memory in use: 2 of 8 Gi, 25%",
         "Requests promised: 61%, Memory is the tight one",
         "Version",
         "v1.36.1",
@@ -735,9 +837,9 @@ mod tests {
                 Some("kind-demo · kind · v1.36.1")
             );
             let said = said(window);
-            assert_eq!(said[..10], READ);
+            assert_eq!(said[..12], READ);
             assert_eq!(
-                said[10..],
+                said[12..],
                 [
                     "Deployments, 16",
                     "StatefulSets, 2",
@@ -772,6 +874,7 @@ mod tests {
                 "k8s.countResources",
                 "k8s.listNodes",
                 "k8s.nodeCapacityOverview",
+                "k8s.nodeMetrics",
                 "k8s.podOverview"
             ]
         );
@@ -799,6 +902,8 @@ mod tests {
                 [
                     "Nodes: —, Reading",
                     "Pods: —, Reading",
+                    "CPU in use: —, Reading",
+                    "Memory in use: —, Reading",
                     "Requests promised: —, Reading",
                     "Version",
                     "Reading",
@@ -850,7 +955,7 @@ mod tests {
                 .update(cx, |overview, cx| overview.arrived(0, late, cx))
         });
         see(cx, &opened, |window, _| {
-            assert_eq!(said(window)[..10], READ);
+            assert_eq!(said(window)[..12], READ);
         });
     }
 
@@ -886,8 +991,8 @@ mod tests {
             assert_eq!(
                 label(window, "unread-0").as_deref(),
                 Some(
-                    "The server's version, the control plane's facts, the nodes, the pods and \
-                     what the pods ask of the nodes could not be read."
+                    "The server's version, the control plane's facts, the nodes, the pods, \
+                     what the pods ask of the nodes and what the nodes use could not be read."
                 )
             );
             assert_eq!(label(window, "unread-0-reason").as_deref(), Some(down));
@@ -903,6 +1008,8 @@ mod tests {
                 [
                     "Nodes: —, Not read",
                     "Pods: —, Not read",
+                    "CPU in use: —, Not read",
+                    "Memory in use: —, Not read",
                     "Requests promised: —, Not read",
                     "Version",
                     "Not read",
@@ -931,9 +1038,9 @@ mod tests {
         });
         see(cx, &opened, |window, _| {
             assert!(window.try_find("unread-0").is_none());
-            assert_eq!(said(window)[..10], READ);
+            assert_eq!(said(window)[..12], READ);
         });
-        assert_eq!(asked.lock().unwrap().len(), before + 6);
+        assert_eq!(asked.lock().unwrap().len(), before + 7);
     }
 
     #[gpui_kit::test]
@@ -1171,6 +1278,67 @@ mod tests {
             counts(&ask("k8s.countResources", count_input("kind-demo"))),
             Ok(vec![Ok(5); 5])
         );
+    }
+
+    /// What the nodes use, of what they can give, as the design's tiles
+    /// say it: so many cores or Gi of so many, and the share.
+    #[test]
+    fn what_is_in_use_is_said_of_what_the_nodes_can_give() {
+        let node = |cpu: i64, memory: i64| json!({ "cpuMillicores": cpu, "memoryMiB": memory });
+        let read = in_use(&json!({ "metrics": [node(1200, 6000), node(2900, 6083)] }));
+        assert_eq!(read, Ok([4100, 12083]));
+        // No node measured is not nothing in use.
+        assert!(in_use(&json!({ "metrics": [] })).is_err());
+        assert!(in_use(&json!({})).is_err());
+
+        let said = |figure: &str, share: u8| (figure.to_string(), Some(share));
+        assert_eq!(
+            used(4100, Some(72000), 1000., "cores"),
+            said("4.1 of 72 cores", 6)
+        );
+        assert_eq!(
+            used(12083, Some(41370), 1024., "Gi"),
+            said("11.8 of 40.4 Gi", 29)
+        );
+        // More in use than a node says it gives is all of it, not more.
+        assert_eq!(
+            used(900, Some(500), 1000., "cores"),
+            said("0.9 of 0.5 cores", 100)
+        );
+        // What they can give was not read: what is used is still known.
+        assert_eq!(
+            used(4100, None, 1000., "cores"),
+            ("4.1 cores".to_string(), None)
+        );
+        assert_eq!(
+            used(4100, Some(0), 1000., "cores"),
+            ("4.1 cores".to_string(), None)
+        );
+    }
+
+    /// A cluster with no metrics-server has no use to read: that is said
+    /// in the tiles, and is not a read that failed.
+    #[gpui_kit::test]
+    fn a_cluster_that_serves_no_metrics_says_so_in_place_of_what_is_in_use(
+        cx: &mut TestAppContext,
+    ) {
+        answering(cx, |capability, input| match capability {
+            "k8s.nodeMetrics" => Err("the server could not find the requested resource".into()),
+            "k8s.clusterFacts" => Ok(json!({ "metricsServer": { "state": "absent" } })),
+            _ => a_cluster(capability, input),
+        });
+        let opened = open(cx);
+        read(cx, &opened);
+        see(cx, &opened, |window, _| {
+            assert_eq!(
+                said(window)[2..4],
+                [
+                    "CPU in use: —, No metrics-server",
+                    "Memory in use: —, No metrics-server"
+                ]
+            );
+            assert!(window.try_find("unread-0").is_none());
+        });
     }
 
     /// What the pods ask for, of what the nodes can give: the fuller of
