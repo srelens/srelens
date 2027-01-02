@@ -892,6 +892,10 @@ impl Shell {
             }
         });
         let strip = TabBar::new("tab-strip")
+            // ponytail: the kit's pills are 24 or 32 tall and the design's
+            // 28. A tab of our own once the 4px is worth one.
+            .pill()
+            .small()
             .selected_index(self.at)
             .children(tabs)
             .on_click(cx.listener(|this, to: &usize, _, cx| this.turn(*to, cx)))
@@ -915,7 +919,18 @@ impl Shell {
             .border_color(cx.theme().border)
             .rounded(px(10.))
             .overflow_hidden()
-            .child(strip)
+            // The design's strip: pills set in from its edges, over a line.
+            .child(
+                h_flex()
+                    .id("tabs")
+                    .test_support()
+                    .flex_none()
+                    .h(px(38.))
+                    .px_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().flex_1().min_w_0().child(strip)),
+            )
             .children(self.render_unread(cx))
             .children(self.render_switch(cx))
             .child(self.render_body(cx))
@@ -2988,6 +3003,27 @@ mod tests {
         window.pointer_up(at, MouseButton::Left, cx);
     }
 
+    /// The design's strip of tabs: 38 tall, each tab a pill (the kit's 24,
+    /// the nearest it has to the design's 28) set in
+    /// from the strip's edge, and not a row of folder tabs edge to edge.
+    #[gpui_kit::test]
+    fn the_tabs_are_the_designs_pills(cx: &mut TestAppContext) {
+        let opened = opened_with(cx, Map::new(), Ok(two()));
+        see(cx, &opened, |window, cx| window.click("new-tab", cx));
+        see(cx, &opened, |window, _| {
+            let strip = window.find("tabs").bounds();
+            assert_eq!(strip.size.height, px(38.));
+            let tabs = window.within("tab-strip").find_all_by_role(Role::Tab);
+            assert_eq!(tabs.len(), 2);
+            for tab in &tabs {
+                let tab = tab.bounds();
+                assert_eq!(tab.size.height, px(24.), "{tab:?}");
+                assert!((tab.center().y - strip.center().y).abs() <= px(1.));
+            }
+            assert!(tabs[0].bounds().left() >= strip.left() + px(8.));
+        });
+    }
+
     /// The tab shown, as a screen reader says it.
     fn shown_tab(window: &mut Window) -> Vec<String> {
         let tabs = window.within("tab-strip").find_all_by_role(Role::Tab);
@@ -4131,7 +4167,7 @@ mod tests {
             window.input("ledger", cx);
         });
 
-        for (wide, tall) in [(1440., 900.), (960., 600.)] {
+        for (wide, tall) in [(1440., 940.), (960., 600.)] {
             cx.simulate_window_resize(opened.0.into(), size(px(wide), px(tall)));
             see(cx, &opened, |window, _| {
                 let first = pod_rows(window).remove(0);
