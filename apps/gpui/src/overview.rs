@@ -191,6 +191,39 @@ fn pods(answer: &Value) -> Result<(i64, Stands), String> {
     Ok((total, stands))
 }
 
+/// How much of what the nodes can give the pods have asked for, from
+/// `k8s.nodeCapacityOverview`: the fuller of CPU and memory over every
+/// node together, and which of the two it is.
+fn promised(answer: &Value) -> Result<(String, Stands), String> {
+    let nodes = answer["nodes"].as_array();
+    let nodes = nodes.ok_or("k8s.nodeCapacityOverview answered without its nodes")?;
+    let sum = |field: &str| {
+        nodes
+            .iter()
+            .filter_map(|node| node[field].as_i64())
+            .sum::<i64>()
+    };
+    // A share of nothing is not a share: no node said what it can give.
+    let share = |asked: &str, gives: &str| match sum(gives) {
+        0 => Err("No node says how much CPU and memory it can give".to_string()),
+        gives => Ok((sum(asked) * 100 + gives / 2) / gives),
+    };
+    let cpu = share("requestedCpuMillicores", "allocatableCpuMillicores")?;
+    let memory = share("requestedMemoryMiB", "allocatableMemoryMiB")?;
+    // More asked for than there is: the next pod may find no node.
+    let tone = match cpu.max(memory) > 100 {
+        true => Tone::Danger,
+        false => Tone::Neutral,
+    };
+    let tight = match cpu.cmp(&memory) {
+        std::cmp::Ordering::Greater => Some("CPU is the tight one"),
+        std::cmp::Ordering::Less => Some("Memory is the tight one"),
+        std::cmp::Ordering::Equal => None,
+    };
+    let stands = tight.map(|tight| (tight.to_string(), tone));
+    Ok((format!("{}%", cpu.max(memory)), stands))
+}
+
 /// The count of each of [`COUNTED`], or why that one could not be counted,
 /// from `k8s.countResources`.
 fn counts(answer: &Value) -> Result<Vec<Result<i64, String>>, String> {
@@ -244,6 +277,7 @@ enum Arrived {
     Plane(Result<ControlPlane, String>),
     Nodes(Result<(String, Stands), String>),
     Pods(Result<(i64, Stands), String>),
+    Promised(Result<(String, Stands), String>),
     Counts(Result<Vec<Result<i64, String>>, String>),
 }
 
@@ -262,6 +296,8 @@ pub struct Overview {
     plane: Part<ControlPlane>,
     nodes: Part<(String, Stands)>,
     pods: Part<(i64, Stands)>,
+    /// How much of what the nodes can give is asked for.
+    promised: Part<(String, Stands)>,
     counts: Part<Vec<Result<i64, String>>>,
 }
 
@@ -277,6 +313,7 @@ impl Overview {
             plane: Part::Reading,
             nodes: Part::Reading,
             pods: Part::Reading,
+            promised: Part::Reading,
             counts: Part::Reading,
         }
     }
@@ -294,6 +331,7 @@ impl Overview {
         // Every read is on its way before any is waited for.
         let info = ask("k8s.clusterInfo", cluster.clone());
         let facts = ask("k8s.clusterFacts", cluster.clone());
+        let capacity = ask("k8s.nodeCapacityOverview", cluster.clone());
         let overview = ask("k8s.podOverview", cluster);
         let counted = ask("k8s.countResources", count_input(&self.asks));
         let listed = kinds::of("nodes").expect("nodes are a kind");
@@ -310,6 +348,9 @@ impl Overview {
         });
         self.when(cx, async {
             Arrived::Pods(overview.await.and_then(|answer| pods(&answer)))
+        });
+        self.when(cx, async {
+            Arrived::Promised(capacity.await.and_then(|answer| promised(&answer)))
         });
         self.when(cx, async {
             Arrived::Counts(counted.await.and_then(|answer| counts(&answer)))
@@ -341,6 +382,7 @@ impl Overview {
             Arrived::Plane(read) => self.plane = read.into(),
             Arrived::Nodes(read) => self.nodes = read.into(),
             Arrived::Pods(read) => self.pods = read.into(),
+            Arrived::Promised(read) => self.promised = read.into(),
             Arrived::Counts(read) => self.counts = read.into(),
         }
         cx.notify();
@@ -372,6 +414,7 @@ impl Overview {
             ("the control plane's facts", why(&self.plane)),
             ("the nodes", why(&self.nodes)),
             ("the pods", why(&self.pods)),
+            ("what the pods ask of the nodes", why(&self.promised)),
             ("the counts", why(&self.counts)),
         ];
         let mut failed: Vec<(String, String)> = parts
@@ -509,6 +552,7 @@ impl Render for Overview {
             [
                 Self::figure("stat-nodes", "Nodes", &self.nodes),
                 Self::figure("stat-pods", "Pods", &self.pods),
+                Self::figure("stat-promised", "Requests promised", &self.promised),
             ],
         );
 
@@ -554,8 +598,8 @@ mod tests {
     use srelens_kube::test_support::{fake_api, Seen};
 
     use super::{
-        control_plane, count_input, counts, nodes, pods, version, Arrived, ControlPlane, Metrics,
-        Open, Overview,
+        control_plane, count_input, counts, nodes, pods, promised, version, Arrived, ControlPlane,
+        Metrics, Open, Overview,
     };
     use crate::backend::{Backend, Listed};
     use crate::fixtures::{a_cluster, backend_answering};
@@ -636,7 +680,7 @@ mod tests {
 
     /// The figures, then the facts, then the counts, as a reader meets them.
     fn said(window: &mut Window) -> Vec<String> {
-        let mut said: Vec<String> = ["stat-nodes", "stat-pods"]
+        let mut said: Vec<String> = ["stat-nodes", "stat-pods", "stat-promised"]
             .into_iter()
             .filter_map(|id| label(window, id))
             .collect();
@@ -665,9 +709,10 @@ mod tests {
             .collect()
     }
 
-    const READ: [&str; 9] = [
+    const READ: [&str; 10] = [
         "Nodes: 3, All ready",
         "Pods: 38, 2 not ready",
+        "Requests promised: 61%, Memory is the tight one",
         "Version",
         "v1.36.1",
         "Provider",
@@ -690,9 +735,9 @@ mod tests {
                 Some("kind-demo · kind · v1.36.1")
             );
             let said = said(window);
-            assert_eq!(said[..9], READ);
+            assert_eq!(said[..10], READ);
             assert_eq!(
-                said[9..],
+                said[10..],
                 [
                     "Deployments, 16",
                     "StatefulSets, 2",
@@ -726,6 +771,7 @@ mod tests {
                 "k8s.clusterInfo",
                 "k8s.countResources",
                 "k8s.listNodes",
+                "k8s.nodeCapacityOverview",
                 "k8s.podOverview"
             ]
         );
@@ -753,6 +799,7 @@ mod tests {
                 [
                     "Nodes: —, Reading",
                     "Pods: —, Reading",
+                    "Requests promised: —, Reading",
                     "Version",
                     "Reading",
                     "Metrics",
@@ -803,7 +850,7 @@ mod tests {
                 .update(cx, |overview, cx| overview.arrived(0, late, cx))
         });
         see(cx, &opened, |window, _| {
-            assert_eq!(said(window)[..9], READ);
+            assert_eq!(said(window)[..10], READ);
         });
     }
 
@@ -839,8 +886,8 @@ mod tests {
             assert_eq!(
                 label(window, "unread-0").as_deref(),
                 Some(
-                    "The server's version, the control plane's facts, the nodes and the pods \
-                     could not be read."
+                    "The server's version, the control plane's facts, the nodes, the pods and \
+                     what the pods ask of the nodes could not be read."
                 )
             );
             assert_eq!(label(window, "unread-0-reason").as_deref(), Some(down));
@@ -856,6 +903,7 @@ mod tests {
                 [
                     "Nodes: —, Not read",
                     "Pods: —, Not read",
+                    "Requests promised: —, Not read",
                     "Version",
                     "Not read",
                     "Metrics",
@@ -883,9 +931,9 @@ mod tests {
         });
         see(cx, &opened, |window, _| {
             assert!(window.try_find("unread-0").is_none());
-            assert_eq!(said(window)[..9], READ);
+            assert_eq!(said(window)[..10], READ);
         });
-        assert_eq!(asked.lock().unwrap().len(), before + 5);
+        assert_eq!(asked.lock().unwrap().len(), before + 6);
     }
 
     #[gpui_kit::test]
@@ -1123,6 +1171,49 @@ mod tests {
             counts(&ask("k8s.countResources", count_input("kind-demo"))),
             Ok(vec![Ok(5); 5])
         );
+    }
+
+    /// What the pods ask for, of what the nodes can give: the fuller of
+    /// CPU and memory, and which it is.
+    #[test]
+    fn requests_promised_is_the_fuller_of_cpu_and_memory_over_every_node() {
+        let node = |cpu: [i64; 2], memory: [i64; 2]| {
+            json!({ "allocatableCpuMillicores": cpu[0], "requestedCpuMillicores": cpu[1],
+                "allocatableMemoryMiB": memory[0], "requestedMemoryMiB": memory[1] })
+        };
+        let of = |nodes: Vec<Value>| promised(&json!({ "nodes": nodes }));
+        let said = |figure: &str, tight: &str| {
+            Ok((figure.to_string(), Some((tight.to_string(), Tone::Neutral))))
+        };
+        // Over the nodes together, not the mean of each one's share.
+        assert_eq!(
+            of(vec![
+                node([1000, 100], [1000, 900]),
+                node([3000, 900], [3000, 300])
+            ]),
+            said("30%", "Memory is the tight one")
+        );
+        assert_eq!(
+            of(vec![node([1000, 800], [1000, 100])]),
+            said("80%", "CPU is the tight one")
+        );
+        // Neither is tighter, so neither is named.
+        assert_eq!(
+            of(vec![node([1000, 500], [1000, 500])]),
+            Ok(("50%".to_string(), None))
+        );
+        // More asked for than there is reads as more than all of it.
+        assert_eq!(
+            of(vec![node([1000, 1500], [1000, 100])]),
+            Ok((
+                "150%".to_string(),
+                Some(("CPU is the tight one".to_string(), Tone::Danger))
+            ))
+        );
+        // No node, or none that says what it holds: not 0%.
+        assert!(of(vec![]).is_err());
+        assert!(of(vec![node([0, 0], [0, 0])]).is_err());
+        assert!(promised(&json!({ "rows": [] })).is_err());
     }
 
     #[test]

@@ -130,10 +130,11 @@ pub fn pods(pods: &[Value]) -> Value {
 }
 
 /// What the overview, the logs and a manifest read besides lists.
-const OVERVIEW_READS: [&str; 8] = [
+const OVERVIEW_READS: [&str; 9] = [
     "k8s.clusterInfo",
     "k8s.clusterFacts",
     "k8s.podOverview",
+    "k8s.nodeCapacityOverview",
     "k8s.countResources",
     "k8s.podLogs",
     "k8s.getManifest",
@@ -202,6 +203,16 @@ pub fn a_cluster(capability: &'static str, asked: &Value) -> Result<Value, Strin
                 .map(|kind| json!({ "kind": kind["kind"], "group": kind["group"], "count": count(kind) }))
                 .collect();
             json!({ "counts": counts })
+        }
+        // Two nodes: a quarter of their CPU asked for, 61% of their memory.
+        "k8s.nodeCapacityOverview" => {
+            let node = |name: &str, memory: i64| {
+                json!({ "name": name, "status": "Ready",
+                    "allocatableCpuMillicores": 2000, "requestedCpuMillicores": 500,
+                    "allocatableMemoryMiB": 4000, "requestedMemoryMiB": memory,
+                    "podCount": 14, "allocatablePods": 110 })
+            };
+            json!({ "nodes": [node("worker", 3000), node("worker2", 1880)] })
         }
         "k8s.listNodes" => {
             let node = |name: &str| json!({ "name": name, "status": "Ready", "age": "9d" });
