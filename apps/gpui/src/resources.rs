@@ -280,10 +280,14 @@ impl TableDelegate for Rows {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        Label::new(self.kind.columns[col_ix].heading)
-            .text_size(px(11.))
-            .font_medium()
-            .text_color(cx.theme().muted_foreground)
+        // The first column is set in by the design's 20: the kit's 8 and
+        // these 12.
+        div().pl(px(if col_ix == 0 { 12. } else { 0. })).child(
+            Label::new(self.kind.columns[col_ix].heading)
+                .text_size(px(11.))
+                .font_medium()
+                .text_color(cx.theme().muted_foreground),
+        )
     }
 
     fn render_td(
@@ -313,10 +317,14 @@ impl TableDelegate for Rows {
         }
         // In the middle of the row's height, whatever it is made of: the
         // kit sets a cell's content at its top.
-        let middle = div().size_full().flex().items_center();
+        let middle = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .pl(px(if col_ix == 0 { 12. } else { 0. }));
         match tone {
             Some(tone) => middle.child(StatusMark::new(text, tone)),
-            None => middle.child(div().w_full().truncate().child(text)),
+            None => middle.child(div().w_full().child(Label::new(text).truncate())),
         }
         .into_any_element()
     }
@@ -1311,7 +1319,13 @@ mod tests {
             // A heading is the list's own to draw, small and quiet. How
             // small is not in what a test can measure: a line is as tall
             // whatever its letters, so that is looked at in the window.
-            assert!(all.iter().any(|text| text.text() == "Name"));
+            let name = all.iter().find(|text| text.text() == "Name").unwrap();
+            // The first column is set in as the head over it is, by 20,
+            // its heading and its cells alike.
+            let edge = window.find("list").bounds().left() + px(20.);
+            assert_eq!(name.bounds().left(), edge);
+            let cell = all.iter().find(|text| text.text() == "node-a").unwrap();
+            assert_eq!(cell.bounds().left(), edge);
             // A status sits on the row's line, as the row's other words do.
             let status = all.iter().find(|text| text.text() == "Ready").unwrap();
             let off = (status.bounds().center().y - rows[0].bounds().center().y).abs();
