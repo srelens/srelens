@@ -50,7 +50,7 @@
 //!   after the table, and closing leaves the keyboard on the table.
 
 use gpui_kit::base::{h_flex, v_flex, StyledExt as _};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -803,13 +803,16 @@ impl Render for ResourceList {
                 self.picker
                     .clone()
                     .map(|picker| div().w(px(220.)).child(picker)),
-            )
-            .children(listed.then(|| {
-                Button::new("refresh")
-                    .outline()
-                    .label("Refresh")
-                    .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)))
-            }));
+            );
+        // The design's refresh: an icon at the far end of the band of
+        // tools, called what it does.
+        let refresh = listed.then(|| {
+            Button::new("refresh")
+                .ghost()
+                .icon(IconName::RefreshCw)
+                .tooltip("Refresh")
+                .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)))
+        });
         let body: AnyElement = match &self.read {
             Read::Failed(reason) => div()
                 .px_5()
@@ -828,15 +831,21 @@ impl Render for ResourceList {
                 .gap_3()
                 // There while the rows are read, so a reader can type ahead.
                 .child(
-                    div().flex_none().px_5().child(
-                        div().max_w(px(420.)).child(
-                            Input::new(&self.filter)
-                                .id("filter")
-                                .aria_label(format!("Filter {}", kind.many))
-                                .prefix(Icon::new(IconName::Search))
-                                .cleanable(true),
-                        ),
-                    ),
+                    h_flex()
+                        .flex_none()
+                        .px_5()
+                        .gap_2()
+                        .child(
+                            div().flex_1().max_w(px(420.)).child(
+                                Input::new(&self.filter)
+                                    .id("filter")
+                                    .aria_label(format!("Filter {}", kind.many))
+                                    .prefix(Icon::new(IconName::Search))
+                                    .cleanable(true),
+                            ),
+                        )
+                        .child(div().flex_1())
+                        .children(refresh),
                 )
                 .children(matches!(read, Read::Reading).then(|| {
                     div().px_5().child(StateLine::new(
@@ -1286,6 +1295,16 @@ mod tests {
             assert_eq!(cluster.label(), Some("kind-demo"));
             assert!(cluster.bounds().left() >= count.bounds().right());
 
+            // The design's band of tools under the head: the filter, and
+            // at its far end the refresh, an icon called what it does.
+            let (filter, refresh) = (window.find("filter"), window.find("refresh"));
+            assert_eq!(refresh.label(), Some("Refresh"));
+            let (filter, refresh) = (filter.bounds(), refresh.bounds());
+            assert_eq!(refresh.size.width, refresh.size.height);
+            assert!((filter.center().y - refresh.center().y).abs() <= px(1.));
+            assert!(refresh.left() >= filter.right());
+            assert!(filter.top() >= count.bounds().bottom());
+
             let rows = window.find_all_by_role(Role::Row);
             assert_eq!(rows[0].bounds().size.height, px(34.));
             let all = texts(window);
@@ -1707,7 +1726,9 @@ mod tests {
             see(cx, &opened, |window, cx| window.press(key, cx));
         };
         see(cx, &opened, |window, cx| window.click("filter", cx));
-        // Past the filter, Tab stops at the table and then at its first heading.
+        // Past the filter, Tab stops at the refresh, the table, and then
+        // the table's first heading.
+        press(cx, "tab");
         press(cx, "tab");
         press(cx, "tab");
         press(cx, "enter");
@@ -2103,9 +2124,8 @@ mod tests {
             })
         };
 
-        // Back from the filter: Refresh, then the picker before it.
+        // Back from the filter: the picker is the stop before it.
         see(cx, &opened, |window, cx| window.click("filter", cx));
-        press(cx, "shift-tab");
         press(cx, "shift-tab");
         assert_eq!(picker(cx).focused(), Some(true));
 
@@ -2129,7 +2149,9 @@ mod tests {
         assert_eq!(picker(cx).expanded(), Some(false));
         assert_eq!(picker(cx).focused(), Some(true));
         // Refresh is there once the read the last choice began is back.
+        // It is the stop after the filter.
         until(cx, &opened, |window| window.try_find("refresh").is_some());
+        press(cx, "tab");
         press(cx, "tab");
         see(cx, &opened, |window, _| {
             assert_eq!(window.find("refresh").focused(), Some(true))
@@ -3136,9 +3158,8 @@ mod tests {
             Ok(vec![deployment("payments", "api", "2/2")]),
         );
         let after = scope(cx, &listed);
-        // The refresh button arrives beside it and is taller than the text.
-        assert_eq!(before.top(), after.top());
-        assert!(before.right() > after.right());
+        // Nothing arrives beside it: the refresh is in the band below.
+        assert_eq!(before, after);
     }
 
     #[gpui_kit::test]
